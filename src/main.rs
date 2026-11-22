@@ -3,6 +3,7 @@
 mod appicon;
 mod audio;
 mod backup;
+mod clips;
 mod dsp;
 mod graphs;
 #[cfg(windows)]
@@ -561,6 +562,8 @@ struct Calib {
     talk: Vec<smart::Take>,
     /// Your mic before the chain, to try the chosen settings on. Arrives just before the end.
     audio: Option<Vec<f32>>,
+    /// Keep-clips only (clips.rs): the mic before echo cancellation, and its reference.
+    taps: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 const CALIB_QUIET: f32 = 3.0;
@@ -867,9 +870,9 @@ impl App {
         self.stats = Stats::default();
         self.last_beat = Instant::now();
         self.needs_restart = false;
-        if os::TEST_FEED.is_some() {
+        if os::TEST_FEED.is_some() && !audio::test_cables_only(&self.saved.devices) {
             // Beside the real MicClean, a test build would take the mic and the cable from it.
-            self.status = "Test build: no audio.".into();
+            self.status = "Test build: no audio (it plays only into the test cables CABLE-A to CABLE-D).".into();
             return;
         }
         let d = &self.saved.devices;
@@ -1037,9 +1040,15 @@ impl App {
         // Smart setup's own recording while it runs, otherwise the test page's. Empty ones
         // were stopped.
         if let Some(clip) = sh.recorded.take().filter(|c| !c.is_empty()) {
+            let taps = sh.recorded_taps.take();
             match &mut self.calib {
-                Some(c) => c.audio = Some(clip),
-                None => self.clip = Some(clip),
+                Some(c) => (c.audio, c.taps) = (Some(clip), taps),
+                None => {
+                    if clips::keep() {
+                        clips::save("test", clip.clone(), taps, self.saved.params.clone(), self.saved.profiles.clone());
+                    }
+                    self.clip = Some(clip);
+                }
             }
         }
         self.record_progress = sh.record_progress;
@@ -1332,6 +1341,9 @@ impl App {
                 Err(e) => self.smart_report = vec![e],
             }
             logfile::line(&format!("Smart setup: {}", self.smart_report.join(" / ")));
+            if let Some(audio) = c.audio.filter(|_| clips::keep()) {
+                clips::save("smart", audio, c.taps, self.saved.params.clone(), self.saved.profiles.clone());
+            }
             return;
         }
         let (m, p) = (&self.meters, &self.saved.params);
@@ -1746,7 +1758,7 @@ impl App {
             }
         });
         if record {
-            self.shared.lock().unwrap().record = Some(vec![0.0; RECORD_SECS * dsp::SR as usize]);
+            self.shared.lock().unwrap().record = Some(vec![0.0; clips::record_secs(RECORD_SECS) * dsp::SR as usize]);
         }
         if original {
             self.play(false);
@@ -2439,7 +2451,7 @@ impl App {
             (self.smart_report, self.smart_undo) = (Vec::new(), None);
         }
         if start {
-            self.calib = Some(Calib { start: Instant::now(), frame: 0, quiet: Vec::new(), talk: Vec::new(), audio: None });
+            self.calib = Some(Calib { start: Instant::now(), frame: 0, quiet: Vec::new(), talk: Vec::new(), audio: None, taps: None });
             // A second shorter than setup, so it's back in time.
             self.shared.lock().unwrap().record = Some(vec![0.0; (CALIB_END as usize - 1) * dsp::SR as usize]);
             self.smart_report.clear();

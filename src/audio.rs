@@ -45,6 +45,9 @@ pub struct Shared {
     /// Zeroed buffer from the GUI to record the mic into (before the chain), returned when full.
     pub record: Option<Vec<f32>>,
     pub recorded: Option<Vec<f32>>,
+    /// With MICCLEAN_KEEP_CLIPS (clips.rs): the mic before echo cancellation and the echo
+    /// reference over that recording, when echo cancellation ran at 48 kHz.
+    pub recorded_taps: Option<(Vec<f32>, Vec<f32>)>,
     /// A recording a new `record` cut short (an empty one stops it), for the GUI to drop.
     pub discarded: Option<Vec<f32>>,
     pub record_progress: Option<f32>,
@@ -128,6 +131,14 @@ pub fn default_output_name() -> Option<String> {
 /// The virtual cable (VB-Cable, BlackHole on a Mac): as a mic, MicClean would hear itself.
 pub fn is_cable(name: &str) -> bool {
     crate::os::cable::is(name)
+}
+
+/// A test build (os::TEST_FEED) opens audio only when everything it plays into is one of the
+/// VB-Audio test cables CABLE-A to CABLE-D: never your own cable (CABLE Input, which Discord
+/// hears) or your headphones. What it records (the mic, the echo reference) is shared.
+pub fn test_cables_only(d: &Devices) -> bool {
+    let test = |n: &str| ["CABLE-A ", "CABLE-B ", "CABLE-C ", "CABLE-D "].iter().any(|c| n.starts_with(c));
+    test(&d.output) && d.monitor.as_deref().is_none_or(test)
 }
 
 /// The mic to start with: the system's default one, unless that's a cable or Stereo Mix (what the
@@ -332,6 +343,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     let (mut ref_in, mut ref_out) = (vec![0.0f32; ref_n], vec![0.0f32; ref_n]);
     let (mut starved, mut behind) = (0, 0u32);
     let (mut rec, mut rec_pos) = (None::<Vec<f32>>, 0);
+    // ponytail: dev-only (keep-clips), allocated on this thread when a recording starts.
+    let taps_ok = crate::clips::keep() && rate == SR as u32 && echo.as_ref().is_some_and(|e| e.1 == SR as u32);
+    let mut taps = None::<(Vec<f32>, Vec<f32>)>;
     let (mut mute_monitor, mut mute_sent) = (false, false);
     let sh = shared.clone();
     let mic_peaks = peaks.clone();
@@ -381,6 +395,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         sh.learned = Some(l);
                     }
                     if let Some(buf) = sh.record.take() {
+                        taps = (taps_ok && !buf.is_empty()).then(|| (Vec::with_capacity(buf.len()), Vec::with_capacity(buf.len() * 5 / 4)));
                         sh.discarded = rec.replace(buf);
                         rec_pos = 0;
                     }
@@ -395,6 +410,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     sh.record_progress = rec.as_ref().map(|r| rec_pos as f32 / r.len() as f32);
                     if rec.as_ref().is_some_and(|r| rec_pos == r.len()) {
                         sh.recorded = rec.take();
+                        sh.recorded_taps = taps.take();
                     }
                     (mute_monitor, mute_sent) = (sh.mute_monitor, sh.mute_sent);
                     chain.viz = sh.viz;
@@ -411,6 +427,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     let mut peak = 1e-6f32;
                     while cons.occupied_len() >= ref_n {
                         cons.pop_slice(&mut ref_in);
+                        if let Some((_, r)) = &mut taps {
+                            r.extend_from_slice(&ref_in);
+                        }
                         peak = ref_in.iter().fold(peak, |m, s| m.max(s.abs()));
                         let _ = apm.process_render_f32_with_config(&[&ref_in], &rc, &rc, &mut [&mut ref_out]);
                         fed = true;
@@ -421,11 +440,17 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     starved = if fed { 0 } else { starved + 1 };
                     if starved > 3 {
                         ref_in.fill(0.0);
+                        if let Some((_, r)) = &mut taps {
+                            r.extend_from_slice(&ref_in);
+                        }
                         let _ = apm.process_render_f32_with_config(&[&ref_in], &rc, &rc, &mut [&mut ref_out]);
                     }
                 }
 
                 let pre = if echo.is_some() { db2lin(params.input_gain_db) } else { 1.0 };
+                if let Some((m, _)) = taps.as_mut().filter(|_| rec.is_some()) {
+                    m.extend_from_slice(&acc);
+                }
                 capture(&mut apm, &mut acc, pre, &in_cfg, &out_cfg, &mut frame);
                 if echo.is_some() {
                     let st = apm.statistics(); // a borrowed struct, nothing computed here
@@ -625,6 +650,17 @@ fn open_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_build_plays_only_into_the_test_cables() {
+        let d = |out: &str, monitor: Option<&str>| Devices { output: out.into(), monitor: monitor.map(Into::into), ..Default::default() };
+        assert!(test_cables_only(&d("CABLE-B Input (VB-Audio Cable B)", None)));
+        assert!(test_cables_only(&d("CABLE-D Input (VB-Audio Cable D)", Some("CABLE-C Input (VB-Audio Cable C)"))));
+        assert!(!test_cables_only(&d("CABLE Input (VB-Audio Virtual Cable)", None)), "the user's own cable");
+        assert!(!test_cables_only(&d("CABLE In 16ch (VB-Audio Virtual Cable)", None)));
+        assert!(!test_cables_only(&d("CABLE-B Input (VB-Audio Cable B)", Some("Analogue 1/2 (Audient iD24)"))), "headphones");
+        assert!(!test_cables_only(&d("", None)));
+    }
 
     #[test]
     fn apm_resamples_44k1_mic_to_48k() {
@@ -1024,6 +1060,34 @@ mod tests {
         // 3 s is 300 frames; the first few go to opening the streams.
         assert!(sh.meters.frames > 270, "{} frames processed in 3 s", sh.meters.frames);
         println!("{} frames, in {:.0} dB, gate {}, DSP {:.1}%, glitches {} ({})", sh.meters.frames, sh.meters.in_db, sh.meters.reason, sh.meters.dsp_load * 100.0, sh.glitches, sh.glitch_dev);
+    }
+
+    /// Keep-clips (clips.rs) on the test cables: CABLE-A's recording end as the mic, CABLE-B as
+    /// the output, every app as the echo reference. A 2 s recording comes back with the mic
+    /// before echo cancellation and the reference beside it. Plays only silence:
+    /// `MICCLEAN_KEEP_CLIPS=1 cargo test -- --ignored keep_clips_taps --nocapture`.
+    #[test]
+    #[ignore]
+    fn keep_clips_taps_on_the_test_cables() {
+        assert!(crate::clips::keep(), "set MICCLEAN_KEEP_CLIPS=1");
+        let dev = Devices {
+            input: "CABLE-A Output (VB-Audio Virtual Cable A)".into(),
+            output: "CABLE-B Input (VB-Audio Virtual Cable B)".into(),
+            echo_ref: Some(EVERYTHING.into()),
+            ..Devices::default()
+        };
+        assert!(test_cables_only(&dev));
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let _engine = start(&dev, shared.clone()).expect("start");
+        shared.lock().unwrap().record = Some(vec![0.0; 2 * SR as usize]);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let mut sh = shared.lock().unwrap();
+        let raw = sh.recorded.take().expect("no recording");
+        let (mic, refs) = sh.recorded_taps.take().expect("no taps (is everything at 48 kHz?)");
+        println!("raw {}, mic {}, ref {}", raw.len(), mic.len(), refs.len());
+        assert_eq!(raw.len(), 2 * SR as usize);
+        assert!(mic.len() >= raw.len() && mic.len() <= raw.len() + FRAME, "mic tap {}", mic.len());
+        assert!(refs.len() > raw.len() * 9 / 10, "ref tap {}", refs.len());
     }
 }
 
