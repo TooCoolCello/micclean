@@ -96,7 +96,7 @@ fn main() -> eframe::Result {
         // eframe's own default on Windows; on a Mac it would skip the data folder.
         persistence_path: Some(os::settings_dir().join("app.ron")),
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 740.0])
+            .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([720.0, 520.0])
             .with_decorations(false)
             .with_title(app_title)
@@ -717,6 +717,8 @@ struct App {
     tool: Option<Tool>,
     /// Momentary Hold bypass in the top strip.
     bypass_hold: bool,
+    /// Grow the window once, on the first frame it shows, until its content fits.
+    fit_window: bool,
     /// Mute output toggle (tray popup).
     mute_output: bool,
     /// Smoothed output level for the eased top-strip meter (dBFS).
@@ -909,6 +911,7 @@ impl App {
             sel_anim_at: now - Duration::from_secs(5),
             tool: None,
             bypass_hold: false,
+            fit_window: true,
             mute_output: false,
             meter_out_smooth: -60.0,
             last_ui_time: now,
@@ -1739,11 +1742,12 @@ impl eframe::App for App {
         self.title_bar_panel(ui);
         self.footer_panel(ui, &m);
         self.search_strip(ui);
-        if self.tab == Tab::Settings {
+        let strip_short = if self.tab == Tab::Settings {
             self.settings_header_strip(ui);
+            0.0
         } else {
-            self.top_strip_panel(ui, &m);
-        }
+            self.top_strip_panel(ui, &m)
+        };
 
         let slide_x = if ui::reduced_motion() {
             0.0
@@ -1770,7 +1774,7 @@ impl eframe::App for App {
                 };
                 ui.scope_builder(egui::UiBuilder::new().max_rect(target_rect), |ui| {
                     ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    let out = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
                         self.banner(ui);
                         if let Some(tool) = self.tool {
@@ -1787,6 +1791,21 @@ impl eframe::App for App {
                         }
                         ui.add_space(16.0);
                     });
+                    if std::mem::take(&mut self.fit_window) {
+                        let short = egui::vec2(strip_short, out.content_size.y - out.inner_rect.height()).max(egui::Vec2::ZERO);
+                        let (inner, monitor, maxed) = ctx.input(|i| {
+                            let v = i.viewport();
+                            (v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false))
+                        });
+                        if let (Some(inner), false) = (inner, maxed)
+                            && short != egui::Vec2::ZERO
+                        {
+                            // Leave room for the taskbar and the window's own shadow.
+                            let cap = monitor.map_or(egui::Vec2::INFINITY, |m| m - egui::vec2(40.0, 80.0));
+                            let size = (inner.size() + short).min(cap).max(inner.size());
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                        }
+                    }
                 });
             });
         self.plugins.hide_all_docked_except(self.active_docked_plugin);
@@ -2212,7 +2231,8 @@ impl App {
     }
 
     /// Persistent top strip across the 5 stage tabs.
-    fn top_strip_panel(&mut self, ui: &mut egui::Ui, m: &Meters) {
+    /// Returns how much wider the window would need to be for the strip to fit on one row.
+    fn top_strip_panel(&mut self, ui: &mut egui::Ui, m: &Meters) -> f32 {
         let p = ui::pal(ui);
         let (verdict, ok) = self.verdict(m);
         let vbg = if ok { p.accent } else { p.warn };
@@ -2244,6 +2264,7 @@ impl App {
 
         let mut open_smart = false;
         let mut loud_delta: f32 = 0.0;
+        let mut short: f32 = 0.0;
         let mut hear_on = self.saved.devices.monitor.is_some();
         let hear_before = hear_on;
         let has_smart = self.saved.smart.is_some();
@@ -2268,30 +2289,42 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
-                    // Verdict badge (20 px bold)
-                    egui::Frame::new()
+                    let avail = ui.available_width();
+                    // Width of every item laid end to end, wrapped or not.
+                    let mut row = 0.0;
+                    // Verdict badge, sized to its widest text so nothing after it moves when it changes.
+                    let vfont = ui::semibold(18.0);
+                    let vsize = ["Muted", "Bypassed", "Too quiet", "Too loud", "Good level"]
+                        .iter()
+                        .map(|s| ui.painter().layout_no_wrap(s.to_string(), vfont.clone(), vfg).size())
+                        .fold(egui::Vec2::ZERO, |a, b| a.max(b));
+                    row += egui::Frame::new()
                         .fill(vbg)
                         .corner_radius(6)
                         .inner_margin(egui::Margin::symmetric(14, 5))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(verdict).font(ui::semibold(18.0)).color(vfg));
-                        });
+                            ui.add_sized(vsize, egui::Label::new(RichText::new(verdict).font(vfont).color(vfg)));
+                        })
+                        .response
+                        .rect
+                        .width();
 
                     // Segmented meter with good zone (-20..-6 dB)
-                    let meter_w = (ui.available_width() * 0.24).clamp(140.0, 260.0);
+                    let meter_w = 200.0;
                     ui::segmented_meter(ui, meter_w, 14.0, db, Some((-20.0, -6.0)), vbg);
+                    row += meter_w;
 
                     // dB readout
-                    ui.add_sized(
+                    row += ui.add_sized(
                         [62.0, 24.0],
                         egui::Label::new(RichText::new(db_text).font(ui::semibold(13.0))),
-                    );
+                    ).rect.width();
 
-                    // Sending -> device
-                    ui.add(
-                        egui::Label::new(RichText::new(send_text).color(p.text2))
-                            .truncate(),
-                    );
+                    // Sending -> device, in a fixed slot so the buttons after it stay put.
+                    row += ui.allocate_ui_with_layout(egui::vec2(230.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(230.0);
+                        ui.add(egui::Label::new(RichText::new(send_text).color(p.text2)).truncate());
+                    }).response.rect.width();
 
                     // Smart setup button or "Set for your voice" chip
                     if smart_running {
@@ -2299,6 +2332,7 @@ impl App {
                             .fill(p.accent)
                             .corner_radius(4);
                         let resp = ui.add(btn);
+                        row += resp.rect.width();
                         ui::focus_ring(ui, &resp, 4.0);
                         if resp.clicked() {
                             open_smart = true;
@@ -2310,12 +2344,14 @@ impl App {
                             .stroke(Stroke::new(if active { 2.0 } else { 1.0 }, p.accent))
                             .corner_radius(6);
                         let resp = ui.add(btn).on_hover_text("View what Smart setup set, run again, or undo");
+                        row += resp.rect.width();
                         ui::focus_ring(ui, &resp, 6.0);
                         if resp.clicked() {
                             open_smart = true;
                         }
                     } else {
                         let resp = ui::button(ui, true, "Smart setup").on_hover_text("Tune Tacet to your room and voice");
+                        row += resp.rect.width();
                         if resp.clicked() {
                             open_smart = true;
                         }
@@ -2330,23 +2366,30 @@ impl App {
                     let byp_resp = ui.add(byp_btn).on_hover_text("Hold to send your raw mic");
                     ui::focus_ring(ui, &byp_resp, 4.0);
                     self.bypass_hold = byp_resp.is_pointer_button_down_on();
+                    row += byp_resp.rect.width();
 
                     // Hear myself switch
-                    ui.label(RichText::new("Hear myself").color(p.text_mu));
-                    ui::toggle(ui, &mut hear_on);
+                    row += ui.label(RichText::new("Hear myself").color(p.text_mu)).rect.width();
+                    row += ui::toggle(ui, &mut hear_on).rect.width();
 
                     // Loudness - value +
-                    ui.label(RichText::new("Loudness").color(p.text_mu));
-                    if ui.add_sized([30.0, 28.0], egui::Button::new("−").corner_radius(4)).clicked() {
+                    row += ui.label(RichText::new("Loudness").color(p.text_mu)).rect.width();
+                    let minus = ui.add_sized([30.0, 28.0], egui::Button::new("−").corner_radius(4));
+                    if minus.clicked() {
                         loud_delta -= 1.0;
                     }
-                    ui.add_sized(
+                    row += minus.rect.width();
+                    row += ui.add_sized(
                         [54.0, 24.0],
                         egui::Label::new(RichText::new(loud_txt).font(ui::semibold(13.0)).color(p.accent)),
-                    );
-                    if ui.add_sized([30.0, 28.0], egui::Button::new("+").corner_radius(4)).clicked() {
+                    ).rect.width();
+                    let plus = ui.add_sized([30.0, 28.0], egui::Button::new("+").corner_radius(4));
+                    if plus.clicked() {
                         loud_delta += 1.0;
                     }
+                    row += plus.rect.width();
+                    // 12 items, 11 gaps.
+                    short = row + 11.0 * ui.spacing().item_spacing.x - avail;
                 });
                 // Bottom divider under top strip
                 let r = ui.max_rect();
@@ -2362,6 +2405,7 @@ impl App {
         if open_smart {
             self.toggle_tool(Tool::Smart);
         }
+        short.max(0.0)
     }
 
     /// Settings tab header strip.
