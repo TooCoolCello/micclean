@@ -146,11 +146,11 @@ mod imp {
         pub const MISSING: &str = "VB-Cable isn't installed (free)";
         pub const GET: &str = "Get VB-Cable";
         const URL: &str = "https://vb-audio.com/Cable/";
-        /// "Then in Discord" in Setup.
+        /// Steps for connecting your voice app in Setup.
         pub const STEPS: &[&str] = &[
-            "1. Voice & Video → Input Device: CABLE Output.",
-            "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. MicClean does these.",
-            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. MicClean mutes between words.",
+            "1. In your voice or recording app, set Input Device to CABLE Output.",
+            "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
+            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet mutes between words.",
             "4. In Windows Sound settings, set CABLE Input and CABLE Output to 48000 Hz (Properties → Advanced).",
             "5. Windows Settings → System → Sound → your mic: Audio enhancements off.",
         ];
@@ -311,11 +311,11 @@ mod imp {
         pub const FOUND: &str = "The MicClean device is installed";
         pub const MISSING: &str = "The MicClean device isn't installed (it asks for your password once)";
         pub const GET: &str = "Install it";
-        /// "Then in Discord" in Setup. MicClean sets the device to 48000 Hz itself.
+        /// Steps for connecting your voice app in Setup. Tacet sets the device to 48000 Hz itself.
         pub const STEPS: &[&str] = &[
-            "1. Voice & Video → Input Device: MicClean. Not in the list? Quit Discord and open it again.",
-            "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. MicClean does these.",
-            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. MicClean mutes between words.",
+            "1. In your voice or recording app, set Input Device to MicClean. Not in the list? Quit and reopen that app.",
+            "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
+            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet mutes between words.",
         ];
 
         /// As a mic, MicClean would hear itself.

@@ -23,7 +23,8 @@ const COLORS: [Color32; BANDS] = [
     Color32::from_rgb(80, 170, 250),
     Color32::from_rgb(190, 125, 250),
 ];
-pub const AMBER: Color32 = Color32::from_rgb(240, 190, 50);
+#[allow(dead_code)]
+pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc6, 0x61);
 
 fn hz(f: f32) -> String {
     if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") }
@@ -167,7 +168,7 @@ impl EqEditor {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, pal.field);
+        painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
         for (f, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1e3, "1k"), (2e3, "2k"), (5e3, "5k"), (1e4, "10k")] {
             let x = x_of(f);
             painter.vline(x, rect.y_range(), Stroke::new(1.0, pal.divider));
@@ -175,7 +176,7 @@ impl EqEditor {
         }
         for db in [-12.0, -6.0, 0.0, 6.0, 12.0] {
             let y = y_of(db);
-            painter.hline(rect.x_range(), y, Stroke::new(1.0, if db == 0.0 { pal.control_stroke } else { pal.divider }));
+            painter.hline(rect.x_range(), y, Stroke::new(1.0, if db == 0.0 { pal.stroke2.gamma_multiply(0.5) } else { pal.divider }));
             let t = if db == 0.0 { "0".to_string() } else { format!("{db:+.0}") };
             painter.text(Pos2::new(rect.right() - 4.0, y - 1.0), Align2::RIGHT_BOTTOM, t, FontId::proportional(10.0), pal.text2);
         }
@@ -185,8 +186,8 @@ impl EqEditor {
         let spec_pts: Vec<Pos2> = (0..SPEC_BINS)
             .map(|i| Pos2::new(x_of(SPEC_LO * SPEC_SPAN.powf((i as f32 + 0.5) / SPEC_BINS as f32)), y_spec(spec.0[i])))
             .collect();
-        painter.add(band_fill(spec_pts.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.accent.gamma_multiply(0.18)));
-        painter.add(Shape::line(spec_pts, Stroke::new(1.0, pal.accent.gamma_multiply(0.5))));
+        painter.add(band_fill(spec_pts.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.seg.gamma_multiply(0.75)));
+        painter.add(Shape::line(spec_pts, Stroke::new(1.0, pal.accent.gamma_multiply(0.45))));
 
         let x_at = |k: usize| rect.left() + rect.width() * k as f32 / (POINTS - 1) as f32;
         if let Some(i) = self.selected.filter(|&i| bands[i].is_some()) {
@@ -195,7 +196,7 @@ impl EqEditor {
             painter.add(band_fill(area, COLORS[i].gamma_multiply(0.22)));
         }
         let total: Vec<Pos2> = self.sum.iter().enumerate().map(|(k, &g)| Pos2::new(x_at(k), y_of(g))).collect();
-        painter.add(Shape::line(total, Stroke::new(2.0, if live { pal.text } else { pal.text2.gamma_multiply(0.5) })));
+        painter.add(Shape::line(total, Stroke::new(2.5, if live { pal.accent } else { pal.text2.gamma_multiply(0.5) })));
 
         for (i, b) in bands.iter().enumerate() {
             let Some(b) = b else { continue };
@@ -239,32 +240,47 @@ impl EqEditor {
     }
 }
 
-/// Shape, frequency, gain, Q and on/off of one band: the right-click menu and the strip under
-/// the graph. Returns true when Remove was clicked.
+/// Shape, frequency, gain, Q and on/off of one band: hardware knobs + shape selector.
+/// Returns true when Remove was clicked.
 fn band_controls(ui: &mut egui::Ui, i: usize, b: &mut Band) -> bool {
     let mut remove = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("● Band {}", i + 1)).color(COLORS[i]).font(ui::semibold(14.0)));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            remove = ui.button("Remove").clicked();
-            ui::toggle(ui, &mut b.on).on_hover_text("Bypass this band");
+    ui::faceplate_bay(ui, "", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("● Band {}", i + 1)).color(COLORS[i]).font(ui::semibold(13.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                remove = ui::button(ui, true, "Remove").clicked();
+                ui::toggle(ui, &mut b.on).on_hover_text("Enable or bypass this band");
+            });
         });
-    });
-    ui.horizontal_wrapped(|ui| {
-        for k in BandKind::ALL {
-            ui.selectable_value(&mut b.kind, k, k.name());
-        }
-    });
-    egui::Grid::new(("band", i)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-        ui.label("Frequency");
-        ui.add(egui::Slider::new(&mut b.freq, F_LO..=F_HI).logarithmic(true).suffix(" Hz").fixed_decimals(0));
-        ui.end_row();
-        ui.label("Gain");
-        ui.add_enabled(b.kind.has_gain(), egui::Slider::new(&mut b.gain_db, -RANGE..=RANGE).suffix(" dB").fixed_decimals(1));
-        ui.end_row();
-        ui.label("Q");
-        ui.add(egui::Slider::new(&mut b.q, 0.1..=18.0).logarithmic(true).fixed_decimals(2));
-        ui.end_row();
+        ui.add_space(6.0);
+        let choices: [(BandKind, &str); 6] = [
+            (BandKind::Bell, "Bell"),
+            (BandKind::LowShelf, "Low shelf"),
+            (BandKind::HighShelf, "High shelf"),
+            (BandKind::LowCut, "Low cut"),
+            (BandKind::HighCut, "High cut"),
+            (BandKind::Notch, "Notch"),
+        ];
+        ui::seg_choice(ui, &mut b.kind, &choices);
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(14.0, 8.0);
+            ui::Knob::new("Frequency", &mut b.freq, F_LO, F_HI, 1.0, 1000.0, "Hz")
+                .size(ui::KnobSize::Medium)
+                .log()
+                .show(ui);
+            ui.add_enabled_ui(b.kind.has_gain(), |ui| {
+                ui::Knob::new("Gain", &mut b.gain_db, -RANGE, RANGE, 0.5, 0.0, "dB")
+                    .size(ui::KnobSize::Medium)
+                    .decimals(1)
+                    .show(ui);
+            });
+            ui::Knob::new("Width", &mut b.q, 0.1, 18.0, 0.1, 0.707, "Q")
+                .size(ui::KnobSize::Small)
+                .log()
+                .decimals(2)
+                .show(ui);
+        });
     });
     remove
 }
@@ -288,7 +304,7 @@ fn level_graph(
     let x_of = |db: f32| rect.left() + rect.width() * ((db - lo) / -lo).clamp(0.0, 1.0);
     let y_of = |db: f32| rect.bottom() - rect.height() * ((db - lo) / -lo).clamp(0.0, 1.0);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, pal.field);
+    painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     let mut g = lo + step;
     while g < 0.0 {
         painter.vline(x_of(g), rect.y_range(), Stroke::new(1.0, pal.divider));
@@ -301,38 +317,47 @@ fn level_graph(
     painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, "in", FontId::proportional(10.0), pal.text2);
     painter.text(rect.left_top() + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "out", FontId::proportional(10.0), pal.text2);
     let dash = |db: f32, color: Color32| {
-        painter.extend(Shape::dashed_line(&[Pos2::new(x_of(db), rect.top()), Pos2::new(x_of(db), rect.bottom())], Stroke::new(1.0, color), 4.0, 4.0));
+        painter.extend(Shape::dashed_line(&[Pos2::new(x_of(db), rect.top()), Pos2::new(x_of(db), rect.bottom())], Stroke::new(1.5, color), 5.0, 4.0));
     };
-    painter.extend(Shape::dashed_line(&[rect.left_bottom(), rect.right_top()], Stroke::new(1.0, pal.control_stroke), 3.0, 3.0));
+    painter.extend(Shape::dashed_line(&[rect.left_bottom(), rect.right_top()], Stroke::new(1.0, pal.seg), 3.0, 3.0));
     if let Some(c) = close {
         dash(c, pal.text2);
     }
-    dash(thresh, AMBER.gamma_multiply(0.7));
+    dash(thresh, pal.warn);
     let pts: Vec<Pos2> = (0..=(-lo as i32)).map(|k| lo + k as f32).map(|i| Pos2::new(x_of(i), y_of(curve(i)))).collect();
-    painter.add(Shape::line(pts, Stroke::new(2.0, if live { AMBER } else { AMBER.gamma_multiply(0.3) })));
+    painter.add(Shape::line(pts, Stroke::new(2.5, if live { pal.accent } else { pal.accent.gamma_multiply(0.3) })));
     if let Some((i, o, color)) = dot.filter(|&(i, ..)| live && i > lo) {
-        painter.circle(Pos2::new(x_of(i), y_of(o)), 5.0, color, Stroke::new(1.5, pal.field));
+        painter.circle(Pos2::new(x_of(i), y_of(o)), 5.0, color, Stroke::new(1.5, pal.bg));
     }
     let pos = resp.interact_pointer_pos().filter(|_| resp.dragged())?;
     Some((lo + (pos.x - rect.left()) / rect.width() * -lo).round())
 }
 
-/// Compressor curve with the live level, plus a gain-reduction bar. Returns a dragged threshold.
+/// Compressor curve with the live level, plus an eased gain-reduction bar. Returns a dragged threshold.
 pub fn comp_graph(ui: &mut egui::Ui, c: &dsp::Comp, m: &dsp::FxMeter) -> Option<f32> {
     let pal = ui::pal(ui);
     let gr = -m.change_db;
     ui.horizontal(|ui| {
-        let dot = (m.level_db, m.level_db - gr + c.makeup_db, pal.text);
+        let dot = (m.level_db, m.level_db - gr + c.makeup_db, pal.accent);
         let t = level_graph(ui, -60.0, 12.0, c.threshold_db, None, |i| dsp::comp_curve_db(c, i), Some(dot));
-        let (bar, _) = ui.allocate_exact_size(Vec2::new(10.0, 200.0), Sense::hover());
-        ui.painter().rect_filled(bar, 3.0, pal.field);
-        let h = bar.height() * (gr / 24.0).clamp(0.0, 1.0);
-        ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width(), h)), 3.0, AMBER);
+        let (bar, resp) = ui.allocate_exact_size(Vec2::new(12.0, 200.0), Sense::hover());
+        ui.painter().rect(bar, 4.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+        let frac = (gr / 24.0).clamp(0.0, 1.0);
+        let eased = if ui::reduced_motion() {
+            frac
+        } else {
+            ui.ctx().animate_value_with_time(resp.id.with("gr"), frac, 0.25)
+        };
+        let h = bar.height() * eased;
+        if h > 0.5 {
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width(), h)), 3.0, pal.warn);
+        }
         ui.vertical(|ui| {
-            ui.label(RichText::new(format!("-{gr:.1} dB")).font(ui::semibold(20.0)));
+            ui.label(RichText::new(format!("−{gr:.1} dB")).font(ui::semibold(20.0)).color(if gr > 0.5 { pal.warn } else { pal.accent }));
             ui.label(RichText::new("gain reduction").small().color(pal.text2));
             ui.add_space(8.0);
-            ui.label(RichText::new("Drag across the graph to move the threshold.").small().color(pal.text2));
+            ui.label(RichText::new("Mint: curve · Amber: threshold").small().color(pal.text2));
+            ui.label(RichText::new("Drag graph to move threshold.").small().color(pal.text2));
         });
         t
     })
@@ -395,16 +420,21 @@ impl<T: Copy, const N: usize> History<T, N> {
 /// Horizontal bar from `lo` to `hi` with an optional marker line (a threshold or a ceiling).
 pub fn meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, mark: Option<f32>, color: Color32) {
     let pal = ui::pal(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
     let frac = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-    ui.painter().rect_filled(rect, 4.0, pal.control_stroke);
-    let f = frac(value);
-    if f > 0.0 {
-        ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())), 4.0, color);
+    ui.painter().rect_filled(rect, 3.0, pal.control);
+    let target = frac(value);
+    let f = if ui::reduced_motion() {
+        target
+    } else {
+        ui.ctx().animate_value_with_time(resp.id.with("m"), target, 0.25)
+    };
+    if f > 0.005 {
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())), 3.0, color);
     }
     if let Some(m) = mark {
         let x = rect.left() + rect.width() * frac(m);
-        ui.painter().vline(x, rect.y_range().expand(3.0), Stroke::new(2.0, pal.text));
+        ui.painter().vline(x, rect.y_range().expand(3.0), Stroke::new(2.0, pal.warn));
     }
 }
 
@@ -432,47 +462,48 @@ pub fn meter_row(ui: &mut egui::Ui, label: &str, value: f32, lo: f32, hi: f32, m
     });
 }
 
-/// Mic spectrum against the denoised one, with what noise removal took out shaded red.
+/// Mic spectrum against the denoised one, with what noise removal took out shaded amber.
 pub fn denoise_view(ui: &mut egui::Ui, m: &Meters) {
     let pal = ui::pal(ui);
     let live = ui.is_enabled();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 110.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, pal.field);
+    painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     let x = |i: usize| rect.left() + rect.width() * (i as f32 + 0.5) / SPEC_BINS as f32;
     let y = |db: f32| rect.bottom() - rect.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0);
     let clean = |i: usize| if live { m.spec_clean.0[i] } else { m.spec_in.0[i] };
     let removed = (0..SPEC_BINS).map(|i| (Pos2::new(x(i), y(m.spec_in.0[i].max(clean(i)))), Pos2::new(x(i), y(clean(i)))));
-    painter.add(band_fill(removed, Color32::from_rgb(232, 72, 72).gamma_multiply(0.35)));
+    painter.add(band_fill(removed, pal.warn.gamma_multiply(0.35)));
     let floor = (0..SPEC_BINS).map(|i| (Pos2::new(x(i), y(clean(i))), Pos2::new(x(i), rect.bottom())));
-    painter.add(band_fill(floor, pal.accent.gamma_multiply(0.3)));
+    painter.add(band_fill(floor, pal.accent.gamma_multiply(0.28)));
     painter.add(Shape::line((0..SPEC_BINS).map(|i| Pos2::new(x(i), y(m.spec_in.0[i]))).collect(), Stroke::new(1.0, pal.text2)));
+    painter.add(Shape::line((0..SPEC_BINS).map(|i| Pos2::new(x(i), y(clean(i)))).collect(), Stroke::new(2.0, pal.accent)));
     for (f, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
         let fx = rect.left() + rect.width() * (f / SPEC_LO).ln() / SPEC_SPAN.ln();
         painter.vline(fx, rect.y_range(), Stroke::new(1.0, pal.divider));
         painter.text(Pos2::new(fx + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, label, FontId::proportional(10.0), pal.text2);
     }
-    let text = if live { format!("Removing {:.0} dB", m.denoise_db) } else { "Off".into() };
-    painter.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, text, FontId::proportional(13.0), pal.text);
-    painter.text(rect.right_top() + Vec2::new(-8.0, 6.0), Align2::RIGHT_TOP, "grey: mic · blue: kept · red: removed", FontId::proportional(10.0), pal.text2);
+    let text = if live { format!("Removing −{:.0} dB", m.denoise_db) } else { "Off".into() };
+    painter.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, text, ui::semibold(12.0), pal.accent);
+    painter.text(rect.right_top() + Vec2::new(-8.0, 6.0), Align2::RIGHT_TOP, "grey: mic · mint: kept · amber: removed", FontId::proportional(10.0), pal.text2);
 }
 
 /// Line graph of a history, oldest on the left. `zero` draws a reference line there.
 pub fn history_graph<const N: usize>(ui: &mut egui::Ui, h: &History<f32, N>, lo: f32, hi: f32, zero: Option<f32>, color: Color32, span: &str) {
     let pal = ui::pal(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 80.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 96.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, pal.field);
+    painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     let y = |v: f32| rect.bottom() - rect.height() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     if let Some(z) = zero {
-        painter.hline(rect.x_range(), y(z), Stroke::new(1.0, pal.control_stroke));
+        painter.hline(rect.x_range(), y(z), Stroke::new(1.0, pal.stroke2.gamma_multiply(0.5)));
     }
     let pts: Vec<Pos2> = h.iter().enumerate().map(|(k, v)| Pos2::new(rect.left() + rect.width() * k as f32 / (N - 1) as f32, y(v))).collect();
     painter.add(Shape::line(pts, Stroke::new(2.0, if ui.is_enabled() { color } else { pal.text2 })));
     let small = FontId::proportional(10.0);
-    painter.text(rect.left_top() + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, format!("{hi:+.0} dB"), small.clone(), pal.text2);
-    painter.text(rect.left_bottom() + Vec2::new(4.0, -2.0), Align2::LEFT_BOTTOM, format!("{lo:+.0} dB"), small.clone(), pal.text2);
-    painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, span, small, pal.text2);
+    painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, format!("{hi:+.0} dB"), small.clone(), pal.text2);
+    painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, format!("{lo:+.0} dB"), small.clone(), pal.text2);
+    painter.text(rect.right_bottom() + Vec2::new(-6.0, -4.0), Align2::RIGHT_BOTTOM, span, small, pal.text2);
 }
 
 /// "A3 +12 cents" for a frequency.
@@ -500,9 +531,9 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
             };
             ui.label(RichText::new(state).small().color(if m.gate_open { pal.good } else { pal.text2 }));
         });
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 110.0), Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, pal.field);
+        painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
         let (lo, hi) = (65.0f32.log2(), 1100.0f32.log2());
         let y = |f: f32| rect.bottom() - rect.height() * ((f.log2() - lo) / (hi - lo));
         for (octave, f) in [(2, 65.41f32), (3, 130.81), (4, 261.63), (5, 523.25), (6, 1046.5)] {
@@ -526,6 +557,7 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
 }
 
 /// What a signal-chain row's bar shows.
+#[allow(dead_code)]
 pub enum RowBar {
     Empty,
     /// A level, filled from the left over -60..0 dB.
@@ -538,6 +570,7 @@ pub enum RowBar {
 
 /// One step of the signal chain: its switch (or an icon), name, live bar, value and a
 /// chevron. Clicking anywhere but the switch opens or closes its settings.
+#[allow(dead_code)]
 pub fn rack_row(ui: &mut egui::Ui, on: Option<&mut bool>, icon: &str, name: &str, bar: &RowBar, value: &str, open: bool) -> egui::Response {
     let pal = ui::pal(ui);
     ui.horizontal(|ui| {
@@ -554,7 +587,7 @@ pub fn rack_row(ui: &mut egui::Ui, on: Option<&mut bool>, icon: &str, name: &str
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click_and_drag());
         let painter = ui.painter();
         if resp.hovered() {
-            painter.rect_filled(rect.expand2(Vec2::new(4.0, 2.0)), 4.0, pal.nav_hover);
+            painter.rect_filled(rect.expand2(Vec2::new(4.0, 2.0)), 4.0, pal.control_hover);
         }
         let y = rect.center().y;
         let chevron = if open { ui::icon::CHEVRON_DOWN } else { ui::icon::CHEVRON_RIGHT };
@@ -573,6 +606,7 @@ pub fn rack_row(ui: &mut egui::Ui, on: Option<&mut bool>, icon: &str, name: &str
     .inner
 }
 
+#[allow(dead_code)]
 fn row_bar(painter: &egui::Painter, r: Rect, bar: &RowBar, pal: &ui::Palette) {
     let x = |v: f32, lo: f32, hi: f32| r.left() + r.width() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     if !matches!(bar, RowBar::Curve(_)) {

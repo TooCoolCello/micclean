@@ -1,5 +1,7 @@
-//! The Windows plugin host: searching, loading and running VST3 and CLAP plugins, each in a
-//! child process of its own, and their editor windows.
+//! The Windows plugin host: searching, loading and running VST3, VST2 and CLAP plugins, each
+//! in a child process of its own, and their editor windows.
+
+mod vst2;
 
 use super::{Entry, Format, Info, Procs, Search};
 use crate::dsp::{FRAME, SR};
@@ -38,11 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 // ---------------------------------------------------------------------------------------------
 // Searching
 
-/// The usual folders, both formats: where installers put plugins.
-pub fn default_dirs() -> Vec<PathBuf> {
-    let mut v = dirs(Format::Vst3);
-    v.extend(dirs(Format::Clap));
-    v
+/// The usual folders, every format: where installers put plugins.
+pub fn default_dirs() -> Vec<(PathBuf, Format)> {
+    Format::ALL.into_iter().flat_map(|f| dirs(f).into_iter().map(move |d| (d, f))).collect()
 }
 
 fn dirs(format: Format) -> Vec<PathBuf> {
@@ -52,22 +52,56 @@ fn dirs(format: Format) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = match format {
         Format::Clap => std::env::var_os("CLAP_PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default(),
         Format::Vst3 => Vec::new(),
+        // VST2 has no one place: the folder installers share in the registry, then the usual ones.
+        Format::Vst2 => {
+            let pf = env("ProgramFiles");
+            let mut v: Vec<PathBuf> = vst2_registry_dir().into_iter().collect();
+            v.extend(pf.iter().flat_map(|p| [p.join("VSTPlugins"), p.join("Steinberg").join("VSTPlugins")]));
+            v.extend(common.iter().map(|c| c.join("Steinberg").join("VST2")));
+            v
+        }
     };
     v.extend([common, local].into_iter().flatten().map(|d| d.join(sub)));
+    let mut seen = Vec::new();
+    v.retain(|d| {
+        let k = d.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase();
+        !seen.contains(&k) && {
+            seen.push(k);
+            true
+        }
+    });
     v
 }
 
-/// Every plugin file in the usual folders and in `extra` (folders you added, both formats).
-pub fn files(extra: &[PathBuf]) -> Vec<(Format, PathBuf)> {
+/// HKLM\SOFTWARE\VST's VSTPluginsPath, where VST2 installers ask each other to put plugins.
+fn vst2_registry_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let (key, val): (Vec<u16>, Vec<u16>) = ("SOFTWARE\\VST".encode_utf16().chain([0]).collect(), "VSTPluginsPath".encode_utf16().chain([0]).collect());
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated names and a buffer of `len` bytes.
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len) };
+    let n = (len as usize / 2).saturating_sub(1);
+    (r == 0 && n > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+/// Every plugin file in the usual folders (minus `skip`) and in `extra`.
+pub fn files_with_skip(extra: &[PathBuf], skip: &[PathBuf]) -> Vec<(Format, PathBuf)> {
     let mut out = Vec::new();
-    for f in [Format::Vst3, Format::Clap] {
-        for d in dirs(f).iter().chain(extra) {
+    for f in Format::ALL {
+        for d in dirs(f).iter().filter(|d| !skip.contains(d)).chain(extra) {
             walk(d, f, &mut out, 0);
         }
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// Every plugin file in the usual folders and in `extra` (folders you added, both formats).
+#[allow(dead_code)]
+pub fn files(extra: &[PathBuf]) -> Vec<(Format, PathBuf)> {
+    files_with_skip(extra, &[])
 }
 
 fn walk(dir: &Path, f: Format, out: &mut Vec<(Format, PathBuf)>, depth: u32) {
@@ -81,20 +115,20 @@ fn walk(dir: &Path, f: Format, out: &mut Vec<(Format, PathBuf)>, depth: u32) {
                 let Ok(inner) = std::fs::read_dir(p.join("Contents").join("x86_64-win")) else { continue };
                 out.extend(inner.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3"))).map(|p| (f, p)));
             }
-            (Format::Vst3, Some("vst3"), false) | (Format::Clap, Some("clap"), false) => out.push((f, p)),
+            (Format::Vst3, Some("vst3"), false) | (Format::Clap, Some("clap"), false) | (Format::Vst2, Some("dll"), false) => out.push((f, p)),
             (_, _, true) if depth < 6 => walk(&p, f, out, depth + 1),
             _ => {}
         }
     }
 }
 
-/// `micclean --scan-plugin <vst3|clap> <file>`: prints the file's effects as JSON lines.
+/// `micclean --scan-plugin <vst3|vst2|clap> <file>`: prints the file's effects as JSON lines.
 pub fn scan_main(args: &[String]) {
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
     // A plugin that crashes here just ends this copy: no "stopped working" box to wait on.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let (Some(f), Some(path)) = (args.first(), args.get(1)) else { return };
-    let format = if f == "clap" { Format::Clap } else { Format::Vst3 };
+    let Some(format) = Format::parse(f) else { return };
     match scan_file(format, Path::new(path)) {
         Ok(list) => {
             for i in list {
@@ -114,6 +148,7 @@ pub fn scan_file(format: Format, path: &Path) -> Result<Vec<Info>, String> {
         match format {
             Format::Vst3 => vst3_classes(&lib)?,
             Format::Clap => clap_descriptors(&lib)?,
+            Format::Vst2 => vst2::list(&lib)?,
         }
     };
     Ok(list.into_iter().map(|(uid, name, vendor)| Info { format, path: path.into(), uid, name, vendor }).collect())
@@ -121,31 +156,56 @@ pub fn scan_file(format: Format, path: &Path) -> Result<Vec<Info>, String> {
 
 /// Searches every plugin file, four at a time, each in its own child process. One that hangs
 /// (a licence window nobody sees) is given up after 20 s.
+#[allow(dead_code)]
 pub fn search(extra: Vec<PathBuf>) -> Arc<Mutex<Search>> {
+    search_with_skip(extra, Vec::new())
+}
+
+/// Searches plugin folders, skipping any default folders the user removed in Settings.
+pub fn search_with_skip(extra: Vec<PathBuf>, skip: Vec<PathBuf>) -> Arc<Mutex<Search>> {
     let s = Arc::new(Mutex::new(Search::default()));
     let out = s.clone();
     std::thread::spawn(move || {
         let Ok(exe) = std::env::current_exe() else { return };
-        let files = files(&extra);
+        let files = files_with_skip(&extra, &skip);
         let total = files.len();
-        out.lock().unwrap().progress = (0, total);
+        {
+            let mut lock = out.lock().unwrap();
+            lock.progress = (0, total);
+            lock.current_dir = files
+                .first()
+                .and_then(|(_, p)| p.parent())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+        }
         let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let found = Mutex::new(Vec::new());
         std::thread::scope(|sc| {
             for _ in 0..4 {
                 sc.spawn(|| {
                     while let Some((f, path)) = files.get(next.fetch_add(1, Relaxed)) {
+                        if let Some(parent) = path.parent() {
+                            out.lock().unwrap().current_dir = parent.display().to_string();
+                        }
                         let list = scan_child(&exe, *f, path);
-                        found.lock().unwrap().extend(list);
+                        let fc = {
+                            let mut fnd = found.lock().unwrap();
+                            fnd.extend(list);
+                            fnd.len()
+                        };
                         let n = done.fetch_add(1, Relaxed) + 1;
-                        out.lock().unwrap().progress = (n, total);
+                        let mut lock = out.lock().unwrap();
+                        lock.progress = (n, total);
+                        lock.found_count = fc;
                     }
                 });
             }
         });
         let mut found = found.into_inner().unwrap();
         found.sort_by_key(|i| (i.name.to_lowercase(), i.format));
-        out.lock().unwrap().found = Some(found);
+        let mut lock = out.lock().unwrap();
+        lock.found_count = found.len();
+        lock.found = Some(found);
     });
     s
 }
@@ -181,7 +241,7 @@ fn scan_child(exe: &Path, format: Format, path: &Path) -> Vec<Info> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    let arg = if format == Format::Clap { "clap" } else { "vst3" };
+    let arg = format.name();
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let child = Command::new(exe).arg("--scan-plugin").arg(arg).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn();
     let Ok(mut child) = child else { return Vec::new() };
@@ -257,6 +317,8 @@ impl Lib {
                         return Err("The plugin didn't start".into());
                     }
                 }
+                // Each instance comes from its entry point (vst2::make).
+                Format::Vst2 => {}
             }
         }
         lib.ready = true;
@@ -298,6 +360,7 @@ impl Drop for Lib {
                             deinit();
                         }
                     }
+                    Format::Vst2 => {}
                 }
             }
             FreeLibrary(self.module);
@@ -892,6 +955,10 @@ enum Run {
         out_bus: Vec<clap_audio_buffer>,
         steady: i64,
     },
+    /// One bus each way: the channel pointers are Local's own.
+    Vst2 {
+        effect: *mut vst2::AEffect,
+    },
 }
 
 // SAFETY: the sound thread only reaches it through the Mutex, and each format allows process
@@ -984,6 +1051,13 @@ impl Local {
                     *steady += n as i64;
                     p.process.is_some_and(|f| f(*plugin, &pr) != CLAP_PROCESS_ERROR)
                 }
+                Run::Vst2 { effect } => {
+                    // Switched on at load (effMainsChanged, effStartProcess), on the GUI thread.
+                    self.started = true;
+                    let f = (**effect).process_replacing.expect("checked at load");
+                    f(*effect, self._in_ptrs.as_ptr() as *const *const f32, self._out_ptrs.as_mut_ptr(), n as i32);
+                    true
+                }
             }
         };
         if ok {
@@ -1008,6 +1082,8 @@ impl Local {
                             f(*plugin);
                         }
                     }
+                    // Switched off in Loaded's drop, with the rest of its GUI-thread calls.
+                    Run::Vst2 { .. } => {}
                 }
             }
             self.started = false;
@@ -1045,6 +1121,9 @@ enum Plug {
         plugin: *const clap_plugin,
         host: Box<ClapHost>,
     },
+    Vst2 {
+        effect: vst2::Effect,
+    },
 }
 
 impl Loaded {
@@ -1057,6 +1136,7 @@ impl Loaded {
             match info.format {
                 Format::Vst3 => load_vst3(&lib, info, state)?,
                 Format::Clap => load_clap(&lib, info, state)?,
+                Format::Vst2 => load_vst2(&lib, info, state)?,
             }
         };
         let (main_in, main_out) = (ins.first().copied().unwrap_or(0), outs[0]);
@@ -1081,6 +1161,7 @@ impl Loaded {
                     b.data32 = unsafe { op.add(s) };
                 }
             }
+            Run::Vst2 { .. } => {}
         }
         Ok(Loaded { info: info.clone(), local: Arc::new(Mutex::new(proc)), editor_error: None, plug, editor: None, _lib: lib })
     }
@@ -1106,6 +1187,34 @@ impl Loaded {
                     }
                     v
                 }
+                Plug::Vst2 { effect } => {
+                    let a = effect.get();
+                    if a.flags & vst2::FLAG_PROGRAM_CHUNKS != 0 {
+                        let mut data: *mut c_void = null_mut();
+                        let n = effect.call(vst2::GET_CHUNK, 0, 0, (&mut data as *mut *mut c_void).cast(), 0.0);
+                        if data.is_null() || n <= 0 {
+                            return Vec::new();
+                        }
+                        std::slice::from_raw_parts(data as *const u8, n as usize).to_vec()
+                    } else {
+                        // No settings blob: every parameter's value.
+                        let get = a.get_parameter;
+                        (0..a.num_params).flat_map(|i| get.map_or(0.0, |g| g(effect.0, i)).to_le_bytes()).collect()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Its window, made: VST3's view, CLAP's gui, VST2's editor. GUI thread.
+    fn new_editor(&self, dpi: u32) -> Result<Editor, String> {
+        let title = format!("{} · Tacet", self.info.name);
+        // SAFETY: GUI-thread calls on a live plugin; the window outlives the view (closed first).
+        unsafe {
+            match &self.plug {
+                Plug::Vst3 { ctrl, .. } => open_vst3_editor(ctrl, &title, dpi),
+                Plug::Clap { plugin, host } => open_clap_editor(*plugin, host, &title, dpi),
+                Plug::Vst2 { effect } => open_vst2_editor(effect, &title, dpi),
             }
         }
     }
@@ -1114,23 +1223,39 @@ impl Loaded {
         self.editor.is_some()
     }
 
-    /// Opens the plugin's own window at `dpi` (or brings it forward). Its own window, not one
-    /// owned by MicClean's: that would tie the two processes' input together, and a hung plugin
-    /// would hang MicClean's window with it.
+    /// Opens the plugin's own window at `dpi` (or brings it forward / pops it out). Its own window,
+    /// not one owned by Tacet's: that would tie the two processes' input together, and a hung plugin
+    /// would hang Tacet's window with it.
     fn open_editor(&mut self, dpi: u32, dark: bool) {
-        if let Some(e) = &self.editor {
-            unsafe { wm::SetForegroundWindow(e.hwnd) };
+        if let Some(e) = &mut self.editor {
+            if e.docked {
+                e.docked = false;
+                let st = style(e.resizable);
+                let (w, h) = e.win.last.get();
+                let (ww, wh) = window_size(st, dpi, w.max(200), h.max(120));
+                unsafe {
+                    wm::SetWindowLongW(e.hwnd, wm::GWL_STYLE, st as i32);
+                    let ex = wm::GetWindowLongW(e.hwnd, wm::GWL_EXSTYLE) as u32 & !wm::WS_EX_TOOLWINDOW;
+                    wm::SetWindowLongW(e.hwnd, wm::GWL_EXSTYLE, ex as i32);
+                    wm::SetWindowPos(
+                        e.hwnd,
+                        wm::HWND_NOTOPMOST,
+                        0,
+                        0,
+                        ww,
+                        wh,
+                        wm::SWP_NOMOVE | wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+                    );
+                }
+                crate::ui::title_bar(e.hwnd as isize, dark);
+            }
+            unsafe {
+                wm::ShowWindow(e.hwnd, wm::SW_SHOW);
+                wm::SetForegroundWindow(e.hwnd);
+            }
             return;
         }
-        let title = format!("{} · MicClean", self.info.name);
-        // SAFETY: GUI-thread calls on a live plugin; the window outlives the view (closed first).
-        let r = unsafe {
-            match &self.plug {
-                Plug::Vst3 { ctrl, .. } => open_vst3_editor(ctrl, &title, dpi),
-                Plug::Clap { plugin, host } => open_clap_editor(*plugin, host, &title, dpi),
-            }
-        };
-        match r {
+        match self.new_editor(dpi) {
             Ok(e) => {
                 crate::ui::title_bar(e.hwnd as isize, dark);
                 unsafe {
@@ -1141,6 +1266,61 @@ impl Loaded {
                 self.editor_error = None;
             }
             Err(why) => self.editor_error = Some(why),
+        }
+    }
+
+    /// Docks the plugin editor as an unowned borderless window positioned inside Tacet's detail pane.
+    fn dock_editor(&mut self, x: i32, y: i32, w: i32, h: i32, dpi: u32, dark: bool) {
+        if self.editor.is_none() {
+            match self.new_editor(dpi) {
+                Ok(e) => {
+                    crate::ui::title_bar(e.hwnd as isize, dark);
+                    self.editor = Some(e);
+                    self.editor_error = None;
+                }
+                Err(why) => {
+                    self.editor_error = Some(why);
+                    return;
+                }
+            }
+        }
+        let Some(e) = &mut self.editor else { return };
+        if !e.docked {
+            e.docked = true;
+            unsafe {
+                let st = wm::WS_POPUP | wm::WS_CLIPCHILDREN;
+                wm::SetWindowLongW(e.hwnd, wm::GWL_STYLE, st as i32);
+                let ex = (wm::GetWindowLongW(e.hwnd, wm::GWL_EXSTYLE) as u32) | wm::WS_EX_TOOLWINDOW;
+                wm::SetWindowLongW(e.hwnd, wm::GWL_EXSTYLE, ex as i32);
+            }
+        }
+        let (pw, ph) = (w.max(120), h.max(80));
+        let (dx, dy, dw, dh) = if e.resizable {
+            (x, y, pw, ph)
+        } else {
+            let (nw, nh) = e.win.last.get();
+            let cw = nw.max(100).min(pw);
+            let ch = nh.max(60).min(ph);
+            (x + (pw - cw) / 2, y + (ph - ch) / 2, cw, ch)
+        };
+        unsafe {
+            wm::SetWindowPos(
+                e.hwnd,
+                wm::HWND_TOPMOST,
+                dx,
+                dy,
+                dw,
+                dh,
+                wm::SWP_NOACTIVATE | wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn hide_editor(&mut self) {
+        if let Some(e) = &self.editor
+            && e.docked
+        {
+            unsafe { wm::ShowWindow(e.hwnd, wm::SW_HIDE) };
         }
     }
 
@@ -1159,6 +1339,10 @@ impl Loaded {
                         g.destroy.map(|f| f(*plugin));
                     }
                     host.hwnd.store(0, Relaxed);
+                }
+                (View::Vst2, Plug::Vst2 { effect }) => {
+                    effect.call(vst2::EDIT_CLOSE, 0, 0, null_mut(), 0.0);
+                    vst2::EDITOR_HWND.store(0, Relaxed);
                 }
                 _ => {}
             }
@@ -1194,6 +1378,10 @@ impl Loaded {
             }
         }
         let Some(e) = &self.editor else { return };
+        if let Plug::Vst2 { effect } = &self.plug {
+            // SAFETY: GUI thread; its editor is open. VST2 editors redraw on these.
+            unsafe { effect.call(vst2::EDIT_IDLE, 0, 0, null_mut(), 0.0) };
+        }
         if e.win.close.get() || unsafe { wm::IsWindow(e.hwnd) } == 0 {
             self.close_editor();
             return;
@@ -1244,6 +1432,11 @@ impl Drop for Loaded {
                 Plug::Clap { plugin, .. } => {
                     (**plugin).deactivate.map(|f| f(*plugin));
                     (**plugin).destroy.map(|f| f(*plugin));
+                }
+                Plug::Vst2 { effect } => {
+                    effect.call(vst2::STOP_PROCESS, 0, 0, null_mut(), 0.0);
+                    effect.call(vst2::MAINS_CHANGED, 0, 0, null_mut(), 0.0);
+                    effect.call(vst2::CLOSE, 0, 0, null_mut(), 0.0);
                 }
             }
         }
@@ -1415,6 +1608,71 @@ unsafe fn load_clap(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, 
     Ok((Plug::Clap { plugin, host }, run, ins, outs))
 }
 
+/// # Safety
+/// GUI thread; `lib` is a loaded VST2 library.
+unsafe fn load_vst2(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
+    let effect = unsafe { vst2::make(lib, &info.uid)? };
+    let close = |e: &vst2::Effect| unsafe { e.call(vst2::CLOSE, 0, 0, null_mut(), 0.0) };
+    if let Err(why) = vst2::usable(effect.get()) {
+        close(&effect);
+        return Err(why);
+    }
+    let a = effect.get();
+    unsafe {
+        effect.call(vst2::SET_SAMPLE_RATE, 0, 0, null_mut(), SR);
+        effect.call(vst2::SET_BLOCK_SIZE, 0, FRAME as isize, null_mut(), 0.0);
+        if !state.is_empty() {
+            if a.flags & vst2::FLAG_PROGRAM_CHUNKS != 0 {
+                effect.call(vst2::SET_CHUNK, 0, state.len() as isize, state.as_ptr() as *mut c_void, 0.0);
+            } else if let Some(set) = a.set_parameter {
+                for (i, v) in state.as_chunks::<4>().0.iter().enumerate().take(a.num_params.max(0) as usize) {
+                    set(effect.0, i as i32, f32::from_le_bytes(*v));
+                }
+            }
+        }
+        effect.call(vst2::MAINS_CHANGED, 0, 1, null_mut(), 0.0);
+        effect.call(vst2::START_PROCESS, 0, 0, null_mut(), 0.0);
+    }
+    let ins = if a.num_inputs > 0 { vec![a.num_inputs as usize] } else { Vec::new() };
+    let outs = vec![a.num_outputs as usize];
+    Ok((Plug::Vst2 { effect: vst2::Effect(effect.0) }, Run::Vst2 { effect: effect.0 }, ins, outs))
+}
+
+/// # Safety
+/// GUI thread; `effect` is a live, opened VST2 plugin.
+unsafe fn open_vst2_editor(effect: &vst2::Effect, title: &str, dpi: u32) -> Result<Editor, String> {
+    if effect.get().flags & vst2::FLAG_HAS_EDITOR == 0 {
+        return Err("This plugin has no window".into());
+    }
+    let rect = || -> (i32, i32) {
+        let mut r: *mut vst2::ERect = null_mut();
+        unsafe { effect.call(vst2::EDIT_GET_RECT, 0, 0, (&mut r as *mut *mut vst2::ERect).cast(), 0.0) };
+        match unsafe { r.as_ref() } {
+            Some(r) => ((r.right - r.left) as i32, (r.bottom - r.top) as i32),
+            None => (0, 0),
+        }
+    };
+    // The scale hint some VST2 editors take (iZotope's, JUCE's): 'PreS' 'AeCs'.
+    unsafe { effect.call(vst2::VENDOR_SPECIFIC, i32::from_be_bytes(*b"PreS"), i32::from_be_bytes(*b"AeCs") as isize, null_mut(), dpi as f32 / 96.0) };
+    let (w, h) = rect();
+    let win = Rc::new(WinState::default());
+    // VST2 has no way to ask an editor to resize, so its window keeps the size the editor picks.
+    let hwnd = make_window(title, w.max(100), h.max(60), false, dpi, &win)?;
+    vst2::EDITOR_HWND.store(hwnd as isize, Relaxed);
+    if unsafe { effect.call(vst2::EDIT_OPEN, 0, 0, hwnd, 0.0) } == 0 && rect() == (0, 0) {
+        vst2::EDITOR_HWND.store(0, Relaxed);
+        unsafe { wm::DestroyWindow(hwnd) };
+        return Err("The plugin's window didn't open".into());
+    }
+    // Many editors only know their size once open.
+    let (w, h) = rect();
+    if w > 0 && h > 0 && (w, h) != win.last.get() {
+        win.last.set((w, h));
+        set_client_size(hwnd, w, h);
+    }
+    Ok(Editor { hwnd, win, view: View::Vst2, resizable: false, docked: false })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Plugin windows
 
@@ -1422,11 +1680,14 @@ struct Editor {
     hwnd: HWND,
     win: Rc<WinState>,
     view: View,
+    resizable: bool,
+    docked: bool,
 }
 
 enum View {
     Vst3 { view: ComPtr<IPlugView>, _frame: ComWrapper<Frame> },
     Clap,
+    Vst2,
 }
 
 /// What the window procedure tells the GUI thread: closed, or resized by the user.
@@ -1554,7 +1815,7 @@ unsafe fn open_vst3_editor(ctrl: &ComPtr<IEditController>, title: &str, dpi: u32
         }
         return Err("The plugin's window didn't open".into());
     }
-    Ok(Editor { hwnd, win, view: View::Vst3 { view, _frame: frame } })
+    Ok(Editor { hwnd, win, view: View::Vst3 { view, _frame: frame }, resizable, docked: false })
 }
 
 /// # Safety
@@ -1586,7 +1847,7 @@ unsafe fn open_clap_editor(plugin: *const clap_plugin, host: &ClapHost, title: &
         }
         host.hwnd.store(hwnd as isize, Relaxed);
         g.show.map(|f| f(plugin));
-        Ok(Editor { hwnd, win, view: View::Clap })
+        Ok(Editor { hwnd, win, view: View::Clap, resizable, docked: false })
     }
 }
 
@@ -1605,8 +1866,12 @@ enum Cmd {
     /// The first line: which plugin, with its saved settings (hex).
     Load { info: Info, state: String },
     State,
-    /// Open its window at this DPI (MicClean's window's), dark or light.
+    /// Open its window at this DPI (Tacet's window's), dark or light.
     OpenEditor { dpi: u32, dark: bool },
+    /// Dock its borderless window over Tacet's detail pane rect in physical screen coords.
+    DockEditor { x: i32, y: i32, w: i32, h: i32, dpi: u32, dark: bool },
+    /// Hide a docked editor window (e.g. switched tab or window unfocused).
+    HideEditor,
     CloseEditor,
     Quit,
 }
@@ -1852,6 +2117,9 @@ pub struct Instance {
     msgs: std::sync::mpsc::Receiver<Msg>,
     ready: bool,
     editor: bool,
+    popped_out: bool,
+    dock_visible: bool,
+    last_dock: Option<(i32, i32, i32, i32)>,
     /// Its settings as it last reported them (to start with, as it was loaded with).
     state: Vec<u8>,
 }
@@ -1897,7 +2165,21 @@ impl Instance {
         let health = Arc::new(Health::default());
         let proc = Arc::new(Mutex::new(Proc { link, process, sent: 0, health: health.clone() }));
         let stdin = child.stdin.take();
-        let mut inst = Instance { info: info.clone(), editor_error: None, proc, health, stdin, child, msgs, ready: false, editor: false, state: state.to_vec() };
+        let mut inst = Instance {
+            info: info.clone(),
+            editor_error: None,
+            proc,
+            health,
+            stdin,
+            child,
+            msgs,
+            ready: false,
+            editor: false,
+            popped_out: false,
+            dock_visible: false,
+            last_dock: None,
+            state: state.to_vec(),
+        };
         inst.send(&Cmd::Load { info: info.clone(), state: to_hex(state) });
         Ok(inst)
     }
@@ -1942,20 +2224,58 @@ impl Instance {
         status
     }
 
+    #[allow(dead_code)]
     pub fn editor_open(&self) -> bool {
         self.editor
     }
 
-    /// Opens the plugin's window at the DPI of MicClean's (or brings it forward).
+    pub fn is_popped_out(&self) -> bool {
+        self.popped_out && self.editor
+    }
+
+    /// Opens or pops out the plugin's window as a normal movable window.
     pub fn open_editor(&mut self, owner: Option<isize>, dark: bool) {
         let dpi = owner.map_or(96, |o| unsafe { GetDpiForWindow(o as HWND) }).max(96);
         // The click that asked for it was ours, so its window may come to the front.
         unsafe { wm::AllowSetForegroundWindow(self.child.id()) };
         self.editor_error = None;
+        self.popped_out = true;
+        self.dock_visible = false;
+        self.last_dock = None;
         self.send(&Cmd::OpenEditor { dpi, dark });
     }
 
+    pub fn pop_out(&mut self, owner: Option<isize>, dark: bool) {
+        self.open_editor(owner, dark);
+    }
+
+    /// Docks the plugin's editor borderless over the detail pane rect (physical pixels).
+    pub fn dock_editor(&mut self, owner: Option<isize>, x: i32, y: i32, w: i32, h: i32, dark: bool) {
+        let rect = (x, y, w, h);
+        if !self.popped_out && self.dock_visible && self.last_dock == Some(rect) {
+            return;
+        }
+        let dpi = owner.map_or(96, |o| unsafe { GetDpiForWindow(o as HWND) }).max(96);
+        self.editor_error = None;
+        self.popped_out = false;
+        self.dock_visible = true;
+        self.last_dock = Some(rect);
+        self.send(&Cmd::DockEditor { x, y, w, h, dpi, dark });
+    }
+
+    pub fn hide_docked(&mut self) {
+        if self.dock_visible && !self.popped_out {
+            self.dock_visible = false;
+            self.last_dock = None;
+            self.send(&Cmd::HideEditor);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn close_editor(&mut self) {
+        self.popped_out = false;
+        self.dock_visible = false;
+        self.last_dock = None;
         self.send(&Cmd::CloseEditor);
     }
 
@@ -2055,6 +2375,17 @@ impl Host {
 
     pub fn get_mut(&mut self, key: u32) -> Option<&mut Result<Instance, String>> {
         self.loaded.iter_mut().find(|(k, _)| *k == key).map(|(_, r)| r).filter(|r| r.as_ref().map_or(true, |i| i.ready))
+    }
+
+    /// Hides every docked plugin editor except `keep_key`.
+    pub fn hide_all_docked_except(&mut self, keep_key: Option<u32>) {
+        for (key, r) in &mut self.loaded {
+            if Some(*key) != keep_key
+                && let Ok(inst) = r
+            {
+                inst.hide_docked();
+            }
+        }
     }
 
     /// Starts it again next frame (after it couldn't load).
@@ -2192,6 +2523,11 @@ pub fn host_main(args: &[String]) {
                     plugin.open_editor(dpi, dark);
                     asked = true;
                 }
+                Cmd::DockEditor { x, y, w, h, dpi, dark } => {
+                    plugin.dock_editor(x, y, w, h, dpi, dark);
+                    asked = true;
+                }
+                Cmd::HideEditor => plugin.hide_editor(),
                 Cmd::CloseEditor => plugin.close_editor(),
                 Cmd::Quit => break 'run,
                 Cmd::Load { .. } => {}
@@ -2289,12 +2625,12 @@ mod tests {
         fake.join().unwrap();
     }
 
-    /// The plugin MICCLEAN_PLUGIN="<path to the DLL>|<uid>|vst3 or clap" names.
+    /// The plugin MICCLEAN_PLUGIN="<path to the DLL>|<uid>|vst3, vst2 or clap" names.
     fn test_plugin() -> Info {
         let v = std::env::var("MICCLEAN_PLUGIN").expect("MICCLEAN_PLUGIN not set");
         let mut it = v.split('|');
         let (path, uid, f) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
-        let format = if f == "clap" { Format::Clap } else { Format::Vst3 };
+        let format = Format::parse(f).expect("vst3, vst2 or clap");
         let found = scan_file(format, Path::new(path)).unwrap();
         println!("found: {:?}", found.iter().map(|i| (&i.name, &i.uid)).collect::<Vec<_>>());
         found.iter().find(|i| i.uid == uid || uid.is_empty()).expect("uid not in the file").clone()

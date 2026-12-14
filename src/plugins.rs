@@ -1,4 +1,4 @@
-//! VST3 and CLAP effect plugins in the rack.
+//! VST3, VST2 (64-bit) and CLAP effect plugins in the rack.
 //!
 //! Searching runs each plugin file in a child copy of MicClean (`--scan-plugin`), so one that
 //! crashes or hangs costs that file, not the app. Each plugin in the rack runs in a child copy
@@ -27,14 +27,24 @@ pub const SUPPORTED: bool = cfg!(windows);
 pub enum Format {
     Vst3,
     Clap,
+    /// 64-bit only. Settings that hold one can't be read by builds before VST2 support.
+    Vst2,
 }
 
 impl Format {
+    pub const ALL: [Format; 3] = [Format::Vst3, Format::Vst2, Format::Clap];
+
     pub fn name(self) -> &'static str {
         match self {
             Format::Vst3 => "VST3",
             Format::Clap => "CLAP",
+            Format::Vst2 => "VST2",
         }
+    }
+
+    /// From `name()`, any case: the scan child's argument.
+    pub fn parse(s: &str) -> Option<Format> {
+        Format::ALL.into_iter().find(|f| f.name().eq_ignore_ascii_case(s))
     }
 }
 
@@ -44,7 +54,8 @@ pub struct Info {
     pub format: Format,
     /// The DLL itself (inside a .vst3 bundle, the one for this machine).
     pub path: PathBuf,
-    /// VST3: the class ID as 32 hex digits. CLAP: the plugin ID.
+    /// VST3: the class ID as 32 hex digits. CLAP: the plugin ID. VST2: its unique ID in
+    /// decimal, or "shell:<id>" for one inside a shell (Waves' WaveShell).
     pub uid: String,
     pub name: String,
     pub vendor: String,
@@ -66,10 +77,12 @@ pub struct Entry {
 /// Each loaded plugin's audio half, by key, for the audio thread.
 pub type Procs = Vec<(u32, Arc<Mutex<Proc>>)>;
 
-/// A search in progress: files done of all, then the effects found.
+/// A search in progress: files done of all, found count, current folder, then the effects found.
 #[derive(Default)]
 pub struct Search {
     pub progress: (usize, usize),
+    pub found_count: usize,
+    pub current_dir: String,
     pub found: Option<Vec<Info>>,
 }
 
@@ -92,7 +105,13 @@ mod none {
         pub fn editor_open(&self) -> bool {
             false
         }
+        pub fn is_popped_out(&self) -> bool {
+            false
+        }
         pub fn open_editor(&mut self, _: Option<isize>, _: bool) {}
+        pub fn pop_out(&mut self, _: Option<isize>, _: bool) {}
+        pub fn dock_editor(&mut self, _: Option<isize>, _: i32, _: i32, _: i32, _: i32, _: bool) {}
+        pub fn hide_docked(&mut self) {}
         pub fn close_editor(&mut self) {}
     }
 
@@ -111,6 +130,7 @@ mod none {
         pub fn get_mut(&mut self, _: u32) -> Option<&mut Result<Instance, String>> {
             None
         }
+        pub fn hide_all_docked_except(&mut self, _: Option<u32>) {}
         pub fn retry(&mut self, _: u32) {}
         pub fn idle(&mut self) -> Vec<(u32, String)> {
             Vec::new()
@@ -119,12 +139,16 @@ mod none {
         pub fn shutdown(&mut self) {}
     }
 
-    pub fn default_dirs() -> Vec<PathBuf> {
+    pub fn default_dirs() -> Vec<(PathBuf, Format)> {
         Vec::new()
     }
 
     pub fn search(_: Vec<PathBuf>) -> Arc<Mutex<Search>> {
-        Arc::new(Mutex::new(Search { progress: (0, 0), found: Some(Vec::new()) }))
+        Arc::new(Mutex::new(Search { progress: (0, 0), found_count: 0, current_dir: String::new(), found: Some(Vec::new()) }))
+    }
+
+    pub fn search_with_skip(_: Vec<PathBuf>, _: Vec<PathBuf>) -> Arc<Mutex<Search>> {
+        Arc::new(Mutex::new(Search { progress: (0, 0), found_count: 0, current_dir: String::new(), found: Some(Vec::new()) }))
     }
 
     pub fn pick_folder(_: Option<isize>) -> Option<PathBuf> {
