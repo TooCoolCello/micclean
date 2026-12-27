@@ -60,18 +60,23 @@ impl Tables {
     }
 }
 
-/// x[in] * w[in][out], with `O` channels out.
-type Mat<const I: usize, const O: usize> = [[f32; O]; I];
+/// A matrix from `2 * H` numbers to `O`, whole numbers times a scale per output. The packer keeps
+/// each output's weights under 262144 together, so that inputs of up to 8191 can't overflow an i32.
+#[repr(C, align(64))]
+struct Mat<const H: usize, const O: usize> {
+    scale: [f32; O],
+    w: [[[i16; 2]; O]; H],
+}
 
 /// Depthwise over `T` taps, then 64 to 64 channels.
 struct Conv<const T: usize> {
-    taps: &'static Mat<T, 64>,
-    mix: &'static Mat<64, 64>,
-    bias: &'static [f32; 64],
+    taps: &'static [Row; T],
+    mix: &'static Mat<32, 64>,
+    bias: &'static Row,
 }
 
 /// Per-channel scale and offset of a skip connection.
-struct Skip(&'static [f32; 64], &'static [f32; 64]);
+struct Skip(&'static Row, &'static Row);
 
 struct Gru {
     /// What the running sums start from, their bias. Rows: 512 each of the input's part of the new
@@ -89,20 +94,20 @@ struct Gru {
 }
 
 struct Net {
-    e0: (&'static Mat<9, 64>, &'static [f32; 64]),
+    e0: (&'static Mat<5, 64>, &'static Row),
     e1: Conv<6>,
     e2: Conv<6>,
     e3: Conv<6>,
-    c0: (&'static Mat<18, 64>, &'static [f32; 64]),
+    c0: (&'static Mat<9, 64>, &'static Row),
     c1: Conv<6>,
-    c1_emb: &'static [Mat<192, 32>; 16],
-    enc_in: &'static [Mat<32, 32>; 16],
+    c1_emb: &'static [Mat<96, 32>; 16],
+    enc_in: &'static [Mat<16, 32>; 16],
     enc: Gru,
-    enc_out: &'static [Mat<32, 32>; 16],
+    enc_out: &'static [Mat<16, 32>; 16],
     lsnr: (&'static [f32; 512], &'static f32),
-    erb_in: &'static [Mat<32, 32>; 16],
+    erb_in: &'static [Mat<16, 32>; 16],
     erb: [Gru; 2],
-    erb_out: &'static [Mat<32, 32>; 16],
+    erb_out: &'static [Mat<16, 32>; 16],
     s3: Skip,
     d3: Conv<6>,
     s2: Skip,
@@ -110,11 +115,11 @@ struct Net {
     s1: Skip,
     d1: Conv<3>,
     s0: Skip,
-    mask: (&'static Mat<6, 64>, &'static f32),
-    df_in: &'static [Mat<64, 64>; 8],
+    mask: (&'static [Row; 6], &'static f32),
+    df_in: &'static [Mat<32, 64>; 8],
     df: [Gru; 3],
-    df_skip: &'static [Mat<32, 32>; 16],
-    df_out: &'static [Mat<32, 64>; 16],
+    df_skip: &'static [Mat<16, 32>; 16],
+    df_out: &'static [Mat<16, 64>; 16],
 }
 
 impl Net {
@@ -464,8 +469,9 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     // encoder, band side: 32 bands, then 16, 8 and 8 wide
     let (e0_last, e0) = st.e0.step();
     for (f, y) in e0.iter_mut().enumerate() {
-        let x: [f32; 9] = std::array::from_fn(|i| st.erb[i / 3][f + i % 3]);
-        relu::<S>(mat::<S, 9, 64>(&x, net.e0.0), net.e0.1, y);
+        let mut x = [0.0; 10];
+        (0..9).for_each(|i| x[i] = st.erb[i / 3][f + i % 3]);
+        relu::<S>(mat::<S, 5, 64>(&x, net.e0.0), net.e0.1, y);
     }
     let (e1_last, e1) = st.e1.step();
     conv::<S, 32, 16>(&net.e1, 2, e0_last, e0, e1);
@@ -480,20 +486,20 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     let (c0_last, c0) = st.c0.step();
     for (f, y) in c0.iter_mut().enumerate() {
         let x: [f32; 18] = std::array::from_fn(|i| st.bins[i % 9 / 3][i / 9][f + i % 3]);
-        relu::<S>(mat::<S, 18, 64>(&x, net.c0.0), net.c0.1, y);
+        relu::<S>(mat::<S, 9, 64>(&x, net.c0.0), net.c0.1, y);
     }
     let mut c1 = Al([ZERO; 48]);
     conv::<S, 96, 48>(&net.c1, 2, c0_last, c0, &mut c1.0);
 
     // both sides together, and what it all remembers
     let (mut x, mut emb) = (Al([0.0; 512]), Al([0.0; 512]));
-    groups::<S, 16, 192, 32>(c1.0.as_flattened(), net.c1_emb, Act::Relu, &mut x.0);
+    groups::<S, 16, 96, 32>(c1.0.as_flattened(), net.c1_emb, Act::Relu, &mut x.0);
     for (x, e) in x.0.iter_mut().zip(e3.0.as_flattened()) {
         *x += e;
     }
-    groups::<S, 16, 32, 32>(&x.0, net.enc_in, Act::Relu, &mut emb.0);
+    groups::<S, 16, 16, 32>(&x.0, net.enc_in, Act::Relu, &mut emb.0);
     gru::<S>(&net.enc, &mut st.enc, &emb.0);
-    groups::<S, 16, 32, 32>(&st.enc.h, net.enc_out, Act::Relu, &mut emb.0);
+    groups::<S, 16, 16, 32>(&st.enc.h, net.enc_out, Act::Relu, &mut emb.0);
     let mut sum = S::splat(0.0);
     for i in (0..512).step_by(S::N) {
         sum = S::fma(S::load(&emb.0[i..]), S::load(&net.lsnr.0[i..]), sum);
@@ -508,14 +514,14 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     };
 
     // band decoder: the way back up, with the encoder's layers let in at each width
-    groups::<S, 16, 32, 32>(&emb.0, net.erb_in, Act::Relu, &mut x.0);
+    groups::<S, 16, 16, 32>(&emb.0, net.erb_in, Act::Relu, &mut x.0);
     {
         let [a, b] = &mut st.erb_gru;
         gru::<S>(&net.erb[0], a, &x.0);
         gru::<S>(&net.erb[1], b, &a.h);
     }
     let mut d = Al([ZERO; 8]);
-    groups::<S, 16, 32, 32>(&st.erb_gru[1].h, net.erb_out, Act::Relu, d.0.as_flattened_mut());
+    groups::<S, 16, 16, 32>(&st.erb_gru[1].h, net.erb_out, Act::Relu, d.0.as_flattened_mut());
     let (d3_last, d3) = st.d3.step();
     skip::<S, 8>(&net.s3, &e3.0, &d.0, d3);
     conv::<S, 8, 8>(&net.d3, 1, d3_last, d3, &mut d.0);
@@ -543,17 +549,17 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     }
 
     if stage == Stage::Filter {
-        groups::<S, 8, 64, 64>(&emb.0, net.df_in, Act::Relu, &mut x.0);
+        groups::<S, 8, 32, 64>(&emb.0, net.df_in, Act::Relu, &mut x.0);
         let [a, b, c] = &mut st.df_gru;
         gru::<S>(&net.df[0], a, &x.0);
         gru::<S>(&net.df[1], b, &a.h);
         gru::<S>(&net.df[2], c, &b.h);
-        groups::<S, 16, 32, 32>(&emb.0, net.df_skip, Act::None, &mut x.0);
+        groups::<S, 16, 16, 32>(&emb.0, net.df_skip, Act::None, &mut x.0);
         for (x, h) in x.0.iter_mut().zip(&c.h) {
             *x += h;
         }
         let mut y = Al([0.0; 64 * 16]);
-        groups::<S, 16, 32, 64>(&x.0, net.df_out, Act::Tanh, &mut y.0);
+        groups::<S, 16, 16, 64>(&x.0, net.df_out, Act::Tanh, &mut y.0);
         // each group makes 6 bins of 10, and 4 of padding
         for (t, y) in st.taps.as_flattened_mut().as_chunks_mut::<60>().0.iter_mut().zip(y.0.as_chunks::<64>().0) {
             t.copy_from_slice(&y[..60]);
@@ -564,37 +570,27 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
 
 /// x * w
 #[inline(always)]
-fn mat<S: Simd, const I: usize, const O: usize>(x: &[f32; I], w: &Mat<I, O>) -> [S::V; 16] {
-    let n = O / S::N;
-    let mut a = [S::splat(0.0); 16];
-    if n <= 4 {
-        // few sums: two of each, or every add waits for the one before
-        let mut b = a;
-        for (x, w) in x.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {
-            let (p, q) = (S::splat(x[0]), S::splat(x[1]));
-            for k in 0..n {
-                a[k] = S::fma(p, S::load(&w[0][k * S::N..]), a[k]);
-                b[k] = S::fma(q, S::load(&w[1][k * S::N..]), b[k]);
-            }
-        }
-        if I % 2 == 1 {
-            let p = S::splat(x[I - 1]);
-            for k in 0..n {
-                a[k] = S::fma(p, S::load(&w[I - 1][k * S::N..]), a[k]);
-            }
-        }
-        for k in 0..n {
-            a[k] = S::add(a[k], b[k]);
-        }
-    } else {
-        for (x, w) in x.iter().zip(w) {
-            let p = S::splat(*x);
-            for k in 0..n {
-                a[k] = S::fma(p, S::load(&w[k * S::N..]), a[k]);
-            }
-        }
+fn mat<S: Simd, const H: usize, const O: usize>(x: &[f32], w: &Mat<H, O>) -> [S::V; 16] {
+    // the largest one, found on the bits: whole numbers compare 16 at a time, floats one by one
+    let top = x.iter().fold(0, |m, v| m.max(v.to_bits() as i32 & i32::MAX));
+    let step = f32::from_bits(top as u32).max(1e-20) / 8191.0;
+    let mut q = [[0i16; 2]; H];
+    for (q, x) in q.as_flattened_mut().iter_mut().zip(x) {
+        *q = nearest(x / step) as i16;
     }
-    a
+    let mut sums = Al([0; O]);
+    S::pairs(&w.w, &q, &mut sums.0);
+    let (mut y, step) = ([S::splat(0.0); 16], S::splat(step));
+    for k in 0..O / S::N {
+        y[k] = S::mul(S::load_i32(&sums.0[k * S::N..]), S::mul(S::load(&w.scale[k * S::N..]), step));
+    }
+    y
+}
+
+/// The nearest whole number, up to 2^22: adding 1.5 * 2^23 leaves it in the low bits.
+#[inline(always)]
+fn nearest(v: f32) -> i32 {
+    (v + 12_582_912.0).to_bits() as i32 - 0x4B40_0000
 }
 
 /// y = max(a + bias, 0)
@@ -614,9 +610,9 @@ enum Act {
 
 /// A linear layer whose `G` slices of the input each make their own slice of the output.
 #[inline(always)]
-fn groups<S: Simd, const G: usize, const I: usize, const O: usize>(x: &[f32], w: &[Mat<I, O>; G], act: Act, y: &mut [f32]) {
-    for ((x, w), y) in x.as_chunks::<I>().0.iter().zip(w).zip(y.as_chunks_mut::<O>().0) {
-        let a = mat::<S, I, O>(x, w);
+fn groups<S: Simd, const G: usize, const H: usize, const O: usize>(x: &[f32], w: &[Mat<H, O>; G], act: Act, y: &mut [f32]) {
+    for ((x, w), y) in x.chunks_exact(2 * H).zip(w).zip(y.as_chunks_mut::<O>().0) {
+        let a = mat::<S, H, O>(x, w);
         for k in 0..O / S::N {
             let v = match act {
                 Act::None => a[k],
@@ -647,7 +643,7 @@ fn conv<S: Simd, const F: usize, const G: usize>(c: &Conv<6>, stride: usize, las
             }
             S::store(a, &mut t.0[k..]);
         }
-        relu::<S>(mat::<S, 64, 64>(&t.0, c.mix), c.bias, y);
+        relu::<S>(mat::<S, 32, 64>(&t.0, c.mix), c.bias, y);
     }
 }
 
@@ -662,7 +658,7 @@ fn up<S: Simd, const F: usize, const G: usize>(c: &Conv<3>, x: &[Row; F], y: &mu
             let a = if f % 2 == 0 { tap(f / 2, 1) } else { S::add(tap(f / 2 + 1, 0), tap(f / 2, 2)) };
             S::store(a, &mut t.0[k..]);
         }
-        relu::<S>(mat::<S, 64, 64>(&t.0, c.mix), c.bias, y);
+        relu::<S>(mat::<S, 32, 64>(&t.0, c.mix), c.bias, y);
     }
 }
 
@@ -707,9 +703,7 @@ fn moved<S: Simd, const B: usize>(cols: &Cols<B>, steps: &[f32; 512], wait: &[i1
     loop {
         let (mut by, mut more) = (Al([0i16; 512]), 0);
         for i in 0..512 {
-            // adding 1.5 * 2^23 leaves the nearest whole number in the low bits
-            let v = (x[i] * steps[i]).max(-16383.0).min(16383.0) + 12_582_912.0;
-            let d = (v.to_bits() as i32 - 0x4B40_0000) as i16 - at[i];
+            let d = nearest((x[i] * steps[i]).max(-16383.0).min(16383.0)) as i16 - at[i];
             let go = if d > wait[i] || d < -wait[i] { d } else { 0 };
             by.0[i] = go.max(-255).min(255);
             more |= by.0[i] ^ go;
