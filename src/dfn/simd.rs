@@ -1,6 +1,8 @@
 //! The few vector operations dfn.rs is written in, once per instruction set. `Dfn::new` picks one
 //! with runtime detection, so a set's functions only ever run on a CPU that has it.
 
+use super::Al;
+
 /// Rows of a GRU weight column: 512 each for two gates and the new state's share.
 pub const ROWS: usize = 1536;
 /// 512 columns of either half of the 12-bit weights: the upper 8 bits, one signed byte a row
@@ -26,11 +28,44 @@ pub trait Simd {
     fn load_i32(x: &[i32]) -> Self::V;
     /// a * b + c
     fn fma(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
+    /// c - a * b
+    fn fnma(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
     fn add(a: Self::V, b: Self::V) -> Self::V;
+    fn sub(a: Self::V, b: Self::V) -> Self::V;
     fn mul(a: Self::V, b: Self::V) -> Self::V;
     fn div(a: Self::V, b: Self::V) -> Self::V;
     fn min(a: Self::V, b: Self::V) -> Self::V;
     fn max(a: Self::V, b: Self::V) -> Self::V;
+    /// Back to front.
+    fn rev(a: Self::V) -> Self::V;
+
+    /// Turns 4 rows of N into N columns: `cols[i][part]` gets what they have at i, from `r` on.
+    #[inline(always)]
+    fn turn(rows: [Self::V; 4], cols: &mut [[[f32; 16]; 2]], part: usize, r: usize) {
+        let mut a = [[0.0; 16]; 4];
+        for j in 0..4 {
+            Self::store(rows[j], &mut a[j]);
+        }
+        for (i, col) in cols[..Self::N].iter_mut().enumerate() {
+            col[part][r..][..4].copy_from_slice(&[a[0][i], a[1][i], a[2][i], a[3][i]]);
+        }
+    }
+
+    /// sums = start + x * w, for weights of one byte with 128 on top, 0 to 255. Two inputs at a time,
+    /// each with `R` * 32 rows of weights: 4 bytes are row k's for both inputs (the low bytes of
+    /// their 16 bits) and row k + 8's (the high ones), 8 times, and then the same for rows 16 on.
+    #[inline(always)]
+    fn bytes<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+        *sums = [[start; 32]; R];
+        for (w, x) in w.iter().zip(x) {
+            for (w, sums) in w.iter().zip(sums.iter_mut()) {
+                for (r, s) in sums.iter_mut().enumerate() {
+                    let at = byte(r);
+                    *s += w.0[at] as i32 * x[0] as i32 + w.0[at + 2] as i32 * x[1] as i32;
+                }
+            }
+        }
+    }
 
     /// sums = x * w, two inputs at a time. They must start at 0: not every set adds to them.
     #[inline(always)]
@@ -97,6 +132,11 @@ pub trait Simd {
     }
 }
 
+/// Where `Simd::bytes` has a row's weight for the first input. The second's is 2 further.
+pub const fn byte(row: usize) -> usize {
+    row / 16 * 32 + row % 8 * 4 + row / 8 % 2
+}
+
 /// What the upper bits count for in the sums.
 const fn shift(b: usize) -> u32 {
     if b == ROWS { 4 } else { 0 }
@@ -145,8 +185,16 @@ impl Simd for Plain {
         each(|i| a[i] * b[i] + c[i])
     }
     #[inline(always)]
+    fn fnma(a: [f32; 4], b: [f32; 4], c: [f32; 4]) -> [f32; 4] {
+        each(|i| c[i] - a[i] * b[i])
+    }
+    #[inline(always)]
     fn add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         each(|i| a[i] + b[i])
+    }
+    #[inline(always)]
+    fn sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        each(|i| a[i] - b[i])
     }
     #[inline(always)]
     fn mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -164,11 +212,21 @@ impl Simd for Plain {
     fn max(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         each(|i| if a[i] > b[i] { a[i] } else { b[i] })
     }
+    #[inline(always)]
+    fn rev(a: [f32; 4]) -> [f32; 4] {
+        [a[3], a[2], a[1], a[0]]
+    }
+    // the compiler finds no good way itself, and SSE2 is there on every 64-bit one
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn bytes<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+        x86::bytes_sse2(w, x, start, sums)
+    }
 }
 
 /// The float operations of one instruction set, from its intrinsics.
 macro_rules! floats {
-    ($n:literal, $v:ty, $splat:ident, $load:ident, $store:ident, |$x:ident| $cvt:expr, |$a:ident, $b:ident, $c:ident| $fma:expr, $add:ident, $mul:ident, $div:ident, $min:ident, $max:ident) => {
+    ($n:literal, $v:ty, $splat:ident, $load:ident, $store:ident, |$x:ident| $cvt:expr, |$a:ident, $b:ident, $c:ident| $fma:expr, $fnma:expr, $add:ident, $sub:ident, $mul:ident, $div:ident, $min:ident, $max:ident, |$r:ident| $rev:expr) => {
         const N: usize = $n;
         type V = $v;
         // SAFETY, all of these: only called by the nets of this instruction set (see the top),
@@ -195,8 +253,16 @@ macro_rules! floats {
             unsafe { $fma }
         }
         #[inline(always)]
+        fn fnma($a: $v, $b: $v, $c: $v) -> $v {
+            unsafe { $fnma }
+        }
+        #[inline(always)]
         fn add(a: $v, b: $v) -> $v {
             unsafe { $add(a, b) }
+        }
+        #[inline(always)]
+        fn sub(a: $v, b: $v) -> $v {
+            unsafe { $sub(a, b) }
         }
         #[inline(always)]
         fn mul(a: $v, b: $v) -> $v {
@@ -214,6 +280,10 @@ macro_rules! floats {
         fn max(a: $v, b: $v) -> $v {
             unsafe { $max(a, b) }
         }
+        #[inline(always)]
+        fn rev($r: $v) -> $v {
+            unsafe { $rev }
+        }
     };
 }
 
@@ -228,7 +298,36 @@ mod neon {
     use std::arch::aarch64::*;
 
     impl Simd for Neon {
-        floats!(4, float32x4_t, vdupq_n_f32, vld1q_f32, vst1q_f32, |x| vcvtq_f32_s32(vld1q_s32(x)), |a, b, c| vfmaq_f32(c, a, b), vaddq_f32, vmulq_f32, vdivq_f32, vminq_f32, vmaxq_f32);
+        floats!(4, float32x4_t, vdupq_n_f32, vld1q_f32, vst1q_f32, |x| vcvtq_f32_s32(vld1q_s32(x)), |a, b, c| vfmaq_f32(c, a, b), vfmsq_f32(c, a, b), vaddq_f32, vsubq_f32, vmulq_f32, vdivq_f32, vminq_f32, vmaxq_f32, |a| {
+            let a = vrev64q_f32(a);
+            vextq_f32::<2>(a, a)
+        });
+
+        /// The two inputs' sums stay apart until the end: 2 instructions for 8 weights.
+        #[inline(always)]
+        fn bytes<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+            for (r, sums) in sums.as_flattened_mut().as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                // SAFETY: NEON is always there; w has 32 bytes for these 16 rows, x is 4, each store 4 i32
+                unsafe {
+                    let mut s = [vdupq_n_s32(0); 8];
+                    for (w, x) in w.iter().zip(x) {
+                        let x = vreinterpretq_s16_s32(vdupq_n_s32(x.as_ptr().cast::<i32>().read_unaligned()));
+                        for k in 0..2 {
+                            let w = vreinterpretq_u16_u8(vld1q_u8(w[r / 2].0.as_ptr().add(r % 2 * 32 + k * 16)));
+                            let low = vreinterpretq_s16_u16(vandq_u16(w, vdupq_n_u16(255)));
+                            let high = vreinterpretq_s16_u16(vshrq_n_u16::<8>(w));
+                            s[2 * k] = vmlal_s16(s[2 * k], vget_low_s16(low), vget_low_s16(x));
+                            s[2 * k + 1] = vmlal_high_s16(s[2 * k + 1], low, x);
+                            s[2 * k + 4] = vmlal_s16(s[2 * k + 4], vget_low_s16(high), vget_low_s16(x));
+                            s[2 * k + 5] = vmlal_high_s16(s[2 * k + 5], high, x);
+                        }
+                    }
+                    for (s, y) in s.as_chunks::<2>().0.iter().zip(sums.as_chunks_mut::<4>().0) {
+                        vst1q_s32(y.as_mut_ptr(), vaddq_s32(vpaddq_s32(s[0], s[1]), vdupq_n_s32(start)));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -245,8 +344,29 @@ mod x86 {
     use std::arch::x86_64::*;
 
     impl Simd for Avx2 {
-        floats!(8, __m256, _mm256_set1_ps, _mm256_loadu_ps, _mm256_storeu_ps, |x| _mm256_cvtepi32_ps(_mm256_loadu_si256(x.cast())), |a, b, c| _mm256_fmadd_ps(a, b, c), _mm256_add_ps, _mm256_mul_ps, _mm256_div_ps, _mm256_min_ps, _mm256_max_ps);
+        floats!(8, __m256, _mm256_set1_ps, _mm256_loadu_ps, _mm256_storeu_ps, |x| _mm256_cvtepi32_ps(_mm256_loadu_si256(x.cast())), |a, b, c| _mm256_fmadd_ps(a, b, c), _mm256_fnmadd_ps(a, b, c), _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps, _mm256_div_ps, _mm256_min_ps, _mm256_max_ps, |a| {
+            _mm256_permutevar8x32_ps(a, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0))
+        });
 
+        #[inline(always)]
+        fn turn(rows: [__m256; 4], cols: &mut [[[f32; 16]; 2]], part: usize, r: usize) {
+            // SAFETY: see the top
+            unsafe {
+                let ([a, b, c, d], cols) = (rows, &mut cols[..8]);
+                let (e, f, g, h) = (_mm256_unpacklo_ps(a, c), _mm256_unpackhi_ps(a, c), _mm256_unpacklo_ps(b, d), _mm256_unpackhi_ps(b, d));
+                let v = [_mm256_unpacklo_ps(e, g), _mm256_unpackhi_ps(e, g), _mm256_unpacklo_ps(f, h), _mm256_unpackhi_ps(f, h)];
+                for i in 0..4 {
+                    _mm_storeu_ps(cols[i][part][r..][..4].as_mut_ptr(), _mm256_castps256_ps128(v[i]));
+                    _mm_storeu_ps(cols[4 + i][part][r..][..4].as_mut_ptr(), _mm256_extractf128_ps::<1>(v[i]));
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn bytes<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+            // SAFETY: see the top
+            unsafe { bytes_avx2(w, x, start, sums) }
+        }
         #[inline(always)]
         fn pairs<const H: usize, const O: usize>(w: &[[[i16; 2]; O]; H], x: &[[i16; 2]; H], sums: &mut [i32; O]) {
             // SAFETY: see the top
@@ -260,8 +380,31 @@ mod x86 {
     }
 
     impl Simd for Avx512 {
-        floats!(16, __m512, _mm512_set1_ps, _mm512_loadu_ps, _mm512_storeu_ps, |x| _mm512_cvtepi32_ps(_mm512_loadu_si512(x.cast())), |a, b, c| _mm512_fmadd_ps(a, b, c), _mm512_add_ps, _mm512_mul_ps, _mm512_div_ps, _mm512_min_ps, _mm512_max_ps);
+        floats!(16, __m512, _mm512_set1_ps, _mm512_loadu_ps, _mm512_storeu_ps, |x| _mm512_cvtepi32_ps(_mm512_loadu_si512(x.cast())), |a, b, c| _mm512_fmadd_ps(a, b, c), _mm512_fnmadd_ps(a, b, c), _mm512_add_ps, _mm512_sub_ps, _mm512_mul_ps, _mm512_div_ps, _mm512_min_ps, _mm512_max_ps, |a| {
+            _mm512_permutexvar_ps(_mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0), a)
+        });
 
+        #[inline(always)]
+        fn turn(rows: [__m512; 4], cols: &mut [[[f32; 16]; 2]], part: usize, r: usize) {
+            // SAFETY: see the top
+            unsafe {
+                let ([a, b, c, d], cols) = (rows, &mut cols[..16]);
+                let (e, f, g, h) = (_mm512_unpacklo_ps(a, c), _mm512_unpackhi_ps(a, c), _mm512_unpacklo_ps(b, d), _mm512_unpackhi_ps(b, d));
+                let v = [_mm512_unpacklo_ps(e, g), _mm512_unpackhi_ps(e, g), _mm512_unpacklo_ps(f, h), _mm512_unpackhi_ps(f, h)];
+                for i in 0..4 {
+                    _mm_storeu_ps(cols[i][part][r..][..4].as_mut_ptr(), _mm512_castps512_ps128(v[i]));
+                    _mm_storeu_ps(cols[4 + i][part][r..][..4].as_mut_ptr(), _mm512_extractf32x4_ps::<1>(v[i]));
+                    _mm_storeu_ps(cols[8 + i][part][r..][..4].as_mut_ptr(), _mm512_extractf32x4_ps::<2>(v[i]));
+                    _mm_storeu_ps(cols[12 + i][part][r..][..4].as_mut_ptr(), _mm512_extractf32x4_ps::<3>(v[i]));
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn bytes<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+            // SAFETY: see the top
+            unsafe { bytes_avx512(w, x, start, sums) }
+        }
         #[inline(always)]
         fn pairs<const H: usize, const O: usize>(w: &[[[i16; 2]; O]; H], x: &[[i16; 2]; H], sums: &mut [i32; O]) {
             // SAFETY: see the top
@@ -271,6 +414,72 @@ mod x86 {
         fn columns<const B: usize, const NEG: bool>(w: &Cols<B>, acc: &mut [i32; ROWS], list: &[Entry]) {
             // SAFETY: see the top
             unsafe { columns_avx512::<B, NEG>(w, acc, list) }
+        }
+    }
+
+    /// Masks and shifts to split the bytes: turning them into 16 bits by vpmovsxbw is one a cycle at most.
+    pub(super) fn bytes_sse2<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+        for (r, sums) in sums.as_flattened_mut().as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            // SAFETY: SSE2 is always there; w has 32 bytes for these 16 rows, x is 4, each store 4 i32
+            unsafe {
+                let mut s = [_mm_set1_epi32(start); 4];
+                for (w, x) in w.iter().zip(x) {
+                    let x = _mm_set1_epi32(x.as_ptr().cast::<i32>().read_unaligned());
+                    for k in 0..2 {
+                        let w = _mm_loadu_si128(w[r / 2].0.as_ptr().add(r % 2 * 32 + k * 16).cast());
+                        s[k] = _mm_add_epi32(s[k], _mm_madd_epi16(x, _mm_and_si128(w, _mm_set1_epi16(255))));
+                        s[k + 2] = _mm_add_epi32(s[k + 2], _mm_madd_epi16(x, _mm_srli_epi16::<8>(w)));
+                    }
+                }
+                for (s, y) in s.iter().zip(sums.as_chunks_mut::<4>().0) {
+                    _mm_storeu_si128(y.as_mut_ptr().cast(), *s);
+                }
+            }
+        }
+    }
+    #[target_feature(enable = "avx2")]
+    fn bytes_avx2<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+        let mut s = [[[_mm256_set1_epi32(start); 2]; 2]; R];
+        for (w, x) in w.iter().zip(x) {
+            // SAFETY: x is 4 bytes
+            let x = _mm256_set1_epi32(unsafe { x.as_ptr().cast::<i32>().read_unaligned() });
+            for (s, w) in s.iter_mut().zip(w) {
+                for (s, w) in s.iter_mut().zip(w.0.as_chunks::<32>().0) {
+                    // SAFETY: w is 32 bytes
+                    let w = unsafe { _mm256_loadu_si256(w.as_ptr().cast()) };
+                    s[0] = _mm256_add_epi32(s[0], _mm256_madd_epi16(x, _mm256_and_si256(w, _mm256_set1_epi16(255))));
+                    s[1] = _mm256_add_epi32(s[1], _mm256_madd_epi16(x, _mm256_srli_epi16::<8>(w)));
+                }
+            }
+        }
+        for (s, y) in s.as_flattened().as_flattened().iter().zip(sums.as_flattened_mut().as_chunks_mut::<8>().0) {
+            // SAFETY: y is 8 i32
+            unsafe { _mm256_storeu_si256(y.as_mut_ptr().cast(), *s) };
+        }
+    }
+    /// In two sets of sums, as in `pairs_avx512`.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    fn bytes_avx512<const R: usize>(w: &[[Al<[u8; 64]>; R]], x: &[[i16; 2]], start: i32, sums: &mut [[i32; 32]; R]) {
+        let mut s = [[[_mm512_set1_epi32(start); 2], [_mm512_setzero_si512(); 2]]; R];
+        for (w, x) in w.chunks(2).zip(x.chunks(2)) {
+            for (i, (w, x)) in w.iter().zip(x).enumerate() {
+                // SAFETY: x is 4 bytes
+                let x = _mm512_set1_epi32(unsafe { x.as_ptr().cast::<i32>().read_unaligned() });
+                for (s, w) in s.iter_mut().zip(w) {
+                    // SAFETY: w is 64 bytes
+                    let w = unsafe { _mm512_loadu_si512(w.0.as_ptr().cast()) };
+                    s[i][0] = _mm512_dpwssd_epi32(s[i][0], x, _mm512_and_si512(w, _mm512_set1_epi16(255)));
+                    s[i][1] = _mm512_dpwssd_epi32(s[i][1], x, _mm512_srli_epi16::<8>(w));
+                }
+            }
+        }
+        for (s, y) in s.iter().zip(sums) {
+            let (low, high) = (_mm512_add_epi32(s[0][0], s[1][0]), _mm512_add_epi32(s[0][1], s[1][1]));
+            let parts = [_mm512_castsi512_si256(low), _mm512_castsi512_si256(high), _mm512_extracti64x4_epi64::<1>(low), _mm512_extracti64x4_epi64::<1>(high)];
+            for (p, y) in parts.iter().zip(y.as_chunks_mut::<8>().0) {
+                // SAFETY: y is 8 i32
+                unsafe { _mm256_storeu_si256(y.as_mut_ptr().cast(), *p) };
+            }
         }
     }
 

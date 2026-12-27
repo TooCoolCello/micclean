@@ -20,7 +20,6 @@ winresource = "0.1"
 clap-sys = "0.5"
 cpal = "0.18"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
-nnnoiseless = "0.5"
 raw-window-handle = "0.6"
 realfft = "3.5.1"
 ringbuf = "0.5.3"
@@ -49,6 +48,7 @@ libc = "0.2" # local time, thread priority, user id
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract", "default-model-ll"] }
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] } # the Mac icon test
 ndarray = "0.15" # deep_filter takes its frames as these
+nnnoiseless = "0.5" # what src/rnn.rs is tested against
 png = "0.18" # writes the Mac app icon (assets/micclean.icns), in a test like the .ico
 
 # sonora with a few changes: AudioProcessingBuilder::aec3_config, so MicClean can tune the echo

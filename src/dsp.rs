@@ -24,13 +24,13 @@ pub use params::*;
 pub use sat::AIR_MAX_DB;
 
 use crate::dfn::Dfn;
+use crate::rnn::Rnn;
 use analysis::{Match, Pitch};
 use math::peak_db;
-use nnnoiseless::DenoiseState;
 use std::sync::{Arc, Mutex};
 
 pub const SR: f32 = 48_000.0;
-pub const FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples = 10 ms
+pub const FRAME: usize = 480; // samples, 10 ms
 pub const NB: usize = 16; // band count for the learned profiles and Smart setup
 
 /// Lower edge of analysis band `i` (log-spaced, 100 Hz..12 kHz; `i = NB` is the top edge).
@@ -147,7 +147,7 @@ pub enum Part {
 }
 
 pub struct Chain {
-    rnn: Box<DenoiseState<'static>>,
+    rnn: Rnn,
     dry: [f32; FRAME], // raw frame delayed by RNNoise's one-frame latency
     mix: f32,
     /// DeepFilterNet once the GUI has it loaded (render loads its own), how much of its output is
@@ -187,7 +187,7 @@ pub struct Chain {
 impl Default for Chain {
     fn default() -> Self {
         Self {
-            rnn: DenoiseState::new(),
+            rnn: Rnn::new(),
             dry: [0.0; FRAME],
             mix: 1.0,
             deep: None,
@@ -305,13 +305,8 @@ impl Chain {
         // RNNoise always runs: its voice detector drives the gate with noise removal off too,
         // and its one-frame delay never comes and goes, so switching noise removal or Bypass
         // can't replay a stale frame or skip one. Off just mixes in none of its output.
-        let mut inp = [0.0; FRAME];
         let mut wet = [0.0; FRAME];
-        for (i, s) in x.iter().enumerate() {
-            inp[i] = s * 32768.0; // RNNoise wants i16-scaled floats
-        }
-        let vad = self.rnn.process_frame(&mut wet, &inp);
-        wet.iter_mut().for_each(|s| *s /= 32768.0);
+        let vad = self.rnn.process(x.first_chunk().expect("a whole frame"), |_, _, _| (), &mut wet);
         self.deep_step(p, x, &mut wet);
         // Pitch decides before the denoised frame comes out, so this is a free 10 ms lookahead.
         // Learned sounds are matched after noise removal, so it goes by last frame's match.

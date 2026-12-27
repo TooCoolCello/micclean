@@ -13,6 +13,7 @@ mod logfile;
 mod os;
 mod panels;
 mod plugins;
+mod rnn;
 mod smart;
 #[cfg(test)]
 mod shot;

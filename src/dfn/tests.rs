@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const WET: [f32; BINS] = [1.0; BINS];
 
 /// White noise.
-struct Noise(u32);
+pub struct Noise(pub u32);
 
 impl Iterator for Noise {
     type Item = f32;
@@ -22,7 +22,7 @@ impl Iterator for Noise {
 
 /// Something like a voice: harmonics under three moving formants. `sung` holds each note for a
 /// second with vibrato; spoken, four syllables a second glide and end in a hiss.
-fn voice(frames: usize, sung: bool) -> Vec<f32> {
+pub fn voice(frames: usize, sung: bool) -> Vec<f32> {
     let (mut phase, mut hiss) = (0.0, Noise(7));
     (0..frames * HOP)
         .map(|i| {
@@ -45,7 +45,7 @@ fn voice(frames: usize, sung: bool) -> Vec<f32> {
 }
 
 /// A fan: noise with less and less of it going up.
-fn fan(frames: usize, level: f32) -> Vec<f32> {
+pub fn fan(frames: usize, level: f32) -> Vec<f32> {
     let mut low = 0.0;
     Noise(99).take(frames * HOP).map(|v| {
         low += (v - low) * 0.1;
@@ -54,7 +54,7 @@ fn fan(frames: usize, level: f32) -> Vec<f32> {
 }
 
 /// Speech in noise, singing in a little, noise alone.
-fn signals(frames: usize) -> [(&'static str, Vec<f32>); 3] {
+pub fn signals(frames: usize) -> [(&'static str, Vec<f32>); 3] {
     let mix = |v: Vec<f32>, level| v.iter().zip(fan(frames, level)).map(|(a, b)| a + b).collect();
     [("speech", mix(voice(frames, false), 0.05)), ("singing", mix(voice(frames, true), 0.01)), ("noise", fan(frames, 0.1))]
 }
@@ -85,7 +85,7 @@ fn ours(d: &mut Dfn, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// How loud the difference is against `b`, in dB.
-fn residual(a: &[f32], b: &[f32]) -> f32 {
+pub fn residual(a: &[f32], b: &[f32]) -> f32 {
     let sum = |i: &mut dyn Iterator<Item = f32>| i.map(|v| v as f64 * v as f64).sum::<f64>() + 1e-20;
     10.0 * (sum(&mut a.iter().zip(b).map(|(a, b)| a - b)) / sum(&mut b.iter().copied())).log10() as f32
 }
@@ -196,7 +196,7 @@ fn wet_changes_without_a_click() {
 
 /// Counts what each thread allocates.
 struct Counting;
-thread_local!(static ALLOCATED: Cell<usize> = const { Cell::new(0) });
+thread_local!(pub static ALLOCATED: Cell<usize> = const { Cell::new(0) });
 
 // SAFETY: hands everything on to the system's allocator
 unsafe impl GlobalAlloc for Counting {
