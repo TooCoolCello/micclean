@@ -17,7 +17,7 @@ mod sat;
 mod tests;
 
 pub use analysis::{Kind, Learner, NoiseProfile, Profile, Profiles};
-pub use comp::comp_curve_db;
+pub use comp::{comp_curve_db, comp_out_db};
 pub use eq::{BANDS, Band, BandKind, Bands, band_response, eq_curve};
 pub use math::db2lin;
 pub use params::*;
