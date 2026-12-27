@@ -178,7 +178,9 @@ fn copy_buffer_into_frame(
 // ---------------------------------------------------------------------------
 
 fn detect_saturation(y: &[f32]) -> bool {
-    y.iter().any(|&v| v >= 32700.0 || v <= -32700.0)
+    // MicClean patch: no early exit, so that it vectorizes.
+    y.iter()
+        .fold(false, |sat, &v| sat | (v >= 32700.0) | (v <= -32700.0))
 }
 
 // ---------------------------------------------------------------------------

@@ -238,7 +238,7 @@ impl BlockProcessor {
 
         let sound = (0..block.num_bands()).any(|band| {
             (0..block.num_channels())
-                .any(|ch| block.view(band, ch).iter().fold(0.0f32, |peak, x| peak.max(x.abs())) > SILENCE)
+                .any(|ch| block.view(band, ch).iter().fold(false, |any, x| any | (x.abs() > SILENCE)))
         });
         self.silent_blocks = if sound { 0 } else { self.silent_blocks + 1 };
         self.render_event = self

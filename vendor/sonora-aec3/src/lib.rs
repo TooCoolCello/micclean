@@ -10,7 +10,7 @@ pub(crate) mod block_buffer;
 pub mod block_framer;
 pub mod block_processor;
 pub(crate) mod block_processor_metrics;
-pub(crate) mod cascaded_biquad_filter;
+pub mod cascaded_biquad_filter;
 pub(crate) mod circular_buffer;
 pub(crate) mod clockdrift_detector;
 pub(crate) mod coarse_filter_update_gain;
