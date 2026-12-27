@@ -63,7 +63,10 @@ pub struct Meters {
     pub out_db: f32,
     /// Each rack effect's, by position.
     pub fx: [FxMeter; RACK],
-    /// RMS level the gate judged, and the gain it applied, for its graph.
+    /// RMS level of the frame the gate got.
+    pub loud_db: f32,
+    /// The level the gate judged (only what's between its detector's filters, a peak in Level
+    /// mode), and the gain it applied, for its graph.
     pub gate_level_db: f32,
     pub gate_gain_db: f32,
     pub agc_db: f32,
@@ -446,8 +449,17 @@ impl Chain {
                     self.keys.swap(i, j);
                     self.runs.swap(i, j);
                 }
-                // The first frame's are heard at once: nothing came before them.
-                None => (self.fx[i], self.keys[i], self.runs[i]) = (FxState::default(), key, if self.meters.frames == 1 { HEARD } else { 0 }),
+                None => {
+                    // What's here may be needed further down (an effect added above it): out of the way first.
+                    let kept = |k: (u32, Option<FxKind>)| rack.iter().flatten().any(|s| (s.id, Some(s.fx.kind())) == k);
+                    if kept(self.keys[i]) && let Some(j) = (i + 1..RACK).find(|&j| !kept(self.keys[j])) {
+                        self.fx.swap(i, j);
+                        self.keys.swap(i, j);
+                        self.runs.swap(i, j);
+                    }
+                    // The first frame's are heard at once: nothing came before them.
+                    (self.fx[i], self.keys[i], self.runs[i]) = (FxState::default(), key, if self.meters.frames == 1 { HEARD } else { 0 });
+                }
             }
         }
     }

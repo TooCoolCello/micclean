@@ -109,7 +109,8 @@ impl Noise {
         } else {
             self.deep_run = 0;
         }
-        self.level.learn(vad >= 0.6 || guard.f0 > 0.0, &input);
+        // the guard's note is an old one while noise removal is off
+        self.level.learn(vad >= 0.6 || (on && guard.f0 > 0.0), &input);
 
         // Pitch decides before the denoised frame comes out, so this is a free 10 ms lookahead.
         self.pitch.track(f0, vad >= p.vad_threshold);
@@ -304,7 +305,9 @@ impl Guard {
         for (p, x) in self.power.iter_mut().zip(x) {
             *p = x.norm_sqr();
         }
-        if self.seen == 0 && self.room[1] == 0.0 {
+        // A muted mic sends zeros: that isn't the room.
+        let silent = self.power.iter().all(|p| *p < 1e-15);
+        if !silent && self.seen == 0 && self.room[1] == 0.0 {
             self.room = self.power;
         }
         let f0 = self.follow(now.pitch);
@@ -324,7 +327,7 @@ impl Guard {
         }
         self.hint = vad.max(self.hint * 0.97);
         let held = self.miss <= 5 && self.run >= HELD && self.latched;
-        if vad < 0.3 && !held {
+        if vad < 0.3 && !held && !silent {
             self.seen = self.seen.saturating_add(1);
             // half a second or so, and slower while something has a pitch
             let step = (1.0 / self.seen as f32).max(0.02) * if (f0.is_some() || self.hint > 0.15) && self.seen > 20 { 0.1 } else { 1.0 };

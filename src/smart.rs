@@ -8,8 +8,9 @@ use crate::dsp::{self, Band, BandKind, Bands, Fx, FxKind, NB, Params, Slot};
 /// and the de-esser and compressor are on, so all of these are live.
 #[derive(Clone, Copy)]
 pub struct Take {
-    /// RMS level the gate judges (after input gain and noise removal).
+    /// The level the gate judges (after input gain and noise removal), and the frame's own RMS.
     pub level: f32,
+    pub loud: f32,
     /// Raw peak (after input gain, before anything else).
     pub peak: f32,
     /// Auto level's gain on this frame.
@@ -133,7 +134,8 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
         return Err(TOO_LITTLE.into());
     }
     let col = |f: fn(&Take) -> f32| talk.iter().map(f).collect::<Vec<f32>>();
-    let voice = pct(&mut col(|t| t.level), 0.5);
+    // `judged` is for the gate's threshold: its filters and mode are in it.
+    let (voice, judged) = (pct(&mut col(|t| t.loud), 0.5), pct(&mut col(|t| t.level), 0.5));
     let mut s = p.clone();
 
     // Input gain puts your normal voice at a healthy fixed level (auto level does the rest),
@@ -154,14 +156,14 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
         ));
     }
     let shift = s.input_gain_db - p.input_gain_db;
-    let (noise_s, voice_s) = (noise + shift, voice + shift);
+    let (noise_s, judged_s, voice_s) = (noise + shift, judged + shift, voice + shift);
 
     // The gate closes (threshold minus hysteresis) 3 dB above the room, and at most 35 dB under
     // your voice so it still shuts between phrases when noise removal leaves the room almost
     // silent. It never comes within 20 dB of your voice; in a loud room, halfway between.
-    let (lo, hi) = (noise_s + p.gate_hysteresis_db + 3.0, voice_s - 20.0);
-    s.gate_threshold_db = step(if lo <= hi { lo.max(voice_s - 35.0) } else { (lo + hi) / 2.0 }.clamp(-80.0, -10.0));
-    if voice_s - noise_s < 15.0 {
+    let (lo, hi) = (noise_s + p.gate_hysteresis_db + 3.0, judged_s - 20.0);
+    s.gate_threshold_db = step(if lo <= hi { lo.max(judged_s - 35.0) } else { (lo + hi) / 2.0 }.clamp(-80.0, -10.0));
+    if judged_s - noise_s < 15.0 {
         notes.push("Your voice is close to the room noise: noise removal and getting closer to the mic help.".into());
     }
 
@@ -192,13 +194,13 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
         let tuned = bands.iter().flatten().any(|b| b.kind != BandKind::LowCut);
         *bands = if tuned { with_low_cut(*bands, cut) } else { full_eq };
         if *bands != full_eq {
-            notes.push("Kept your own Tone bands and only set the low cut. Suggest in Tone (Advanced) has a full EQ for your voice.".into());
+            notes.push("Kept your own Tone bands and only set the low cut. Suggest on the Tone page has a full EQ for your voice.".into());
         }
     }
 
     // The de-esser and compressor sit after auto level and the EQ, so their levels move by
     // however much the new gain and EQ change the level there.
-    let mut post: Vec<f32> = talk.iter().map(|t| t.level + if p.agc { t.agc } else { 0.0 }).collect();
+    let mut post: Vec<f32> = talk.iter().map(|t| t.loud + if p.agc { t.agc } else { 0.0 }).collect();
     let post = pct(&mut post, 0.5);
     let post_new = if s.agc { voice_s + (s.agc_target_db - voice_s).clamp(-12.0, s.agc_max_gain_db) } else { voice_s };
     let level_change = |bands: std::ops::RangeInclusive<usize>| eq_change(p, &s, &avg, bands) + post_new - post;
@@ -223,7 +225,8 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
             _ => 2.0,
         };
         c.threshold_db = (c50 - 6.0).clamp(-50.0, 0.0).round();
-        c.makeup_db = step((c50 - c.threshold_db).max(0.0) * (1.0 - 1.0 / c.ratio)).clamp(0.0, 12.0);
+        // Its auto gain gives that back itself.
+        c.makeup_db = if c.auto_gain { 0.0 } else { step((c50 - c.threshold_db).max(0.0) * (1.0 - 1.0 / c.ratio)).clamp(0.0, 12.0) };
     }
 
     // Warmth: on at its gentle default, for a fuller voice. An Amount you chose stays, and a
@@ -413,7 +416,7 @@ mod tests {
     /// A frame of a voice that matches the speech target exactly, at `level` dB.
     fn take(level: f32, comp: f32, deess: f32) -> Take {
         let bands = std::array::from_fn(|b| speech_at(centre(b)) - 60.0);
-        Take { level, peak: level + 12.0, agc: 0.0, deess, comp, pitch: Some(120.0), bands }
+        Take { level, loud: level, peak: level + 12.0, agc: 0.0, deess, comp, pitch: Some(120.0), bands }
     }
 
     /// A room `level` dB loud after noise removal, with no rumble in its spectrum.
@@ -588,7 +591,7 @@ mod tests {
                     quiet.push(Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db });
                 } else if i >= 300 && m.vad >= 0.5 {
                     let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, m.fx[deess_at].level_db, m.fx[comp_at].level_db);
-                    talk.push(Take { level, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
+                    talk.push(Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
                 }
             });
             let mut o = analyse(&base, &quiet, &talk).unwrap();

@@ -182,9 +182,13 @@ struct Preset {
     params: Params,
 }
 
+/// The gate counts as muting you from here down; above, it only turns you down (a low Ratio or a
+/// high floor).
+const SHUT_DB: f32 = -20.0;
+
 /// `current` with a preset picked: a preset is a style (its rack included), so what Smart
-/// setup measured for your mic and voice (input gain, gate level, the first Tone's EQ, the
-/// first compressor's level, loudness) stays, and so does Bypass (a listening aid, not part of
+/// setup measured for your mic and voice (input gain, gate level, the first Tone, the first
+/// compressor's level, loudness) stays, and so does Bypass (a listening aid, not part of
 /// a preset).
 fn with_preset(current: &Params, preset: &Params) -> Params {
     let mut p = Params {
@@ -194,11 +198,12 @@ fn with_preset(current: &Params, preset: &Params) -> Params {
         output_gain_db: current.output_gain_db,
         ..preset.clone()
     };
-    if let (Some(b), Some(mine)) = (p.bands_mut(), current.bands()) {
-        *b = *mine;
+    // The whole Tone: its output and auto gain are set for its bands.
+    if let (Some(t), Some(dsp::Slot { fx: Fx::Eq(mine), .. })) = (p.tone_mut(), current.first(FxKind::Eq)) {
+        *t = *mine;
     }
     if let (Some(c), Some(mine)) = (p.comp_mut(), current.comp()) {
-        (c.threshold_db, c.makeup_db) = (mine.threshold_db, mine.makeup_db);
+        (c.threshold_db, c.makeup_db, c.auto_gain) = (mine.threshold_db, mine.makeup_db, mine.auto_gain);
     }
     p
 }
@@ -1182,8 +1187,8 @@ impl App {
         }
         let mut sh = self.shared.lock().unwrap();
         let mut want = self.saved.params.clone();
-        want.bypass |= self.bypass_hold;
         // Only while the window draws: hidden with a button held, nothing would let go of it.
+        want.bypass |= self.bypass_hold && self.viz;
         if let Some(s) = self.ab_shown.filter(|_| self.viz) {
             s.turn_off(&mut want);
         }
@@ -1554,7 +1559,7 @@ impl App {
         } else if m.vad >= 0.5 {
             // Talking, not the pauses between words.
             let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, fx_level(FxKind::Deess), fx_level(FxKind::Comp));
-            c.talk.push(smart::Take { level, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
+            c.talk.push(smart::Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
         }
     }
 }
@@ -1954,6 +1959,7 @@ impl App {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
+        let mut restart = false; // asks egui for things itself, so not while it's locked
         ctx.input(|i| {
             if i.key_pressed(egui::Key::F5) {
                 self.toggle_tool(Tool::Presets);
@@ -1968,7 +1974,7 @@ impl App {
             } else if i.key_pressed(egui::Key::F10) {
                 self.select_tab(Tab::Settings);
             } else if i.key_pressed(egui::Key::F12) {
-                self.restart();
+                restart = true;
             } else if i.key_pressed(egui::Key::Escape) && self.tool.is_some() {
                 self.tool = None;
             } else if !typing && i.modifiers.is_none() {
@@ -1985,6 +1991,9 @@ impl App {
                 }
             }
         });
+        if restart {
+            self.restart();
+        }
     }
 
     /// Secondary 320x300 borderless viewport for the system tray popup.
@@ -2218,7 +2227,7 @@ impl App {
             ("Muted", false)
         } else if bypassed {
             ("Bypassed", false)
-        } else if !m.gate_open && self.saved.params.gate {
+        } else if !m.gate_open && self.saved.params.gate && m.gate_gain_db <= SHUT_DB {
             ("Muted", false)
         } else if self.stats.voiced >= 100 && self.stats.out_peak < -26.0 {
             ("Too quiet", false)
@@ -2319,7 +2328,7 @@ impl App {
             "output muted".to_string()
         } else if bypassed {
             "sending your raw mic".to_string()
-        } else if !m.gate_open && self.saved.params.gate {
+        } else if !m.gate_open && self.saved.params.gate && m.gate_gain_db <= SHUT_DB {
             "muted while you're quiet".to_string()
         } else {
             format!("sending → {out_name}")
@@ -2604,7 +2613,7 @@ impl App {
                 Some(e) => ((e / 30.0).clamp(0.0, 1.0), format!("−{e:.1} dB")),
                 None => (0.15, "listening".into()),
             },
-            Node::Noise => ((m.denoise_db / 24.0).clamp(0.0, 1.0), format!("−{:.1} dB", m.denoise_db)),
+            Node::Noise => ((m.denoise_db / 24.0).clamp(0.0, 1.0), format!("{}{:.1} dB", if m.denoise_db < 0.05 { "" } else { "−" }, m.denoise_db.abs())),
             Node::Gate if m.gate_open => (1.0, "Open".into()),
             // An expander may only turn it down a little.
             Node::Gate if m.gate_gain_db > -20.0 => (1.0 + m.gate_gain_db / 20.0 * 0.92, format!("{:.1} dB", m.gate_gain_db).replace('-', "−")),
@@ -4573,7 +4582,7 @@ impl App {
                             ("Gate threshold", format!("{:.0} dB", chosen.gate_threshold_db).replace('-', "−")),
                             ("EQ", format!("{eq_count} band{}", if eq_count == 1 { "" } else { "s" })),
                         ];
-                        if let Some(dsp::Slot { fx: Fx::Deess(dsp::Deess { threshold_db: t, .. }), .. }) = chosen.first(FxKind::Deess) {
+                        if let Some(dsp::Slot { fx: Fx::Deess(dsp::Deess { threshold_db: t, relative: false, .. }), .. }) = chosen.first(FxKind::Deess) {
                             rows.push(("De-esser threshold", format!("{t:.0} dB").replace('-', "−")));
                         }
                         if let Some(c) = chosen.comp() {
@@ -4634,6 +4643,8 @@ impl App {
                     };
                     if m.gate_open {
                         ui::pill(ui, &format!("Open · {reason}"), p.good, p.on_accent);
+                    } else if m.gate_gain_db > SHUT_DB {
+                        ui::pill(ui, &format!("Turned down · {reason}"), p.control_stroke, p.text2);
                     } else {
                         ui::pill(ui, &format!("Muted · {reason}"), p.control_stroke, p.text2);
                     }
@@ -4664,6 +4675,9 @@ impl App {
         let why = "Needs audio running and Bypass off";
 
         section(ui, "Sounds to remove");
+        if self.saved.params.gate_mode == dsp::GateMode::Level {
+            ui.label(RichText::new("The gate goes by Level only, so what you teach here does nothing. Set it to Voice on its page.").small().color(p.text2));
+        }
         let mut learn_noise = false;
         let mut forget = None;
         ui::card(ui, |ui| {
@@ -5251,11 +5265,13 @@ mod tests {
         // Presets made on a first start, before Smart setup ran.
         let presets = starter_presets(&Params::default());
         let mut tuned = Params { input_gain_db: 18.0, gate_threshold_db: -38.0, output_gain_db: -4.0, ..Params::default() };
-        tuned.comp_mut().unwrap().makeup_db = 2.0;
+        (tuned.comp_mut().unwrap().makeup_db, tuned.comp_mut().unwrap().auto_gain) = (2.0, true);
         tuned.bands_mut().unwrap()[1] = Some(Band::new(BandKind::Bell, 300.0, 1.0, -3.0));
+        tuned.tone_mut().unwrap().output_db = 1.5;
         let singing = with_preset(&tuned, &presets[1].params);
         assert_eq!((singing.input_gain_db, singing.gate_threshold_db, singing.output_gain_db), (18.0, -38.0, -4.0));
         assert_eq!((singing.bands(), singing.comp().unwrap().makeup_db), (tuned.bands(), 2.0));
+        assert_eq!((singing.first(FxKind::Eq).unwrap().fx, singing.comp().unwrap().auto_gain), (tuned.first(FxKind::Eq).unwrap().fx, true), "what goes with them too");
         assert_eq!((singing.gate_hold_ms, singing.comp().unwrap().ratio), (900.0, 2.0), "the Singing style itself");
         assert!(same_preset(&presets[1].params, &singing) && !same_preset(&presets[2].params, &singing));
     }

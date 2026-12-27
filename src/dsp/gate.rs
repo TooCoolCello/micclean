@@ -87,6 +87,7 @@ impl GateState {
         let x: &mut [f32; FRAME] = x.try_into().expect("a whole frame");
         let rms = |x: &[f32; FRAME]| 10.0 * (mean_sq(x) + 1e-12).log10();
         let loud = rms(x);
+        m.loud_db = loud;
         let narrow = p.gate_sc_lo_hz > 20.0 || p.gate_sc_hi_hz < 20_000.0;
         // Copied only for what needs it: memory that's cold every 10 ms is most of the cost.
         let listen = [std::mem::replace(&mut self.was, self.listen), self.listen];

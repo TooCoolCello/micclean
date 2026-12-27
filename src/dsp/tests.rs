@@ -190,6 +190,14 @@ fn moving_an_effect_takes_its_state_along() {
     chain.process(&p, &Profiles::default(), &mut loud.clone());
     assert_eq!(at(&chain, comp_id), 0);
     assert!((chain.fx[0].comp.gr_db - gr).abs() < 1.0, "{} dB, was {gr}", chain.fx[0].comp.gr_db);
+    // A new one put in above it: the same.
+    p.rack.rotate_right(1);
+    p.rack[0] = Some(Slot { id: 900, on: true, fx: FxKind::Warmth.new() });
+    chain.process(&p, &Profiles::default(), &mut loud.clone());
+    assert_eq!(at(&chain, comp_id), 1);
+    assert!((chain.fx[1].comp.gr_db - gr).abs() < 1.0, "{} dB, was {gr}", chain.fx[1].comp.gr_db);
+    p.remove_fx(0);
+    chain.process(&p, &Profiles::default(), &mut loud.clone());
     // Removed and added again (at least a frame apart, as clicks are), it's a new one.
     p.remove_fx(0);
     chain.process(&p, &Profiles::default(), &mut [0.0; FRAME]);
@@ -765,6 +773,26 @@ fn an_empty_room_goes_quiet_whatever_the_engine_thinks() {
         let left = rms_db(&y[FRAME * 300..]) - rms_db(&x[FRAME * 300..]);
         assert!(left < -28.0, "{denoiser:?} left {left} dB of the room");
     }
+}
+
+/// A mic muted at its switch sends zeros. That isn't the room, so unmuting is as quiet as before.
+#[test]
+fn a_muted_mic_doesnt_wipe_the_learned_room() {
+    let mut x = noise(FRAME * 900, 0.002, &mut 7);
+    x[FRAME * 400..FRAME * 800].fill(0.0);
+    let on = Params { denoise: true, ..only("none") };
+    let mut chain = Chain::default();
+    let mut left = [0.0; 2];
+    for (i, f) in x.chunks_mut(FRAME).enumerate() {
+        chain.process(&on, &Profiles::default(), f);
+        match i {
+            350..400 => left[0] += f.iter().map(|s| s * s).sum::<f32>(),
+            802..852 => left[1] += f.iter().map(|s| s * s).sum::<f32>(),
+            _ => {}
+        }
+    }
+    let more = 10.0 * (left[1] / left[0]).log10();
+    assert!(more < 6.0, "{more} dB more of the room after a mute");
 }
 
 #[test]

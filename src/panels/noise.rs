@@ -90,8 +90,7 @@ fn denoise_view(ui: &mut egui::Ui, m: &Meters) {
         painter.text(Pos2::new(fx + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, label, FontId::proportional(10.0), pal.text2);
     }
     let text = match live {
-        true if m.holding => format!("Removing −{:.0} dB · keeping your note", m.denoise_db),
-        true => format!("Removing −{:.0} dB", m.denoise_db),
+        true => format!("Removing {:.0} dB{}", m.denoise_db.abs(), if m.holding { " · keeping your note" } else { "" }),
         false => "Off".into(),
     };
     painter.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, text, ui::semibold(12.0), pal.accent);
