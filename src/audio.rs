@@ -2,9 +2,10 @@
 //! cancellation, the chain, plugins) runs on its own thread, so a slow frame never holds up
 //! the capture and the output rings' cushion rides it out. The mic, the speaker loopback (echo
 //! reference) and the output devices talk to that thread through lock-free rings. Most streams
-//! are cpal's; on Windows the two it can't open (exclusive output, every app but this one as
-//! the echo source) run on their own threads with the wasapi crate. On a Mac cpal records what
-//! the default output plays with a Core Audio process tap (macOS 14.2 and later).
+//! are cpal's; on Windows the wasapi crate opens the two it can't: the exclusive output (on its
+//! own thread) and every app but this one as the echo source (read by the processing thread).
+//! On a Mac cpal records what the default output plays with a Core Audio process tap (macOS
+//! 14.2 and later).
 
 use crate::dsp::{Chain, FRAME, Learner, Meters, Params, Profiles, SR, db2lin};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -333,12 +334,15 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     }
 
     let mut echo = None;
+    #[cfg(windows)]
+    let mut loopback = None;
     if let Some(name) = &dev.echo_ref {
         #[cfg(windows)]
         let mut everything = || {
-            open_echo_everything(shared.clone()).map(|(w, cons, rate)| {
-                workers.push(w);
-                (cons, rate)
+            Loopback::open(std::process::id(), false).map(|l| {
+                let (prod, cons) = HeapRb::<f32>::new(SR as usize).split();
+                loopback = Some((l, prod));
+                (cons, SR as u32)
             })
         };
         // An input stream on the default output: cpal taps it (Core Audio process tap).
@@ -485,6 +489,16 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     sh.meters = chain.meters.clone();
                 }
 
+                #[cfg(windows)]
+                if let Some((l, prod)) = &mut loopback
+                    && let Err(e) = l.pull(prod)
+                {
+                    loopback = None;
+                    if let Ok(mut s) = sh.lock() {
+                        s.error = Some(e); // the GUI reconnects, like after a stream error
+                    }
+                    crate::wake();
+                }
                 if let Some((cons, ref_rate)) = &mut echo {
                     let rc = StreamConfig::new(*ref_rate, 1);
                     let backlog = cons.occupied_len();
@@ -1277,7 +1291,8 @@ mod tests {
     #[cfg(windows)]
     fn wasapi_streams() {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let (_echo, cons, rate) = open_echo_everything(shared.clone()).expect("echo source");
+        let mut echo = Loopback::open(std::process::id(), false).expect("echo source");
+        let (mut prod, cons) = HeapRb::<f32>::new(SR as usize * 3).split();
         let excl = std::env::var("MC_EXCL").ok().map(|name| {
             let lat = Arc::new(Latency::default());
             let r = open_output_exclusive(&name, shared.clone(), lat.clone());
@@ -1287,8 +1302,11 @@ mod tests {
                 w
             }), lat)
         });
-        std::thread::sleep(Duration::from_secs(2));
-        println!("echo source: {} samples at {rate} Hz in 2 s", cons.occupied_len());
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            echo.pull(&mut prod).expect("echo source");
+        }
+        println!("echo source: {} samples in 2 s", cons.occupied_len());
         if let Some((Ok(_), lat)) = &excl {
             println!("exclusive delay {:.1} ms", lat.output_us.load(Relaxed) as f32 / 1000.0);
         }
@@ -1646,38 +1664,66 @@ fn open_output_exclusive(
 }
 
 /// The echo source for EVERYTHING: what every app plays except this one (Windows' per-app
-/// loopback with this process excluded), as 48 kHz mono.
+/// loopback with this process excluded), as 48 kHz mono. The processing thread reads it each
+/// time the mic wakes it, so it needs no thread or wake-ups of its own.
 #[cfg(windows)]
-fn open_echo_everything(shared: Arc<Mutex<Shared>>) -> Result<(Worker, ringbuf::HeapCons<f32>, u32), String> {
-    use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
-    let (mut prod, cons) = HeapRb::<f32>::new(SR as usize).split();
-    let worker = spawn_worker("micclean echo source", shared, move |stop, ready| {
-        // false: every process except this one and the ones it started.
-        let mut client = AudioClient::new_application_loopback_client(std::process::id(), false).map_err(wasapi_err)?;
+struct Loopback {
+    client: wasapi::AudioClient,
+    capture: wasapi::AudioCaptureClient,
+    bytes: Vec<u8>,
+}
+
+// SAFETY: WASAPI's clients work from any thread (cpal hands its own to its stream threads the
+// same way), and only the thread that owns this one uses them.
+#[cfg(windows)]
+unsafe impl Send for Loopback {}
+
+#[cfg(windows)]
+impl Loopback {
+    /// Opened on a thread of its own, so Windows taking its time can't hold up the window.
+    fn open(pid: u32, that_app: bool) -> Result<Self, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            // Keeps COM up for good, also when this thread is gone: WASAPI's own code would be
+            // unloaded under the client with the last thread that used it.
+            // SAFETY: takes nothing; never given back.
+            let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+            let _ = tx.send(Self::start(pid, that_app).map_err(wasapi_err));
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| Err("it didn't start".into()))
+    }
+
+    /// `that_app`: only what `pid` plays (tests), instead of everything else.
+    fn start(pid: u32, that_app: bool) -> Result<Self, wasapi::WasapiError> {
+        use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+        let mut client = AudioClient::new_application_loopback_client(pid, that_app)?;
         let fmt = WaveFormat::new(32, 32, &SampleType::Float, SR as usize, 1, None);
-        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
-        client.initialize_client(&fmt, &Direction::Capture, &mode).map_err(wasapi_err)?;
-        let event = client.set_get_eventhandle().map_err(wasapi_err)?;
-        let capture = client.get_audiocaptureclient().map_err(wasapi_err)?;
-        client.start_stream().map_err(wasapi_err)?;
-        let _ = ready.send(Ok(()));
-        let (mut bytes, mut mono) = (vec![0u8; SR as usize * 4], vec![0.0f32; SR as usize]);
-        while !stop.load(Relaxed) {
-            if event.wait_for_event(100).is_err() {
-                continue; // nothing playing; the echo canceller fills in silence itself
+        // Windows keeps a second of it, however late the processing thread is.
+        let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 10_000_000 };
+        client.initialize_client(&fmt, &Direction::Capture, &mode)?;
+        let capture = client.get_audiocaptureclient()?;
+        client.start_stream()?;
+        Ok(Self { client, capture, bytes: vec![0; SR as usize * 4] })
+    }
+
+    /// Moves what was played since the last call into `ring`. Nothing, while nothing plays.
+    fn pull(&mut self, ring: &mut ringbuf::HeapProd<f32>) -> Result<(), String> {
+        while let Some(n) = self.capture.get_next_packet_size().map_err(wasapi_err)?.filter(|&n| n > 0) {
+            let n = (n as usize * 4).min(self.bytes.len());
+            let (got, info) = self.capture.read_from_device(&mut self.bytes[..n]).map_err(wasapi_err)?;
+            let bytes = &mut self.bytes[..got as usize * 4];
+            if info.flags.silent {
+                bytes.fill(0);
             }
-            while let Some(n) = capture.get_next_packet_size().map_err(wasapi_err)?.filter(|&n| n > 0) {
-                let n = (n as usize).min(mono.len());
-                let (got, info) = capture.read_from_device(&mut bytes[..n * 4]).map_err(wasapi_err)?;
-                let got = got as usize;
-                for (m, b) in mono[..got].iter_mut().zip(bytes.chunks_exact(4)) {
-                    *m = if info.flags.silent { 0.0 } else { f32::from_le_bytes([b[0], b[1], b[2], b[3]]) };
-                }
-                prod.push_slice(&mono[..got]);
-            }
+            ring.push_iter(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         }
-        let _ = client.stop_stream();
         Ok(())
-    })?;
-    Ok((worker, cons, SR as u32))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        let _ = self.client.stop_stream();
+    }
 }
