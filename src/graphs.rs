@@ -343,12 +343,7 @@ pub fn comp_graph(ui: &mut egui::Ui, c: &dsp::Comp, m: &dsp::FxMeter) -> Option<
         let (bar, resp) = ui.allocate_exact_size(Vec2::new(12.0, 200.0), Sense::hover());
         ui.painter().rect(bar, 4.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
         let frac = (gr / 24.0).clamp(0.0, 1.0);
-        let eased = if ui::reduced_motion() {
-            frac
-        } else {
-            ui.ctx().animate_value_with_time(resp.id.with("gr"), frac, 0.25)
-        };
-        let h = bar.height() * eased;
+        let h = bar.height() * ui::eased(ui, resp.id.with("gr"), frac, 0.25);
         if h > 0.5 {
             ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width(), h)), 3.0, pal.warn);
         }
@@ -423,12 +418,7 @@ pub fn meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, mark: 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
     let frac = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     ui.painter().rect_filled(rect, 3.0, pal.control);
-    let target = frac(value);
-    let f = if ui::reduced_motion() {
-        target
-    } else {
-        ui.ctx().animate_value_with_time(resp.id.with("m"), target, 0.25)
-    };
+    let f = ui::eased(ui, resp.id.with("m"), frac(value), 0.25);
     if f > 0.005 {
         ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())), 3.0, color);
     }

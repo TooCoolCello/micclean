@@ -50,6 +50,13 @@ pub fn anim_time(secs: f32) -> f32 {
     if reduced_motion() { 0.0 } else { secs }
 }
 
+/// A live level's bar, eased by the window's own 30 frames a second. egui's animate_value redraws
+/// at the monitor's full rate while the target moves, and with sound a level always moves.
+pub fn eased(ui: &Ui, id: egui::Id, target: f32, tau_secs: f32) -> f32 {
+    let dt = ui.input(|i| i.unstable_dt);
+    ui.data_mut(|d| ease_towards(d.get_temp_mut_or(id, target), target, dt, tau_secs))
+}
+
 /// Eases a scalar toward `target` over `tau_secs` (instant under reduced motion).
 pub fn ease_towards(current: &mut f32, target: f32, dt: f32, tau_secs: f32) -> f32 {
     if reduced_motion() || tau_secs <= 0.0 || !current.is_finite() {
@@ -1406,15 +1413,7 @@ pub fn step_row(
                     );
                     painter.rect_filled(bar_rect, 3.0, p.control);
                     let target = if enabled_row { activity.clamp(0.0, 1.0) } else { 0.0 };
-                    let eased = if reduced_motion() {
-                        target
-                    } else {
-                        ui.ctx().animate_value_with_time(
-                            ui.scope_id().with(&id_salt).with("act"),
-                            target,
-                            0.28,
-                        )
-                    };
+                    let eased = eased(ui, ui.scope_id().with(&id_salt).with("act"), target, 0.28);
                     if eased > 0.01 {
                         let fill = Rect::from_min_size(
                             bar_rect.min,
@@ -1511,5 +1510,24 @@ mod tests {
             .filter(|i| !fonts.has_glyphs(&FontId::proportional(13.0), i))
             .collect();
         assert!(missing.is_empty(), "no glyph for {missing:?}");
+    }
+
+    /// A moving level glides to its target without asking for frames of its own.
+    #[test]
+    fn a_live_level_asks_for_no_frames() {
+        let ctx = egui::Context::default();
+        let mut last = 0.0;
+        for i in 0..40 {
+            let input = egui::RawInput { time: Some(i as f64 / 30.0), ..Default::default() };
+            let (target, mut shown) = (if i < 10 { 0.0 } else { 1.0 }, 0.0);
+            let out = ctx.run_ui(input, |ui| shown = eased(ui, egui::Id::unique("level"), target, 0.25));
+            // A new context asks for a few frames by itself.
+            if i >= 10 {
+                let wants_frame = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero();
+                assert!(shown > last && !wants_frame, "frame {i}: {last} to {shown}, wants a frame: {wants_frame}");
+                last = shown;
+            }
+        }
+        assert!(last > 0.97, "{last} after a second");
     }
 }
