@@ -748,6 +748,24 @@ fn the_guard_keeps_a_soft_note_and_only_that() {
     }
 }
 
+#[test]
+fn deepfilternet_rests_in_an_empty_room_until_something_sounds() {
+    let mut x = noise(FRAME * 601, 0.002, &mut 7);
+    x[FRAME * 600..].iter_mut().zip(tone(220.0, FRAME, 0.03)).for_each(|(s, t)| *s += t);
+    let p = Params { denoise: true, denoiser: Denoiser::DeepFilterNet, ..only("none") };
+    let mut chain = Chain::default();
+    let rests: Vec<bool> = x
+        .chunks_mut(FRAME)
+        .map(|f| {
+            chain.process(&p, &Profiles::default(), f);
+            chain.noise.dfn.rest
+        })
+        .collect();
+    let share = rests[200..600].iter().filter(|r| **r).count() as f32 / 400.0;
+    assert!(share > 0.7, "runs for nothing in {:.0}% of the frames", (1.0 - share) * 100.0);
+    assert!(!rests[600], "slept through the first note");
+}
+
 /// One bad sample from a driver must not stay in a filter for good, and nothing here may allocate.
 #[test]
 fn a_bad_sample_passes_and_nothing_allocates() {

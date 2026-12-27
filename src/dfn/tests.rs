@@ -86,6 +86,14 @@ fn ours(d: &mut Dfn, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
     (all, lsnr)
 }
 
+impl Dfn {
+    /// A frame in and out.
+    pub fn process(&mut self, x: &[f32; HOP], shape: impl FnOnce(&[Complex<f32>; BINS], &mut [Complex<f32>; BINS], &Info), out: &mut [f32; HOP]) -> Info {
+        self.take(x);
+        self.put(shape, out)
+    }
+}
+
 /// How loud the difference is against `b`, in dB.
 pub fn residual(a: &[f32], b: &[f32]) -> f32 {
     let sum = |i: &mut dyn Iterator<Item = f32>| i.map(|v| v as f64 * v as f64).sum::<f64>() + 1e-20;

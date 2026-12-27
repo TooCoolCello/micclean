@@ -286,6 +286,9 @@ pub struct Dfn {
     /// The running means stand still. They take a note that goes on for a room's hum after a second
     /// and then the model takes it away. Can change any time.
     pub hold: bool,
+    /// The model isn't run and its version is silence, for a room that sounds as it did. It still
+    /// knows that room when it goes on. Can change any time.
+    pub rest: bool,
     /// `level` one frame ago, which the running means are at. 0 = no frame yet.
     heard: f32,
     net: Net,
@@ -337,6 +340,7 @@ impl Dfn {
         Dfn {
             skip: true,
             hold: false,
+            rest: false,
             level: 1.0,
             heard: 0.0,
             st: Box::new(State::new(&net)),
@@ -367,10 +371,8 @@ impl Dfn {
         self.past = [[Complex::default(); DF]; 5];
     }
 
-    /// One frame. `shape` gets the frame's spectrum (a bin every 50 Hz) and the model's version of
-    /// it, and has the last word on that: what it leaves there is what comes out. It may do something
-    /// else every frame, the overlap turns that into a fade.
-    pub fn process(&mut self, x: &[f32; HOP], shape: impl FnOnce(&[Complex<f32>; BINS], &mut [Complex<f32>; BINS], &Info), out: &mut [f32; HOP]) -> Info {
+    /// Takes a frame in: its spectrum, a bin every 50 Hz. `put` has to follow.
+    pub fn take(&mut self, x: &[f32; HOP]) -> &[Complex<f32>; BINS] {
         // a broken driver's NaN would stay in the running means for good
         let x = x.map(|v| if v.is_finite() { v.clamp(-16.0, 16.0) } else { 0.0 });
         let (a, b) = self.time.split_at_mut(HOP);
@@ -385,19 +387,27 @@ impl Dfn {
         }
         self.now = (self.now + 1) % 5;
         self.past[self.now].copy_from_slice(&self.spec[..DF]);
+        &self.spec
+    }
 
+    /// Gives the sound of the frame taken in. `shape` gets its spectrum and the model's version of it,
+    /// and has the last word on that: what it leaves there is what comes out. It may do something else
+    /// every frame, the overlap turns that into a fade.
+    pub fn put(&mut self, shape: impl FnOnce(&[Complex<f32>; BINS], &mut [Complex<f32>; BINS], &Info), out: &mut [f32; HOP]) -> Info {
         let mut info = Info { lsnr_db: -15.0, gain: [0.0; BANDS] };
         let mut taps = false;
-        if x.iter().map(|v| v * v).sum::<f32>() * self.level.powi(2) >= QUIET[!self.skip as usize] * HOP as f32 {
+        if self.last.iter().map(|v| v * v).sum::<f32>() * self.level.powi(2) >= QUIET[!self.skip as usize] * HOP as f32 {
             self.features();
-            let (lsnr, stage) = run(self.set, &self.net, &mut self.st, self.skip);
-            info.lsnr_db = lsnr;
-            info.gain = match stage {
-                Stage::Mute => [0.0; BANDS],
-                Stage::Keep => [1.0; BANDS],
-                Stage::Mask | Stage::Filter => self.st.mask,
-            };
-            taps = stage == Stage::Filter;
+            if !self.rest {
+                let (lsnr, stage) = run(self.set, &self.net, &mut self.st, self.skip);
+                info.lsnr_db = lsnr;
+                info.gain = match stage {
+                    Stage::Mute => [0.0; BANDS],
+                    Stage::Keep => [1.0; BANDS],
+                    Stage::Mask | Stage::Filter => self.st.mask,
+                };
+                taps = stage == Stage::Filter;
+            }
         }
 
         for (b, g) in info.gain.iter().enumerate() {
