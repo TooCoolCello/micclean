@@ -1,13 +1,10 @@
-//! Graphs and meters shared by the pages and the effects' panels, and the signal-chain rows.
+//! Graphs and meters shared by the pages and the effects' panels.
 //! They only run while their page is on screen.
 
 use crate::dsp::Meters;
 use crate::ui;
-use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::time::{Duration, Instant};
-
-#[allow(dead_code)]
-pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc6, 0x61);
 
 /// Triangle strip between two polylines of the same length, for filled areas.
 pub fn band_fill(top: impl Iterator<Item = (Pos2, Pos2)>, color: Color32) -> Shape {
@@ -58,10 +55,10 @@ pub fn meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, mark: 
     let pal = ui::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
     let frac = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-    ui.painter().rect_filled(rect, 3.0, pal.control);
+    ui.painter().rect_filled(rect, 4.0, pal.track);
     let f = ui::eased(ui, resp.id.with("m"), frac(value), 0.25);
     if f > 0.005 {
-        ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())), 3.0, color);
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new((rect.width() * f).max(8.0), rect.height())), 4.0, color);
     }
     if let Some(m) = mark {
         let x = rect.left() + rect.width() * frac(m);
@@ -69,43 +66,19 @@ pub fn meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, mark: 
     }
 }
 
-/// Full-width level bar over a shaded band for where it should sit, e.g. a good talking level.
-pub fn zone_meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, zone: (f32, f32), color: Color32) {
-    let pal = ui::pal(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 12.0), Sense::hover());
-    let x = |v: f32| rect.left() + rect.width() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-    let painter = ui.painter();
-    painter.rect_filled(rect, 6.0, pal.control_stroke);
-    painter.rect_filled(Rect::from_x_y_ranges(x(zone.0)..=x(zone.1), rect.y_range()), 0.0, pal.good.gamma_multiply(0.35));
-    let y = rect.center().y;
-    if value > lo {
-        painter.rect_filled(Rect::from_x_y_ranges(rect.left()..=x(value), y - 3.0..=y + 3.0), 3.0, color);
-    }
-}
-
-/// A row with a meter and a readout, e.g. "Sibilance  [=====|   ]  -18 dB".
-#[allow(clippy::too_many_arguments)]
-pub fn meter_row(ui: &mut egui::Ui, label: &str, value: f32, lo: f32, hi: f32, mark: Option<f32>, color: Color32, text: &str) {
-    ui::row(ui, label, |ui| {
-        ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new(text).small()));
-        let w = ui.available_width().min(260.0);
-        meter(ui, w, value, lo, hi, mark, color);
-    });
-}
-
 /// Line graph of a history, oldest on the left. `zero` draws a reference line there.
 pub fn history_graph<const N: usize>(ui: &mut egui::Ui, h: &History<f32, N>, lo: f32, hi: f32, zero: Option<f32>, color: Color32, span: &str) {
     let pal = ui::pal(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 96.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+    painter.rect(rect, 4.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     let y = |v: f32| rect.bottom() - rect.height() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     if let Some(z) = zero {
-        painter.hline(rect.x_range(), y(z), Stroke::new(1.0, pal.stroke2.gamma_multiply(0.5)));
+        painter.hline(rect.x_range(), y(z), Stroke::new(1.0, pal.grid));
     }
     let pts: Vec<Pos2> = h.iter().enumerate().map(|(k, v)| Pos2::new(rect.left() + rect.width() * k as f32 / (N - 1) as f32, y(v))).collect();
     painter.add(Shape::line(pts, Stroke::new(2.0, if ui.is_enabled() { color } else { pal.text2 })));
-    let small = FontId::proportional(10.0);
+    let small = FontId::proportional(11.0);
     painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, format!("{hi:+.0} dB"), small.clone(), pal.text2);
     painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, format!("{lo:+.0} dB").replace('-', "−"), small.clone(), pal.text2);
     painter.text(rect.right_bottom() + Vec2::new(-6.0, -4.0), Align2::RIGHT_BOTTOM, span, small, pal.text2);
@@ -139,12 +112,12 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
         });
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 110.0), Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+        painter.rect(rect, 4.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
         let (lo, hi) = (65.0f32.log2(), 1100.0f32.log2());
         let y = |f: f32| rect.bottom() - rect.height() * ((f.log2() - lo) / (hi - lo));
         for (octave, f) in [(2, 65.41f32), (3, 130.81), (4, 261.63), (5, 523.25), (6, 1046.5)] {
             painter.hline(rect.x_range(), y(f), Stroke::new(1.0, pal.divider));
-            painter.text(Pos2::new(rect.left() + 3.0, y(f) - 1.0), Align2::LEFT_BOTTOM, format!("C{octave}"), FontId::proportional(10.0), pal.text2);
+            painter.text(Pos2::new(rect.left() + 3.0, y(f) - 1.0), Align2::LEFT_BOTTOM, format!("C{octave}"), FontId::proportional(11.0), pal.text2);
         }
         let x = |k: usize| rect.left() + rect.width() * k as f32 / (N - 1) as f32;
         let mut prev: Option<(Pos2, bool)> = None;
@@ -158,87 +131,6 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
             }
             prev = p.map(|p| (p, open));
         }
-        painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, span, FontId::proportional(10.0), pal.text2);
+        painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, span, FontId::proportional(11.0), pal.text2);
     });
-}
-
-/// What a signal-chain row's bar shows.
-#[allow(dead_code)]
-pub enum RowBar {
-    Empty,
-    /// A level, filled from the left over -60..0 dB.
-    Level(f32),
-    /// What a step adds (right of the centre) or cuts (left), up to 12 dB each way.
-    Change(f32),
-    /// An EQ curve over 60 Hz..16 kHz, +-12 dB.
-    Curve(Vec<f32>),
-}
-
-/// One step of the signal chain: its switch (or an icon), name, live bar, value and a
-/// chevron. Clicking anywhere but the switch opens or closes its settings.
-#[allow(dead_code)]
-pub fn rack_row(ui: &mut egui::Ui, on: Option<&mut bool>, icon: &str, name: &str, bar: &RowBar, value: &str, open: bool) -> egui::Response {
-    let pal = ui::pal(ui);
-    ui.horizontal(|ui| {
-        match on {
-            Some(on) => {
-                ui::toggle(ui, on);
-            }
-            None => {
-                ui.add_sized([40.0, 20.0], egui::Label::new(RichText::new(icon).font(ui::icon_font(16.0))));
-            }
-        }
-        ui.add_space(6.0);
-        // Drag too: the rack's effects can be dragged to a new place.
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click_and_drag());
-        let painter = ui.painter();
-        if resp.hovered() {
-            painter.rect_filled(rect.expand2(Vec2::new(4.0, 2.0)), 4.0, pal.control_hover);
-        }
-        let y = rect.center().y;
-        let chevron = if open { ui::icon::CHEVRON_DOWN } else { ui::icon::CHEVRON_RIGHT };
-        painter.text(Pos2::new(rect.right(), y), Align2::RIGHT_CENTER, chevron, ui::icon_font(10.0), pal.text2);
-        let value_right = rect.right() - 22.0;
-        painter.text(Pos2::new(value_right, y), Align2::RIGHT_CENTER, value, FontId::proportional(12.5), pal.text2);
-        let name = painter.layout_no_wrap(name.to_string(), FontId::proportional(14.0), pal.text);
-        let bar_right = value_right - 74.0;
-        let bar_left = (rect.left() + name.size().x + 16.0).max(bar_right - 220.0);
-        painter.galley(Pos2::new(rect.left(), y - name.size().y / 2.0), name, pal.text);
-        if bar_right - bar_left >= 40.0 {
-            row_bar(painter, Rect::from_x_y_ranges(bar_left..=bar_right, y - 4.0..=y + 4.0), bar, &pal);
-        }
-        resp.on_hover_cursor(CursorIcon::PointingHand)
-    })
-    .inner
-}
-
-#[allow(dead_code)]
-fn row_bar(painter: &egui::Painter, r: Rect, bar: &RowBar, pal: &ui::Palette) {
-    let x = |v: f32, lo: f32, hi: f32| r.left() + r.width() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-    if !matches!(bar, RowBar::Curve(_)) {
-        painter.rect_filled(r, 4.0, pal.control_stroke);
-    }
-    match bar {
-        RowBar::Empty => {}
-        RowBar::Level(db) => {
-            let col = if *db > -1.0 { Color32::from_rgb(232, 72, 72) } else { pal.accent };
-            painter.rect_filled(Rect::from_x_y_ranges(r.left()..=x(*db, -60.0, 0.0), r.y_range()), 4.0, col);
-        }
-        RowBar::Change(db) => {
-            let (c, e) = (r.center().x, x(*db, -12.0, 12.0));
-            if (e - c).abs() >= 1.0 {
-                let col = if *db < 0.0 { AMBER } else { pal.good };
-                painter.rect_filled(Rect::from_x_y_ranges(c.min(e)..=c.max(e), r.y_range()), 4.0, col);
-            }
-            painter.vline(c, r.y_range().expand(3.0), Stroke::new(1.0, pal.text2));
-        }
-        RowBar::Curve(g) => {
-            // Taller than the bars: a curve needs the room.
-            let (mid, half) = (r.center().y, 10.0);
-            painter.hline(r.x_range(), mid, Stroke::new(1.0, pal.control_stroke));
-            let step = r.width() / (g.len().max(2) - 1) as f32;
-            let pts = g.iter().enumerate().map(|(i, v)| Pos2::new(r.left() + i as f32 * step, mid - (v / 12.0).clamp(-1.0, 1.0) * half)).collect();
-            painter.add(Shape::line(pts, Stroke::new(2.0, pal.accent)));
-        }
-    }
 }

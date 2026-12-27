@@ -1,10 +1,10 @@
 //! Auto level's controls.
 
 use super::gate::pull;
-use super::{Cx, bays, knobs, switch};
+use super::Cx;
 use crate::dsp::Params;
 use crate::graphs::{self, History};
-use crate::ui::{self, Knob, KnobSize};
+use crate::ui::{self, Slider};
 use eframe::egui::{self, Align2, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 /// The quick starts: speed, tolerance, most boost, most cut and whether it goes by loudness.
@@ -20,11 +20,11 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     let (p, m) = (ui::pal(ui), cx.m);
     ui.horizontal(|ui| {
         let mut style = (pr.agc_speed_db_s, pr.agc_tolerance_db, pr.agc_max_gain_db, pr.agc_max_cut_db, pr.agc_loudness);
-        if ui::seg_choice_tips(ui, &mut style, &STYLES) {
+        if ui::choice_with(ui, &mut style, &STYLES, false) {
             (pr.agc_speed_db_s, pr.agc_tolerance_db, pr.agc_max_gain_db, pr.agc_max_cut_db, pr.agc_loudness) = style;
         }
         let what = "Quick starts: they set everything but the target.";
-        ui.add(egui::Label::new(RichText::new(what).small().color(p.text_mu)).wrap());
+        ui.add(egui::Label::new(RichText::new(what).small().color(p.text2)).wrap());
     });
     ui.add_space(6.0);
 
@@ -58,7 +58,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     let levels = |ui: &mut egui::Ui| {
         cx.trace
             .graph(ui, 96.0, -60.0, 0.0, Some(pr.agc_target_db))
-            .on_hover_text("Your voice, with pauses left out. Grey: as it comes in. Mint: after this. Dashed: the target.");
+            .on_hover_text("Your voice, with pauses left out. Grey: as it comes in. Coloured: after this. Dashed: the target.");
     };
     let history = |ui: &mut egui::Ui| {
         let (lo, hi) = (-pr.agc_max_cut_db.max(1.0), pr.agc_max_gain_db.max(1.0));
@@ -76,31 +76,29 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
 
     let d = Params::default();
     let unit = unit(pr.agc_loudness);
-    bays(ui, &[("Target", 230.0), ("How far and how fast", 336.0), ("What it measures", 188.0)], |ui, i| match i {
-        0 => knobs(ui, |ui| {
-            Knob::new("Target", &mut pr.agc_target_db, -36.0, -10.0, 0.5, d.agc_target_db, unit)
-                .size(KnobSize::Large)
+    ui::columns(ui, &["Target", "How far and how fast", "What it measures"], 220.0, |ui, i| match i {
+        0 => {
+            Slider::new("Target", &mut pr.agc_target_db, -36.0, -10.0, 0.5, d.agc_target_db, unit)
                 .show(ui)
                 .on_hover_text("The level it brings your voice to. The effects after it work best when this stays put; use Loudness for how loud you are to others.");
-            Knob::new("Tolerance", &mut pr.agc_tolerance_db, 0.0, 6.0, 0.5, d.agc_tolerance_db, "dB")
-                .size(KnobSize::Small)
+            Slider::new("Tolerance", &mut pr.agc_tolerance_db, 0.0, 6.0, 0.5, d.agc_tolerance_db, "dB")
                 .show(ui)
                 .on_hover_text("Leaves you alone while you're this close to the target. More keeps your own louds and softs.");
-        }),
-        1 => knobs(ui, |ui| {
-            Knob::new("Max boost", &mut pr.agc_max_gain_db, 0.0, 30.0, 1.0, d.agc_max_gain_db, "dB")
+        }
+        1 => {
+            Slider::new("Max boost", &mut pr.agc_max_gain_db, 0.0, 30.0, 1.0, d.agc_max_gain_db, "dB")
                 .show(ui)
                 .on_hover_text("The most it turns quiet phrases up. Lower it if you hear the room come up with them.");
-            Knob::new("Max cut", &mut pr.agc_max_cut_db, 0.0, 30.0, 1.0, d.agc_max_cut_db, "dB")
+            Slider::new("Max cut", &mut pr.agc_max_cut_db, 0.0, 30.0, 1.0, d.agc_max_cut_db, "dB")
                 .show(ui)
                 .on_hover_text("The most it turns loud phrases down.");
-            Knob::new("Speed", &mut pr.agc_speed_db_s, 0.5, 100.0, 0.5, d.agc_speed_db_s, "dB/s")
+            Slider::new("Speed", &mut pr.agc_speed_db_s, 0.5, 100.0, 0.5, d.agc_speed_db_s, "dB/s")
                 .log()
                 .show(ui)
                 .on_hover_text("The fastest it moves. Slow keeps the shape of what you sing. Fast evens out words, or with Loudness on, phrases.");
-        }),
+        }
         _ => {
-            switch(ui, &mut pr.agc_loudness, "Loudness (LUFS)").on_hover_text("Measures like the ear does, over the last 3 seconds of voice. When you get much louder or quieter, it starts over from there.");
+            ui::check(ui, &mut pr.agc_loudness, "Loudness (LUFS)").on_hover_text("Measures like the ear does, over the last 3 seconds of voice. When you get much louder or quieter, it starts over from there.");
             let what = if pr.agc_loudness {
                 "Your voice as the ear hears it, over 3 s. Levels phrases, not each word."
             } else {
@@ -131,18 +129,18 @@ fn scale(ui: &mut egui::Ui, pr: &mut Params, voice: Option<f32>, gain: f32) {
     let font = FontId::proportional(11.0);
 
     let t = pr.agc_target_db;
-    painter.rect_filled(bar, 4.0, p.bg);
+    painter.rect_filled(bar, 4.0, p.graph);
     painter.rect_filled(span(t - pr.agc_max_gain_db, t + pr.agc_max_cut_db, lanes[0]), 3.0, p.control_hover);
     let near = pr.agc_tolerance_db;
     painter.rect_filled(span(t - near, t + near, lanes[1]), 0.0, p.warn.gamma_multiply(0.25));
     let mut tick = LO;
     while tick <= 0.0 {
         painter.vline(x(tick), bar.y_range(), Stroke::new(1.0, p.divider));
-        painter.text(Pos2::new(x(tick), all.bottom()), Align2::CENTER_BOTTOM, format!("{tick:.0}").replace('-', "−"), FontId::proportional(10.0), p.text2);
+        painter.text(Pos2::new(x(tick), all.bottom()), Align2::CENTER_BOTTOM, format!("{tick:.0}").replace('-', "−"), FontId::proportional(11.0), p.text2);
         tick += 12.0;
     }
     // Off, it reads the plain level: the loudness is only worked out when it's used.
-    let rows = [("you", voice, p.stroke2), ("after", voice.map(|v| v + if pr.agc { gain } else { 0.0 }), p.accent)];
+    let rows = [("you", voice, p.strong), ("after", voice.map(|v| v + if pr.agc { gain } else { 0.0 }), p.accent)];
     for ((name, level, color), y) in rows.into_iter().zip(lanes) {
         painter.text(Pos2::new(all.left(), y.center()), Align2::LEFT_CENTER, name, font.clone(), p.text2);
         if let Some(l) = level {
@@ -162,24 +160,24 @@ fn scale(ui: &mut egui::Ui, pr: &mut Params, voice: Option<f32>, gain: f32) {
 mod tests {
     use super::super::gate::tests::{all_in_reach, loaded, looking_changes_nothing, open};
     use super::*;
-    use crate::{Tab, dsp};
+    use crate::{Page, dsp};
 
     #[test]
     fn looking_at_auto_level_changes_nothing() {
-        looking_changes_nothing(Tab::CleanUp, 3, loaded(), "target ");
+        looking_changes_nothing(Page::Level, loaded(), "target ");
     }
 
     #[test]
     fn auto_level_fits_a_small_window() {
-        let texts = ["Strong", "target ", "you", "after", "gain, last 30 s", "TARGET", "TOLERANCE", "MAX BOOST", "MAX CUT", "SPEED", "Loudness (LUFS)"];
-        all_in_reach(Tab::CleanUp, 3, &texts);
+        let texts = ["Strong", "target ", "you", "after", "gain, last 30 s", "Target", "Tolerance", "Max boost", "Max cut", "Speed", "Loudness (LUFS)"];
+        all_in_reach(Page::Level, &texts);
     }
 
     #[test]
     fn off_it_still_says_how_loud_you_are() {
         let clip = dsp::tests::read_wav("tests/fixtures/pink.wav");
         let pr = Params { agc: false, agc_loudness: true, gate_mode: dsp::GateMode::Level, ..Params::default() };
-        let mut s = open(Tab::CleanUp, 3, pr, clip, [1320, 820]);
+        let mut s = open(Page::Level, pr, clip, [1320, 820]);
         s.run(2.0, vec![]);
         assert!(s.find("off: your voice").is_some());
         let (you, after) = (s.find("you").unwrap().center().y, s.find("after").unwrap().center().y);
@@ -189,7 +187,7 @@ mod tests {
 
     #[test]
     fn the_target_moves_by_as_far_as_the_mouse() {
-        let mut s = open(Tab::CleanUp, 3, Params { agc: true, ..Params::default() }, Vec::new(), [1320, 820]);
+        let mut s = open(Page::Level, Params { agc: true, ..Params::default() }, Vec::new(), [1320, 820]);
         let per_db = (s.find("−24").unwrap().center().x - s.find("−48").unwrap().center().x) / 24.0;
         let at = s.find("target −22.0").unwrap().center() + Vec2::new(-150.0, 30.0);
         s.act(&format!("drag {},{y} {},{y}", at.x, at.x + 6.0 * per_db, y = at.y));
@@ -198,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_quick_start_leaves_the_target() {
-        let mut s = open(Tab::CleanUp, 3, Params { agc: true, agc_target_db: -19.5, ..Params::default() }, Vec::new(), [1320, 820]);
+        let mut s = open(Page::Level, Params { agc: true, agc_target_db: -19.5, ..Params::default() }, Vec::new(), [1320, 820]);
         for (style, name, _) in STYLES {
             let at = s.find(name).unwrap().center();
             s.act(&format!("click {},{}", at.x, at.y));

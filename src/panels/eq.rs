@@ -1,4 +1,4 @@
-//! Tone's controls: the graph with its bands, the settings of the picked ones and of the whole EQ.
+//! The EQ's controls: the graph with its bands, the settings of the picked ones and of the whole EQ.
 
 use super::Cx;
 use super::eq_match::{Done, Match};
@@ -100,21 +100,22 @@ fn cell<R>(ui: &mut egui::Ui, size: Vec2, on: bool, add: impl FnOnce(&mut egui::
     .inner
 }
 
-/// How high a row of knobs is, and one's width.
-pub const KNOB: Vec2 = Vec2::new(82.0, 104.0);
+/// One slider of the strip, and how high three check boxes under each other are.
+pub const KNOB: Vec2 = Vec2::new(164.0, 44.0);
+const COLUMN: f32 = 88.0;
 
-/// A small knob of the strip. `idle`: why it does nothing just now. Returns the dial.
-pub fn knob(ui: &mut egui::Ui, k: ui::Knob, idle: Option<&str>, tip: &str) -> egui::Response {
-    let r = cell(ui, KNOB, idle.is_none(), |ui| k.size(ui::KnobSize::Small).show(ui));
+/// A slider of the strip. `idle`: why it does nothing just now. Returns its track.
+pub fn knob(ui: &mut egui::Ui, k: ui::Slider, idle: Option<&str>, tip: &str) -> egui::Response {
+    let r = cell(ui, KNOB, idle.is_none(), |ui| k.show(ui));
     r.on_hover_text(tip).on_disabled_hover_text(idle.unwrap_or("This effect is off"))
 }
 
-/// Things under each other in a row of knobs.
+/// Things under each other in a row of sliders.
 pub fn column<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let size = Vec2::new(width, KNOB.y);
+    let size = Vec2::new(width, COLUMN);
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::LEFT), |ui| {
         ui.set_min_size(size);
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
         add(ui)
     })
     .inner
@@ -371,7 +372,7 @@ pub fn show(ui: &mut egui::Ui, ed: &mut EqEditor, t: &mut Tone, cx: &mut Cx) {
         None => ed.strip(ui, t, cx),
         Some(None) => {
             ui.add_space(8.0);
-            ui::faceplate_bay(ui, WHOLE.0, |ui| ed.whole(ui, t, cx));
+            ui::columns(ui, &[WHOLE], 340.0, |ui, _| ed.whole(ui, t, cx));
         }
         Some(Some(done)) => {
             if let (Done::Apply, Some(m)) = (done, &ed.matching) {
@@ -761,7 +762,7 @@ impl EqEditor {
                 ui.set_width(SHAPES_W);
                 let more = self.sel.count_ones() - 1;
                 let who = if more > 0 { format!("Band {} and {more} more", self.lead + 1) } else { format!("Band {}", self.lead + 1) };
-                ui.label(RichText::new(who).font(ui::semibold(12.0)).color(ui::pal(ui).text_mu));
+                ui.label(RichText::new(who).font(ui::semibold(12.0)).color(ui::pal(ui).text2));
                 shapes(ui, &mut b);
                 ui.separator();
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -824,7 +825,7 @@ impl EqEditor {
         let (pal, rect) = (ui::pal(ui), map.rect);
         let live = cx.on && ui.is_enabled();
         let painter = ui.painter_at(rect);
-        painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), StrokeKind::Inside);
+        painter.rect(rect, 6.0, pal.graph, Stroke::new(1.0, pal.card_stroke), StrokeKind::Inside);
         // Written on top of the sound and the curves.
         let mut labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
         let faint = Stroke::new(1.0, pal.divider.gamma_multiply(0.45));
@@ -842,7 +843,7 @@ impl EqEditor {
                 continue;
             }
             let y = map.y(gain);
-            painter.hline(rect.x_range(), y, Stroke::new(1.0, if n == 0 { pal.stroke2.gamma_multiply(0.5) } else { pal.divider }));
+            painter.hline(rect.x_range(), y, Stroke::new(1.0, if n == 0 { pal.strong.gamma_multiply(0.5) } else { pal.divider }));
             let label = if n == 0 { "0".into() } else { format!("{}{:.0}", if n < 0 { "−" } else { "+" }, gain.abs()) };
             labels.push((Pos2::new(rect.right() - 4.0, (y - 1.0).max(rect.top() + 14.0)), Align2::RIGHT_BOTTOM, label, pal.accent));
         }
@@ -853,7 +854,7 @@ impl EqEditor {
             v.into_iter().enumerate().map(|(i, level)| Pos2::new(rect.left() + step * i as f32, map.y_sound(level))).collect()
         };
         if let Some(after) = self.spectrum.after().map(line) {
-            painter.add(band_fill(after.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.seg.gamma_multiply(0.75)));
+            painter.add(band_fill(after.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.track.gamma_multiply(0.75)));
             painter.add(Shape::line(after, Stroke::new(1.0, pal.accent.gamma_multiply(0.45))));
         }
         for (v, color) in [(self.spectrum.before(), pal.text2.gamma_multiply(0.5)), (self.spectrum.top(), pal.warn.gamma_multiply(0.5))] {
@@ -868,7 +869,7 @@ impl EqEditor {
             }
         }
 
-        let heard = self.dim(&painter, map, t, cx, pal.bg);
+        let heard = self.dim(&painter, map, t, cx, pal.graph);
         let zero = map.y(0.0);
         let points = |of: &[f32], freqs: &[f32]| -> Vec<Pos2> { freqs.iter().zip(of).map(|(f, g)| Pos2::new(map.x(*f), map.y(*g))).collect() };
         // A band's own curve, and as a lighter one where it goes.
@@ -903,7 +904,7 @@ impl EqEditor {
         let write = |at: Pos2, align: Align2, text: String, size: f32, color: Color32| {
             let words = painter.layout_no_wrap(text, FontId::proportional(size), color);
             let r = align.anchor_size(at, words.size());
-            painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 3.0, pal.bg.gamma_multiply(0.75));
+            painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 3.0, pal.graph.gamma_multiply(0.75));
             painter.galley(r.min, words, color);
         };
         for (at, align, text, color) in labels {
@@ -921,7 +922,7 @@ impl EqEditor {
             let f = map.f(at.x);
             let sound = self.spectrum.level(f).map_or_else(String::new, |(l, _)| format!(" · sound −{:.0} dB", l.abs()));
             let text = format!("{} · {}\ncurve {}{sound}", hz(f), note_name(f), db(self.curves.at(f)));
-            write(corner, Align2::LEFT_TOP, text, 11.0, pal.text_mu);
+            write(corner, Align2::LEFT_TOP, text, 11.0, pal.text2);
         } else if let Some(what) = heard {
             write(corner, Align2::LEFT_TOP, what, 11.0, pal.warn);
         }
@@ -964,11 +965,11 @@ impl EqEditor {
     }
 
     /// The bands' dots, the far ends of their ranges, the lit peaks and the label of what's pointed at.
-    fn dots(&self, painter: &egui::Painter, map: Map, t: &Tone, hot: Hit, pal: ui::Palette) {
+    fn dots(&self, painter: &egui::Painter, map: Map, t: &Tone, hot: Hit, pal: &ui::Palette) {
         for (i, p) in self.peaks.iter().enumerate() {
             let at = Pos2::new(map.x(p.freq), map.y_sound(p.db));
             let on = hot == Hit::Peak(i);
-            painter.circle(at, if on { 6.0 } else { 4.5 }, if on { pal.text } else { pal.bg }, Stroke::new(1.5, pal.text));
+            painter.circle(at, if on { 6.0 } else { 4.5 }, if on { pal.text } else { pal.graph }, Stroke::new(1.5, pal.text));
             let note = note_name(p.freq);
             let text = format!("{}\n{}", hz(p.freq), note.split(' ').next().unwrap_or(""));
             tag(painter, map.rect, at, text, pal);
@@ -980,7 +981,7 @@ impl EqEditor {
             let at = map.node(b);
             if let Some(far) = map.far(b) {
                 painter.line_segment([at, far], Stroke::new(1.0, color.gamma_multiply(0.7)));
-                painter.circle(far, if hot == Hit::Far(i) { 6.5 } else { 5.0 }, pal.bg, Stroke::new(1.5, color));
+                painter.circle(far, if hot == Hit::Far(i) { 6.5 } else { 5.0 }, pal.graph, Stroke::new(1.5, color));
                 if !b.spectral {
                     let now = map.spot(b.freq, b.reach(map.k).0 + self.curves.moved[i]);
                     painter.circle_filled(now, 3.0, color);
@@ -992,10 +993,10 @@ impl EqEditor {
                     painter.circle_filled(at + Vec2::angled(k as f32 * std::f32::consts::TAU / 10.0) * 12.5, 1.5, color);
                 }
             }
-            painter.circle(at, if on { 8.5 } else { 7.5 }, pal.bg, Stroke::NONE);
+            painter.circle(at, if on { 8.5 } else { 7.5 }, pal.graph, Stroke::NONE);
             painter.circle(at, if on { 8.5 } else { 7.5 }, color, Stroke::new(if picked { 2.0 } else { 0.0 }, pal.text));
             let ink = if b.on { Color32::BLACK } else { pal.text };
-            painter.text(at, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(10.0), ink);
+            painter.text(at, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(11.0), ink);
         }
         let (at, i) = match hot {
             Hit::Node(i) => (t.bands[i].map(|b| map.node(&b)), i),
@@ -1021,19 +1022,19 @@ impl EqEditor {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, t: &mut Tone) {
         let p = ui::pal(ui);
-        let name = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).size(12.0).color(p.text_mu));
+        let name = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).size(12.0).color(p.text2));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            let menu = ui::icon_button(ui, true, ui::icon::CHEVRON_DOWN, "Analyzer").on_hover_text("How the spectrum behind the curve is drawn. It changes nothing you hear.");
-            egui::Popup::menu(&menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| analyzer(ui, &mut self.spectrum));
-            cell(ui, Vec2::new(92.0, ROW), true, |ui| {
-                let r = egui::ComboBox::from_id_salt("range").width(92.0).selected_text(format!("±{:.0} dB", self.range)).show_ui(ui, |ui| {
-                    for r in RANGES {
-                        ui.selectable_value(&mut self.picked, r, format!("±{r:.0} dB"));
+            let menu = ui::Btn::new("Analyzer").chevron().show(ui).on_hover_text("How the spectrum behind the curve is drawn. It changes nothing you hear.");
+            ui::flyout(&menu, 290.0, |ui| analyzer(ui, &mut self.spectrum));
+            ui::combo(ui, "Graph range", &format!("±{:.0} dB", self.range), 96.0, |ui| {
+                for r in RANGES {
+                    if ui::pick_item(ui, self.picked == r, &format!("±{r:.0} dB")).clicked() {
+                        self.picked = r;
                     }
-                });
-                r.response.on_hover_text("How much gain the graph spans. It widens by itself when a band needs more.");
-            });
+                }
+            })
+            .on_hover_text("How much gain the graph spans. It widens by itself when a band needs more.");
             let label = if self.matching.is_some() { "Close match" } else { "Match" };
             if ui::button(ui, true, label).on_hover_text("Finds bands that give your voice the tone of a recording").clicked() {
                 self.matching = if self.matching.is_some() { None } else { Some(Match::new()) };
@@ -1063,18 +1064,18 @@ impl EqEditor {
                 }
             });
             cell(ui, Vec2::new(186.0, ROW), true, |ui| {
-                super::switch(ui, &mut t.auto_gain, "Auto gain")
+                ui::check(ui, &mut t.auto_gain, "Auto gain")
                     .on_hover_text("Makes up for the loudness the bands add or take away, so you can compare the EQ on and off fairly.");
                 let now = db(self.curves.auto_db);
                 ui.label(RichText::new(now).size(12.0).color(if t.auto_gain { p.accent } else { p.text2 }))
                     .on_hover_text(if t.auto_gain { "The gain it adds now" } else { "The gain it would add" });
             });
             let help = ui::button(ui, true, "?").on_hover_text("What the mouse and the keys do in the graph");
-            egui::Popup::menu(&help).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui::flyout(&help, 460.0, |ui| {
                 ui.spacing_mut().interact_size.y = 16.0;
                 egui::Grid::new("eq help").num_columns(2).spacing([16.0, 5.0]).show(ui, |ui| {
                     for (what, does) in HELP {
-                        ui.label(RichText::new(what).size(12.0).color(p.text_mu));
+                        ui.label(RichText::new(what).size(12.0).color(p.text2));
                         ui.label(RichText::new(does).size(12.0));
                         ui.end_row();
                     }
@@ -1091,7 +1092,7 @@ impl EqEditor {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
             cell(ui, Vec2::new(180.0, ROW), true, |ui| {
                 let all = [(Character::Clean, "Clean"), (Character::Subtle, "Subtle"), (Character::Warm, "Warm")];
-                ui.scope(|ui| ui::seg_choice(ui, &mut t.character, &all))
+                ui.scope(|ui| ui::choice(ui, &mut t.character, &all))
                     .response
                     .on_hover_text("What the EQ adds of its own. Clean: nothing. Subtle: a touch of a transformer, mostly in the lows. Warm: tubes, plainly warmer.");
             });
@@ -1106,12 +1107,11 @@ impl EqEditor {
             } else {
                 ui.add_space(12.0);
             }
-            cell(ui, Vec2::new(66.0, ROW), true, |ui| ui.label(RichText::new("Listen to").size(12.0).color(ui::pal(ui).text_mu)));
-            cx.listen_button(ui, "What it removes", Part::Removed);
+            cx.listen_button(ui, "Hear what it removes", Part::Removed);
             if t.bands.iter().flatten().any(|b| b.on && b.dynamic()) {
-                cx.listen_button(ui, "Detector", Part::Detector);
+                cx.listen_button(ui, "Hear what moves the bands", Part::Detector);
             } else {
-                ui::hold_button(ui, false, false, "Detector").on_disabled_hover_text("What makes the dynamic bands move. There are none.");
+                ui::hold_button(ui, ui::Btn::new("Hear what moves the bands").icon(ui::icon::HEADPHONE).enabled(false), "None of the bands is dynamic");
             }
             if room < 880.0 {
                 ui.end_row();
@@ -1151,7 +1151,7 @@ impl EqEditor {
             });
         };
         let Some(was) = t.bands[self.lead].filter(|_| self.sel != 0) else {
-            ui::faceplate_bay(ui, "", |ui| {
+            ui::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     arrows(ui);
                     let text = match used {
@@ -1159,18 +1159,18 @@ impl EqEditor {
                         BANDS => "All 24 bands are in use. Click one to change or remove it.",
                         _ => "Click a band to change it, or double-click the graph to add one.",
                     };
-                    ui.label(RichText::new(text).size(12.0).color(p.text_mu));
+                    ui.label(RichText::new(text).size(12.0).color(p.text2));
                 });
             });
             if let Some(right) = to {
                 self.step(&t.bands, right);
             }
             ui.add_space(8.0);
-            ui::faceplate_bay(ui, WHOLE.0, |ui| self.whole(ui, t, cx));
+            ui::columns(ui, &[WHOLE], 340.0, |ui, _| self.whole(ui, t, cx));
             return;
         };
         let (i, mut b, mut remove) = (self.lead, was, false);
-        ui::faceplate_bay(ui, "", |ui| {
+        ui::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 arrows(ui);
@@ -1184,20 +1184,22 @@ impl EqEditor {
                         r.on_hover_text("What you change here goes for all the picked bands");
                     }
                 });
-                ui::toggle(ui, &mut b.on).on_hover_text("This band on or off. Double-clicking its dot does the same.");
+                ui::check(ui, &mut b.on, "On").on_hover_text("This band on or off. Double-clicking its dot does the same.");
                 cell(ui, Vec2::new(SHAPES_W, ROW), true, |ui| shapes(ui, &mut b));
                 let slopes = b.kind.slopes();
                 cell(ui, Vec2::new(112.0, ROW), !slopes.is_empty(), |ui| {
                     let now = if slopes.is_empty() { "No slope".into() } else { slope_text(fit(b.kind, b.slope)) };
-                    let r = egui::ComboBox::from_id_salt("slope").width(112.0).selected_text(now).show_ui(ui, |ui| {
+                    let r = ui::combo(ui, "Slope", &now, 112.0, |ui| {
                         for &s in slopes {
-                            ui.selectable_value(&mut b.slope, s, slope_text(s));
+                            if ui::pick_item(ui, b.slope == s, &slope_text(s)).clicked() {
+                                b.slope = s;
+                            }
                         }
                     });
-                    r.response.on_hover_text("How steep its sides are").on_disabled_hover_text("This shape has no slope");
+                    r.on_hover_text("How steep its sides are").on_disabled_hover_text("This shape has no slope");
                 });
                 cx.listen_button(ui, "Listen", Part::Band(i as u8));
-                remove = ui.add(egui::Button::new(RichText::new(ui::icon::DELETE).font(ui::icon_font(13.0))).corner_radius(4)).on_hover_text("Removes the picked bands (Delete)").clicked();
+                remove = ui::Btn::new("Remove band").icon(ui::icon::DELETE).icon_only(true).show(ui).on_hover_text("Removes the picked bands (Delete)").clicked();
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -1210,9 +1212,9 @@ impl EqEditor {
         });
         ui.add_space(8.0);
         if wide {
-            ui::faceplate_bay(ui, WHOLE.0, |ui| self.whole(ui, t, cx));
+            ui::columns(ui, &[WHOLE], 340.0, |ui, _| self.whole(ui, t, cx));
         } else {
-            super::bays(ui, &[("Detector", 435.0), WHOLE], |ui, n| match n {
+            ui::columns(ui, &["Detector", WHOLE], 435.0, |ui, n| match n {
                 0 => {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 8.0);
@@ -1236,14 +1238,14 @@ impl EqEditor {
         // How loud what it listens to is and where it starts to move.
         let heard = cx.m.eq_level_db[i].filter(|_| b.on && b.dynamic() && !b.spectral);
         let gain = (!b.kind.has_gain()).then_some(NO_GAIN);
-        knob(ui, ui::Knob::new("Frequency", &mut b.freq, F_LO, F_HI, 1.0, 1000.0, "Hz").log(), None, "Where it works: the middle of a bell, the corner of a cut or shelf");
+        knob(ui, ui::Slider::new("Frequency", &mut b.freq, F_LO, F_HI, 1.0, 1000.0, "Hz").log(), None, "Where it works: the middle of a bell, the corner of a cut or shelf");
         let idle = (!b.kind.has_gain()).then_some("This shape has no gain");
-        knob(ui, ui::Knob::new("Gain", &mut b.gain_db, -MOST, MOST, 0.1, 0.0, "dB"), idle, "How much it turns up or down");
+        knob(ui, ui::Slider::new("Gain", &mut b.gain_db, -MOST, MOST, 0.1, 0.0, "dB"), idle, "How much it turns up or down");
         let idle = width_idle(b);
-        knob(ui, ui::Knob::new("Width", &mut b.q, 0.1, 40.0, 0.1, if b.kind == BandKind::Bell { 1.0 } else { 0.707 }, "Q").log().decimals(2), idle, "Q: higher is narrower. On a cut or shelf, over 0.71 adds a bump at the corner.");
+        knob(ui, ui::Slider::new("Width", &mut b.q, 0.1, 40.0, 0.1, if b.kind == BandKind::Bell { 1.0 } else { 0.707 }, "Q").log().decimals(2), idle, "Q: higher is narrower. On a cut or shelf, over 0.71 adds a bump at the corner.");
         column(ui, 150.0, |ui| {
             let mut row = |on: &mut bool, label: &str, idle: Option<&str>, tip: &str| {
-                ui.add_enabled_ui(idle.is_none(), |ui| super::switch(ui, on, label).on_hover_text(tip).on_disabled_hover_text(idle.unwrap_or("This effect is off")).changed()).inner
+                ui.add_enabled_ui(idle.is_none(), |ui| ui::check(ui, on, label).on_hover_text(tip).on_disabled_hover_text(idle.unwrap_or("This effect is off")).changed()).inner
             };
             let mut dynamic = b.dynamic();
             let name = if dynamic { format!("Dynamic {}", db(self.curves.moved[i]).trim_end_matches(" dB")) } else { "Dynamic".into() };
@@ -1257,18 +1259,18 @@ impl EqEditor {
             row(&mut b.spectral, "Spectral", idle, "Moves only the narrow bits of the band that stick out, such as a whistle or a harsh tone, and leaves the rest alone.");
         });
         let idle = still(b);
-        knob(ui, ui::Knob::new("Range", &mut b.dyn_db, -MOST, MOST, 0.1, 0.0, "dB"), gain, "How far the gain moves when it gets loud. Minus ducks, plus lifts, 0 keeps still. In the graph: the ring.");
+        knob(ui, ui::Slider::new("Range", &mut b.dyn_db, -MOST, MOST, 0.1, 0.0, "dB"), gain, "How far the gain moves when it gets loud. Minus ducks, plus lifts, 0 keeps still. In the graph: the ring.");
         let mut auto = heard.map_or(b.dyn_threshold_db, |h| h.1);
         let set = if b.dyn_auto { &mut auto } else { &mut b.dyn_threshold_db };
         let why = idle.or(b.dyn_auto.then_some(if heard.is_some() { "Where Auto threshold has it now. The dot is how loud the band's sound is." } else { "Auto threshold sets it. This is where it goes when you turn that off." }));
-        let dial = knob(ui, ui::Knob::new("Threshold", set, -80.0, 0.0, 0.5, -30.0, "dB"), why, "The level of the band's sound from which it moves. The dot is how loud that is now: it moves the gain once it's past the mark.");
+        let dial = knob(ui, ui::Slider::new("Threshold", set, -80.0, 0.0, 0.5, -30.0, "dB"), why, "The level of the band's sound from which it moves. The dot is how loud that is now: it moves the gain once it's past the mark.");
         if let Some((level, from)) = heard {
             let level = ui::eased(ui, dial.id.with("level"), level.clamp(-80.0, 0.0), 0.05);
-            let at = dial.rect.center() + Vec2::angled((45.0 + level * 3.375).to_radians()) * dial.rect.width() * 0.44;
+            let at = Pos2::new(egui::lerp(dial.rect.left() + 10.0..=dial.rect.right() - 10.0, (level + 80.0) / 80.0), dial.rect.center().y);
             ui.painter().circle(at, 4.0, if level > from { p.warn } else { p.text }, Stroke::new(1.5, p.control));
         }
-        knob(ui, ui::Knob::new("Attack", &mut b.dyn_attack_ms, 0.1, 500.0, 0.1, 5.0, "ms").log(), idle, "How fast it moves once the sound gets loud. Slower lets the start of a word through.");
-        knob(ui, ui::Knob::new("Release", &mut b.dyn_release_ms, 5.0, 2500.0, 1.0, 100.0, "ms").log(), idle, "How fast it comes back once it's quiet again. Slower sounds smoother.");
+        knob(ui, ui::Slider::new("Attack", &mut b.dyn_attack_ms, 0.1, 500.0, 0.1, 5.0, "ms").log(), idle, "How fast it moves once the sound gets loud. Slower lets the start of a word through.");
+        knob(ui, ui::Slider::new("Release", &mut b.dyn_release_ms, 5.0, 2500.0, 1.0, 100.0, "ms").log(), idle, "How fast it comes back once it's quiet again. Slower sounds smoother.");
     }
 }
 
@@ -1283,14 +1285,14 @@ fn detector(ui: &mut egui::Ui, b: &mut Band) {
     let tied = idle.or(b.spectral.then_some("A spectral band always listens to its own range"));
     cell(ui, Vec2::new(144.0, KNOB.y), tied.is_none(), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        super::switch(ui, &mut b.sc_free, "Other sounds")
+        ui::check(ui, &mut b.sc_free, "Other sounds")
     })
         .on_hover_text("Off, it moves by the sound it covers itself. On, by what's between From and To (a side chain): the lows can duck when an S comes. The graph marks it along the bottom.")
         .on_disabled_hover_text(tied.unwrap_or("This effect is off"));
     let ends = tied.or((!b.sc_free).then_some("Turn on Other sounds first"));
     let had = (b.sc_lo, b.sc_hi);
-    knob(ui, ui::Knob::new("From", &mut b.sc_lo, 20.0, 16_000.0, 1.0, 20.0, "Hz").log(), ends, "The lowest frequency it listens to");
-    knob(ui, ui::Knob::new("To", &mut b.sc_hi, 30.0, 20_000.0, 1.0, 20_000.0, "Hz").log(), ends, "The highest frequency it listens to");
+    knob(ui, ui::Slider::new("From", &mut b.sc_lo, 20.0, 16_000.0, 1.0, 20.0, "Hz").log(), ends, "The lowest frequency it listens to");
+    knob(ui, ui::Slider::new("To", &mut b.sc_hi, 30.0, 20_000.0, 1.0, 20_000.0, "Hz").log(), ends, "The highest frequency it listens to");
     // The one that's turned pushes the other along.
     if b.sc_lo != had.0 {
         b.sc_hi = b.sc_hi.max(b.sc_lo * 1.2);
@@ -1298,13 +1300,13 @@ fn detector(ui: &mut egui::Ui, b: &mut Band) {
         b.sc_lo = b.sc_lo.min(b.sc_hi / 1.2);
     }
     let pieces = idle.or((!b.spectral).then_some("Only for a spectral band"));
-    knob(ui, ui::Knob::new("Density", &mut b.density, 0.0, 1.0, 0.01, 0.5, "").percent(), pieces, "How narrow the bits it picks out are. More takes out single tones, less is broader and smoother.");
+    knob(ui, ui::Slider::new("Density", &mut b.density, 0.0, 1.0, 0.01, 0.5, "").percent(), pieces, "How narrow the bits it picks out are. More takes out single tones, less is broader and smoother.");
 }
 
 /// From this width on all of a band's settings are in one row.
 const WIDE: f32 = 1190.0;
-/// The bay for the whole EQ: its title and least width.
-const WHOLE: (&str, f32) = ("Whole EQ", 345.0);
+/// The card for the whole EQ.
+const WHOLE: &str = "Whole EQ";
 
 const HELP: [(&str, &str); 15] = [
     ("Double-click empty space", "Adds a band. Keep holding to drag it"),
@@ -1325,7 +1327,7 @@ const HELP: [(&str, &str); 15] = [
 ];
 
 /// A label by a spot in the graph, above it if there's room.
-fn tag(painter: &egui::Painter, rect: Rect, at: Pos2, text: String, pal: ui::Palette) {
+fn tag(painter: &egui::Painter, rect: Rect, at: Pos2, text: String, pal: &ui::Palette) {
     let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), pal.text);
     let size = galley.size() + Vec2::new(12.0, 6.0);
     let half = size / 2.0;
@@ -1337,21 +1339,19 @@ fn tag(painter: &egui::Painter, rect: Rect, at: Pos2, text: String, pal: ui::Pal
 }
 
 fn analyzer(ui: &mut egui::Ui, s: &mut Spectrum) {
-    ui.set_width(290.0);
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
-    ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
-    let name = |ui: &mut egui::Ui, text: &str, tip: &str| ui.label(RichText::new(text).size(12.0).color(ui::pal(ui).text_mu)).on_hover_text(tip);
+    let name = |ui: &mut egui::Ui, text: &str, tip: &str| ui.label(RichText::new(text).size(12.0).color(ui::pal(ui).text2)).on_hover_text(tip);
     name(ui, "Show", "Before the EQ is the thin line, after it the filled one");
-    ui::seg_choice(ui, &mut s.show, &[(Show::Before, "Before"), (Show::After, "After"), (Show::Both, "Both"), (Show::Off, "Off")]);
+    ui::choice(ui, &mut s.show, &[(Show::Before, "Before"), (Show::After, "After"), (Show::Both, "Both"), (Show::Off, "Off")]);
     name(ui, "Speed", "How fast it falls back. Slow is easier to read, fast shows more of what happens");
-    ui::seg_choice(ui, &mut s.speed, &[(Speed::Slow, "Slow"), (Speed::Medium, "Medium"), (Speed::Fast, "Fast")]);
+    ui::choice(ui, &mut s.speed, &[(Speed::Slow, "Slow"), (Speed::Medium, "Medium"), (Speed::Fast, "Fast")]);
     name(ui, "Tilt, dB per octave", "Voices and music get weaker towards the top. Tilting the picture evens that out, so what sticks out is easier to see. The numbers on the left hold at 1 kHz.");
-    ui::seg_choice(ui, &mut s.tilt, &[(0.0, "0"), (3.0, "3"), (4.5, "4.5"), (6.0, "6")]);
+    ui::choice(ui, &mut s.tilt, &[(0.0, "0"), (3.0, "3"), (4.5, "4.5"), (6.0, "6")]);
     name(ui, "Resolution", "Fine tells low tones apart, coarse follows quick sounds better");
-    ui::seg_choice(ui, &mut s.size, &[(2048, "Coarse"), (4096, "Medium"), (8192, "Fine")]);
+    ui::choice(ui, &mut s.size, &[(2048, "Coarse"), (4096, "Medium"), (8192, "Fine")]);
     ui.add_space(2.0);
-    super::switch(ui, &mut s.freeze, "Freeze").on_hover_text("Holds the picture still");
-    super::switch(ui, &mut s.hold, "Hold peaks").on_hover_text("Keeps the loudest of each frequency as a line. Off and on starts over.");
+    ui::check(ui, &mut s.freeze, "Freeze").on_hover_text("Holds the picture still");
+    ui::check(ui, &mut s.hold, "Hold peaks").on_hover_text("Keeps the loudest of each frequency as a line. Off and on starts over.");
 }
 
 const ICON: Vec2 = Vec2::new(28.0, 24.0);
@@ -1416,10 +1416,18 @@ fn arrow(ui: &mut egui::Ui, right: bool) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Saved, dsp::Params, shot::Shot};
+    use crate::{Page, Saved, dsp::Params, shot::Shot};
+
+    /// The window on the EQ's page.
+    fn open(saved: Saved, clip: Vec<f32>, size: [usize; 2]) -> Shot {
+        let eq = saved.params.rack.iter().flatten().find(|s| matches!(s.fx, crate::dsp::Fx::Eq(_))).expect("an EQ in the rack").id;
+        let mut s = Shot::new(saved, clip, size, true);
+        s.app.goto(Page::Fx(eq));
+        s
+    }
 
     fn shot(bands: &[Option<Band>], clip: Vec<f32>, size: [usize; 2]) -> Shot {
-        let mut s = Shot::new(Saved { params: Params::default().with_bands(bands), ..Default::default() }, clip, size, true);
+        let mut s = open(Saved { params: Params::default().with_bands(bands), ..Default::default() }, clip, size);
         s.run(0.2, vec![]);
         s
     }
@@ -1485,7 +1493,7 @@ mod tests {
     #[test]
     fn looking_at_it_changes_nothing() {
         for size in [[1320, 820], [1000, 700], [720, 520]] {
-            let mut s = Shot::new(Saved { params: loaded(), ..Default::default() }, dsp::tests::read_wav("tests/fixtures/pink.wav"), size, true);
+            let mut s = open(Saved { params: loaded(), ..Default::default() }, dsp::tests::read_wav("tests/fixtures/pink.wav"), size);
             s.run(0.5, vec![]);
             // Once for all: what the app itself makes of settings it loads.
             let was = ron::to_string(&s.app.saved.params).unwrap();
@@ -1620,7 +1628,7 @@ mod tests {
         let mut params = Params::default().with_bands(&[bell(200.0), bell(1000.0)]).only_fx(&[dsp::FxKind::Eq]);
         params.tone_mut().unwrap().scale = 0.5;
         let devices = crate::audio::Devices { input: "Mic".into(), output: "Cable".into(), ..Default::default() };
-        let mut s = Shot::new(Saved { params, devices, ..Default::default() }, silence(), [1320, 820], true);
+        let mut s = open(Saved { params, devices, ..Default::default() }, silence(), [1320, 820]);
         s.run(0.2, vec![]);
         // A right click on nothing adds a bell, there's no menu to answer.
         s.act(&format!("rclick {}", at(&s, 5000.0, -5.0)));
@@ -1694,7 +1702,7 @@ mod tests {
         s.app.saved.devices.monitor = Some("Speakers".into());
         s.act("scroll 900,650 -10; wait 0.3");
         let id = s.app.eq_ui.id;
-        for (button, part) in [("What it removes", Part::Removed), ("Detector", Part::Detector), ("Listen", Part::Band(0))] {
+        for (button, part) in [("Hear what it removes", Part::Removed), ("Hear what moves the bands", Part::Detector), ("Listen", Part::Band(0))] {
             let p = middle(&s, button);
             s.act(&format!("press {p}; wait 0.1"));
             assert_eq!(s.app.shared.lock().unwrap().listen, Listen::Fx(id, part), "{button}");
@@ -1726,7 +1734,7 @@ mod tests {
                 let y = dsp::render(&x, p, &Default::default());
                 10.0 * y[dsp::FRAME * 50..].iter().map(|s| s * s).sum::<f32>().log10()
             };
-            let mut s = Shot::new(Saved { params: p.clone(), ..Default::default() }, x.clone(), [1320, 820], true);
+            let mut s = open(Saved { params: p.clone(), ..Default::default() }, x.clone(), [1320, 820]);
             s.run(1.2, vec![]);
             let (got, drawn) = (loud(&p) - loud(&plain) + 3.0, s.app.eq_ui.curves.at(f));
             assert!(near(got, drawn, 0.25), "{f} Hz: {got} dB, drawn {drawn}");
@@ -1738,7 +1746,7 @@ mod tests {
     fn each_band_has_its_own_level() {
         let band = |f| Some(Band { dyn_db: -6.0, dyn_auto: false, dyn_threshold_db: -20.0, ..Band::new(BandKind::Bell, f, 1.0, 0.0) });
         let params = Params::default().with_bands(&[band(1000.0), band(8000.0), Some(Band { spectral: true, ..band(300.0).unwrap() })]).only_fx(&[dsp::FxKind::Eq]);
-        let mut s = Shot::new(Saved { params, ..Default::default() }, dsp::tests::read_wav("tests/fixtures/tone_1k.wav"), [1320, 820], true);
+        let mut s = open(Saved { params, ..Default::default() }, dsp::tests::read_wav("tests/fixtures/tone_1k.wav"), [1320, 820]);
         s.run(1.0, vec![]);
         let level = s.app.shared.lock().unwrap().meters.eq_level_db;
         let (on, off) = (level[0].unwrap(), level[1].unwrap());
@@ -1788,7 +1796,7 @@ mod tests {
         let mut params = Params::default().with_bands(&[boost]).only_fx(&[dsp::FxKind::Eq]);
         (params.denoise, params.gate, params.agc) = (false, false, false);
         let pink = "tests/fixtures/pink.wav";
-        let mut s = Shot::new(Saved { params, ..Default::default() }, dsp::tests::read_wav(pink), [1320, 820], true);
+        let mut s = open(Saved { params, ..Default::default() }, dsp::tests::read_wav(pink), [1320, 820]);
         s.run(0.2, vec![]);
         let mut m = Match::new();
         m.open(std::path::Path::new(pink));
@@ -1813,7 +1821,7 @@ mod tests {
     fn eq_paint_time() {
         let clip = dsp::tests::read_wav(&std::env::var("MC_WAV").unwrap_or("tests/fixtures/pink.wav".into()));
         let params = std::env::var("MC_SET").map_or_else(|_| Params::default(), |f| ron::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
-        let mut s = Shot::new(Saved { params, ..Default::default() }, clip, [1320, 820], true);
+        let mut s = open(Saved { params, ..Default::default() }, clip, [1320, 820]);
         s.run(3.0, vec![]);
         s.ms.clear();
         s.run(10.0, vec![]);

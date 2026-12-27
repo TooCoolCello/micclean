@@ -1,17 +1,13 @@
-//! The clip guard's meters and controls.
+//! The limiter's meters and controls.
 
 use super::gate::{Plot, db, delay_line, pull};
-use super::{Cx, bays, knobs, switch};
+use super::Cx;
 use crate::dsp::{Limiter, SR, limit_curve_db};
-use crate::ui::{self, Knob, KnobSize};
+use crate::ui::{self, Slider};
 use eframe::egui::{self, Align, CursorIcon, Layout, Pos2, Rangef, RichText, Vec2};
 
 pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
     let (p, m) = (ui::pal(ui), cx.m);
-    let what = "Turns down only the peaks that would go over the ceiling. It can't be switched off, on purpose: even in Bypass nothing you send can clip.";
-    ui.label(RichText::new(what).color(p.text_mu));
-    ui.add_space(8.0);
-
     let w = ui.available_width();
     let beside = w >= 480.0;
     let layout = if beside { Layout::left_to_right(Align::TOP) } else { Layout::top_down(Align::LEFT) };
@@ -29,49 +25,43 @@ pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
             });
             cx.trace
                 .graph(ui, (top + 180.0 - ui.cursor().top()).max(80.0), -36.0, 12.0, Some(l.ceiling_db))
-                .on_hover_text("Grey: what comes in. Mint: what you send. The amber line hanging from the top is how far it turns peaks down.");
+                .on_hover_text("Grey: what comes in. Coloured: what you send. The amber line hanging from the top is how far it turns peaks down.");
         });
     });
 
     let d = Limiter::default();
-    bays(ui, &[("Ceiling", 230.0), ("Release", 280.0), ("Catching peaks", 320.0)], |ui, i| match i {
-        0 => knobs(ui, |ui| {
-            Knob::new("Ceiling", &mut l.ceiling_db, -12.0, 0.0, 0.1, d.ceiling_db, "dB")
-                .size(KnobSize::Large)
+    ui::columns(ui, &["Ceiling", "Release", "Catching peaks"], 220.0, |ui, i| match i {
+        0 => {
+            Slider::new("Ceiling", &mut l.ceiling_db, -12.0, 0.0, 0.1, d.ceiling_db, "dB")
                 .decimals(2)
                 .show(ui)
                 .on_hover_text("No sample you send is over this. Around −1 leaves room for apps that compress the sound again.");
-            Knob::new("Soft", &mut l.soft, 0.0, 1.0, 0.05, d.soft, "%")
-                .size(KnobSize::Small)
+            Slider::new("Soft", &mut l.soft, 0.0, 1.0, 0.05, d.soft, "%")
                 .percent()
                 .show(ui)
                 .on_hover_text("Rounds off the last few dB under the ceiling, so it starts sooner and gentler. At 0 it leaves everything under the ceiling alone.");
-        }),
-        1 => knobs(ui, |ui| {
-            Knob::new("Release", &mut l.release_ms, 1.0, 1000.0, 1.0, d.release_ms, "ms")
-                .size(KnobSize::Large)
+        }
+        1 => {
+            Slider::new("Release", &mut l.release_ms, 1.0, 1000.0, 1.0, d.release_ms, "ms")
                 .log()
                 .show(ui)
                 .on_hover_text("How long it takes to let go after a peak. Too short sounds rough, too long makes a loud word duck the next.");
-            switch(ui, &mut l.auto_release, "Auto release")
+            ui::check(ui, &mut l.auto_release, "Auto release")
                 .on_hover_text("The release follows the sound: quick after a single peak, up to 6 times slower while it's loud for long.");
-        }),
+        }
         _ => {
-            knobs(ui, |ui| {
-                Knob::new("Lookahead", &mut l.lookahead_ms, 0.0, 5.0, 0.1, d.lookahead_ms, "ms")
-                    .size(KnobSize::Small)
-                    .show(ui)
-                    .on_hover_text("Sees a peak coming this long before, so it can turn down smoothly instead of at once. Delays your voice by as much.");
-                // What it adds with this lookahead: from 0.33 ms up, nothing.
-                let more = Limiter { true_peak: true, ..*l }.delay() - Limiter { true_peak: false, ..*l }.delay();
-                let label = if more > 0 { format!("True peak (+{:.2} ms)", more as f32 * 1000.0 / SR) } else { "True peak".into() };
-                switch(ui, &mut l.true_peak, &label)
-                    .on_hover_text("Also catches peaks between the samples, that only show up when the sound is played. Needs 0.33 ms of lookahead and adds what's missing.");
-            });
+            Slider::new("Lookahead", &mut l.lookahead_ms, 0.0, 5.0, 0.1, d.lookahead_ms, "ms")
+                .show(ui)
+                .on_hover_text("Sees a peak coming this long before, so it can turn down smoothly instead of at once. Delays your voice by as much.");
+            // What it adds with this lookahead: from 0.33 ms up, nothing.
+            let more = Limiter { true_peak: true, ..*l }.delay() - Limiter { true_peak: false, ..*l }.delay();
+            let label = if more > 0 { format!("True peak (+{:.2} ms)", more as f32 * 1000.0 / SR) } else { "True peak".into() };
+            ui::check(ui, &mut l.true_peak, &label)
+                .on_hover_text("Also catches peaks between the samples, that only show up when the sound is played. Needs 0.33 ms of lookahead and adds what's missing.");
             delay_line(ui, l.delay() as f32 * 1000.0 / SR);
         }
     });
-    ui.label(RichText::new("Works on every word? Turn Loudness down in the top strip or on the Output tab.").small().color(p.text2));
+    ui.label(RichText::new("Works on every word? Turn Loudness down, in the bar below or on the Output page.").small().color(p.text2));
 }
 
 /// Peaks in to peaks out, with the ceiling to drag up and down.
@@ -93,23 +83,23 @@ fn curve(ui: &mut egui::Ui, l: &mut Limiter, cx: &Cx, size: Vec2) {
 mod tests {
     use super::super::gate::tests::{all_in_reach, loaded, looking_changes_nothing, open};
     use super::*;
-    use crate::{Tab, dsp::Params};
+    use crate::{Page, dsp::Params};
 
     #[test]
-    fn looking_at_the_clip_guard_changes_nothing() {
-        looking_changes_nothing(Tab::Protect, 0, loaded(), "ceiling ");
+    fn looking_at_the_limiter_changes_nothing() {
+        looking_changes_nothing(Page::Limiter, loaded(), "ceiling ");
     }
 
     #[test]
-    fn the_clip_guard_fits_a_small_window() {
-        let texts = ["Reset", "ceiling ", "turned down now", "CEILING", "SOFT", "RELEASE", "Auto release", "LOOKAHEAD", "True peak", "Adds 1.2 ms", "Works on every word"];
-        all_in_reach(Tab::Protect, 0, &texts);
+    fn the_limiter_fits_a_small_window() {
+        let texts = [crate::ui::icon::REFRESH, "ceiling ", "turned down now", "Ceiling", "Soft", "Release", "Auto release", "Lookahead", "True peak", "Adds 1.2 ms", "Works on every word"];
+        all_in_reach(Page::Limiter, &texts);
     }
 
     /// Without lookahead true peaks need 0.33 ms of their own, with enough of it none.
     #[test]
     fn a_click_on_the_words_flips_a_switch_and_the_delay_says_so() {
-        let mut s = open(Tab::Protect, 0, Params::default(), Vec::new(), [1320, 820]);
+        let mut s = open(Page::Limiter, Params::default(), Vec::new(), [1320, 820]);
         let mut click = |text: &str| {
             let at = s.find(text).unwrap_or_else(|| panic!("no {text}")).center();
             s.act(&format!("click {},{}", at.x, at.y));
@@ -125,7 +115,7 @@ mod tests {
 
     #[test]
     fn the_ceiling_moves_by_as_far_as_the_mouse_and_reset_brings_it_back() {
-        let mut s = open(Tab::Protect, 0, loaded(), Vec::new(), [1320, 1000]);
+        let mut s = open(Page::Limiter, loaded(), Vec::new(), [1320, 1000]);
         assert!(s.find("Adds 1.2 ms").is_some(), "the delay is on screen");
         let at = s.find("ceiling ").unwrap().center() + Vec2::new(0.0, 60.0);
         // 30 dB over 180 points.

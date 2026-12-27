@@ -20,7 +20,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ONE_CLICK: bool = cfg!(any(windows, feature = "mac-updates"));
 /// What updating does, after "You have 0.x.y."
 pub const HOW: &str = if ONE_CLICK {
-    "Updating closes MicClean for a few seconds, so your voice drops out briefly."
+    "Updating closes Tacet for a few seconds, so your voice drops out briefly."
 } else {
     "Download it, then drag it into Applications over this one."
 };

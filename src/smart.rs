@@ -189,12 +189,12 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
     let cut = low_cut(p, &avg, &room_bands, notes_hz);
     let full_eq = fit_eq(&avg, cut, notes_hz);
     // Bands you tuned yourself stay and only the low cut moves; the full EQ waits behind the
-    // Equalizer's Suggest button. Like everything below, it's the first Tone in the rack.
+    // Equalizer's Suggest button. Like everything below, it's the first EQ in the rack.
     if let Some(bands) = s.bands_mut() {
         let tuned = bands.iter().flatten().any(|b| b.kind != BandKind::LowCut);
         *bands = if tuned { with_low_cut(*bands, cut) } else { full_eq };
         if *bands != full_eq {
-            notes.push("Kept your own Tone bands and only set the low cut. Suggest on the Tone page has a full EQ for your voice.".into());
+            notes.push("Kept your own EQ bands and only set the low cut. Suggest on the EQ page has a full EQ for your voice.".into());
         }
     }
 
@@ -365,11 +365,11 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
     };
     let db = |what: &str, a: f32, b: f32| ((a - b).abs() >= 0.05).then(|| format!("{what}{a:+.1} → {b:+.1} dB"));
     // The same names as the steps in the app (main.rs Node::title), in plain words.
-    line("Your mic", &[db("gain ", old.input_gain_db, new.input_gain_db)]);
+    line("Microphone", &[db("gain ", old.input_gain_db, new.input_gain_db)]);
     let strength = (old.denoise_strength != new.denoise_strength)
         .then(|| format!("strength {:.0}% → {:.0}%", old.denoise_strength * 100.0, new.denoise_strength * 100.0));
     line("Noise removal", &[strength]);
-    line("Mute between words", &[db("mutes below ", old.gate_threshold_db, new.gate_threshold_db)]);
+    line("Gate", &[db("mutes below ", old.gate_threshold_db, new.gate_threshold_db)]);
     if let Some(new_bands) = new.bands().filter(|&b| old.bands() != Some(b)) {
         let bands: Vec<String> = new_bands
             .iter()
@@ -384,7 +384,7 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
                 _ => format!("{} at {}", b.kind.name().to_lowercase(), hz(b.freq)),
             })
             .collect();
-        line("Tone", &[Some(bands.join(", "))]);
+        line("EQ", &[Some(bands.join(", "))]);
     }
     // The rack's first of each kind, as Smart setup sets them.
     let deess = |p: &Params| match p.first(FxKind::Deess) {
@@ -392,7 +392,7 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
         _ => None,
     };
     if let (Some(a), Some(b)) = (deess(old), deess(new)) {
-        line("Soften S sounds", &[db("starts at ", a, b)]);
+        line("De-esser", &[db("starts at ", a, b)]);
     }
     let warmth = |p: &Params| match p.first(FxKind::Warmth) {
         Some(Slot { on, fx: Fx::Warmth(w), .. }) => Some((*on, w.amount)),
@@ -403,7 +403,7 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
     }
     if let (Some(a), Some(b)) = (old.comp(), new.comp()) {
         let ratio = (a.ratio != b.ratio).then(|| format!("strength {:.0}:1 → {:.0}:1", a.ratio, b.ratio));
-        line("Tame loud parts", &[db("starts at ", a.threshold_db, b.threshold_db), ratio, db("boost after ", a.makeup_db, b.makeup_db)]);
+        line("Compressor", &[db("starts at ", a.threshold_db, b.threshold_db), ratio, db("boost after ", a.makeup_db, b.makeup_db)]);
     }
     line("Loudness", &[db("", old.output_gain_db, new.output_gain_db)]);
     out

@@ -1,9 +1,9 @@
-//! The voice gate's controls, and the level graph it shares with the clip guard.
+//! The voice gate's controls, and the level graph it shares with the limiter.
 
-use super::{Cx, bays, fold, knobs};
+use super::Cx;
 use crate::dsp::{GateMode, Listen, Params, Part, gate_curve_db};
 use crate::graphs::{self, History};
-use crate::ui::{self, Knob, KnobSize};
+use crate::ui::{self, Slider};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rangef, Rect, Response, RichText, Sense, Shape, Stroke, Vec2};
 use std::sync::Arc;
 
@@ -24,12 +24,12 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<
         ui.vertical(|ui| {
             let top = ui.cursor().top();
             ui.horizontal(|ui| {
-                ui::seg_choice(ui, &mut pr.gate_mode, &[(GateMode::Voice, "Voice"), (GateMode::Level, "Level")]);
+                ui::choice(ui, &mut pr.gate_mode, &[(GateMode::Voice, "Voice"), (GateMode::Level, "Level")]);
                 let what = match pr.gate_mode {
                     GateMode::Voice => "Opens for talking and singing, and mutes everything else.",
                     GateMode::Level => "Opens for anything loud enough, voice or not.",
                 };
-                ui.add(egui::Label::new(RichText::new(what).small().color(p.text_mu)).wrap());
+                ui.add(egui::Label::new(RichText::new(what).small().color(p.text2)).wrap());
             });
             if !beside {
                 gate_graph(ui, pr, cx, size);
@@ -40,80 +40,70 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<
 
     let d = Params::default();
     let voice = pr.gate_mode == GateMode::Voice;
-    let of = [("When it opens", 230.0), ("How far", 208.0), ("How fast", 304.0), ("Shape", 208.0), ("What it goes by", 400.0)];
-    bays(ui, &of, |ui, i| match i {
-        0 => knobs(ui, |ui| {
-            Knob::new("Threshold", &mut pr.gate_threshold_db, -80.0, -10.0, 1.0, d.gate_threshold_db, "dB")
-                .size(KnobSize::Large)
+    ui::columns(ui, &["When it opens", "How far", "How fast", "Shape", "What it goes by"], 220.0, |ui, i| match i {
+        0 => {
+            Slider::new("Threshold", &mut pr.gate_threshold_db, -80.0, -10.0, 1.0, d.gate_threshold_db, "dB")
                 .decimals(1)
                 .show(ui)
                 .on_hover_text("Louder than this opens the gate. Set it between the noise in your room and your quietest words.");
-            small("Hysteresis", &mut pr.gate_hysteresis_db, 0.0, 20.0, 0.5, d.gate_hysteresis_db, "dB")
+            Slider::new("Hysteresis", &mut pr.gate_hysteresis_db, 0.0, 20.0, 0.5, d.gate_hysteresis_db, "dB")
                 .show(ui)
                 .on_hover_text("How far under the threshold it has to get before it closes. More keeps the ends of words and fading notes, less closes sooner.");
-        }),
+        }
         1 => {
-            knobs(ui, |ui| {
-                small("Floor", &mut pr.gate_floor_db, -90.0, 0.0, 1.0, d.gate_floor_db, "dB")
-                    .show(ui)
-                    .on_hover_text("The most it turns the sound down while closed. −90 is silence, around −20 leaves a bit of room so it's less obvious.");
-                let digits = usize::from(pr.gate_ratio < 10.0);
-                small("Ratio", &mut pr.gate_ratio, 1.0, 100.0, 1.0, d.gate_ratio, ":1")
-                    .log()
-                    .decimals(digits)
-                    .show(ui)
-                    .on_hover_text("How steeply it turns down what's under the threshold. All the way up is a gate: straight to the floor. Around 2 is a gentle expander.");
-            });
+            Slider::new("Floor", &mut pr.gate_floor_db, -90.0, 0.0, 1.0, d.gate_floor_db, "dB")
+                .show(ui)
+                .on_hover_text("The most it turns the sound down while closed. −90 is silence, around −20 leaves a bit of room so it's less obvious.");
+            let digits = usize::from(pr.gate_ratio < 10.0);
+            Slider::new("Ratio", &mut pr.gate_ratio, 1.0, 100.0, 1.0, d.gate_ratio, ":1")
+                .log()
+                .decimals(digits)
+                .show(ui)
+                .on_hover_text("How steeply it turns down what's under the threshold. All the way up is a gate: straight to the floor. Around 2 is a gentle expander.");
             ui.label(RichText::new(ratio_words(pr.gate_ratio)).small().color(p.text2));
         }
-        2 => knobs(ui, |ui| {
+        2 => {
             let digits = if pr.gate_attack_ms < 1.0 { 2 } else { 1 };
-            small("Attack", &mut pr.gate_attack_ms, 0.05, 50.0, 0.1, d.gate_attack_ms, "ms")
+            Slider::new("Attack", &mut pr.gate_attack_ms, 0.05, 50.0, 0.1, d.gate_attack_ms, "ms")
                 .log()
                 .decimals(digits)
                 .show(ui)
                 .on_hover_text("How fast it opens. Short keeps the start of a word, longer avoids a click.");
-            small("Hold", &mut pr.gate_hold_ms, 0.0, 2000.0, 10.0, d.gate_hold_ms, "ms")
+            Slider::new("Hold", &mut pr.gate_hold_ms, 0.0, 2000.0, 10.0, d.gate_hold_ms, "ms")
                 .show(ui)
                 .on_hover_text("How long it stays open after the last sound. Raise it if it closes between words.");
-            small("Release", &mut pr.gate_release_ms, 5.0, 2000.0, 1.0, d.gate_release_ms, "ms")
+            Slider::new("Release", &mut pr.gate_release_ms, 5.0, 2000.0, 1.0, d.gate_release_ms, "ms")
                 .log()
                 .show(ui)
                 .on_hover_text("How slowly it closes after the hold. Longer sounds more natural, shorter hides more of the room.");
-        }),
+        }
         3 => {
-            knobs(ui, |ui| {
-                small("Knee", &mut pr.gate_knee_db, 0.0, 30.0, 1.0, d.gate_knee_db, "dB")
-                    .show(ui)
-                    .on_hover_text("Rounds off the corner under the threshold, so quiet words are turned down less.");
-                small("Lookahead", &mut pr.gate_lookahead_ms, 0.0, 10.0, 0.5, d.gate_lookahead_ms, "ms")
-                    .show(ui)
-                    .on_hover_text("Starts to open this long before a word, so its first sound isn't cut. Delays your voice by as much.");
-            });
+            Slider::new("Knee", &mut pr.gate_knee_db, 0.0, 30.0, 1.0, d.gate_knee_db, "dB")
+                .show(ui)
+                .on_hover_text("Rounds off the corner under the threshold, so quiet words are turned down less.");
+            Slider::new("Lookahead", &mut pr.gate_lookahead_ms, 0.0, 10.0, 0.5, d.gate_lookahead_ms, "ms")
+                .show(ui)
+                .on_hover_text("Starts to open this long before a word, so its first sound isn't cut. Delays your voice by as much.");
             if pr.gate {
                 delay_line(ui, (pr.gate_lookahead_ms * 48.0).round() / 48.0);
             } else {
                 ui.label(RichText::new("No delay while it's off").small().color(p.text2));
             }
         }
-        _ => knobs(ui, |ui| {
-            let voice_only = |ui: &mut egui::Ui, knob: Knob, tip: &str| {
-                // What's greyed starts where the line is, so it can't wrap once it's in there.
-                if ui.available_size_before_wrap().x < KnobSize::Small.col_width() {
-                    ui.end_row();
-                }
-                ui.add_enabled_ui(voice, |ui| knob.show(ui).on_hover_text(tip).on_disabled_hover_text("Only in Voice mode: Level goes by loudness alone"));
+        _ => {
+            let voice_only = |ui: &mut egui::Ui, s: Slider, tip: &str| {
+                ui.add_enabled_ui(voice, |ui| s.show(ui).on_hover_text(tip).on_disabled_hover_text("Only in Voice mode: Level goes by loudness alone"));
             };
             voice_only(
                 ui,
-                small("Confidence", &mut pr.vad_threshold, 0.0, 1.0, 0.05, d.vad_threshold, "%").percent(),
+                Slider::new("Confidence", &mut pr.vad_threshold, 0.0, 1.0, 0.05, d.vad_threshold, "%").percent(),
                 "Voice confidence: how sure it has to be that this is a voice. Higher keeps out more other sounds, too high misses soft words.",
             );
-            let lo = small("Low cut", &mut pr.gate_sc_lo_hz, 20.0, 2000.0, 1.0, d.gate_sc_lo_hz, "Hz")
+            let lo = Slider::new("Low cut", &mut pr.gate_sc_lo_hz, 20.0, 2000.0, 1.0, d.gate_sc_lo_hz, "Hz")
                 .log()
                 .show(ui)
                 .on_hover_text("It ignores sound under this when it judges how loud you are, like rumble or bumps on the desk. You still hear that sound while it's open.");
-            let hi = small("High cut", &mut pr.gate_sc_hi_hz, 1000.0, 20_000.0, 1.0, d.gate_sc_hi_hz, "Hz")
+            let hi = Slider::new("High cut", &mut pr.gate_sc_hi_hz, 1000.0, 20_000.0, 1.0, d.gate_sc_hi_hz, "Hz")
                 .log()
                 .show(ui)
                 .on_hover_text("It ignores sound over this when it judges how loud you are, like hiss or keyboard clicks. You still hear that sound while it's open.");
@@ -125,19 +115,15 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<
             }
             voice_only(
                 ui,
-                small("Looseness", &mut pr.learn_match, 1.0, 8.0, 0.1, d.learn_match, ""),
+                Slider::new("Looseness", &mut pr.learn_match, 1.0, 8.0, 0.1, d.learn_match, ""),
                 "For the sounds you taught it (F7): higher counts more sounds as those.",
             );
-        }),
+        }
     });
-    fold(ui, "Singing detector", false, |ui| {
+    ui::more(ui, "Singing detector", "", |ui| {
         ui.label(RichText::new("In Voice mode a held note keeps the gate open. This is the pitch it hears.").small().color(p.text2));
         graphs::pitch_view(ui, pitch, cx.m, "last 6 s");
     });
-}
-
-fn small<'a>(label: &'a str, v: &'a mut f32, min: f32, max: f32, step: f32, default: f32, unit: &'static str) -> Knob<'a> {
-    Knob::new(label, v, min, max, step, default, unit).size(KnobSize::Small)
 }
 
 fn ratio_words(ratio: f32) -> String {
@@ -206,11 +192,11 @@ fn live(ui: &mut egui::Ui, pr: &Params, cx: &mut Cx, bottom: Option<f32>) {
     let height = bottom.map_or(90.0, |b| (b - ui.cursor().top() - 36.0).max(74.0));
     cx.trace
         .graph(ui, height, -84.0, (-pr.gate_floor_db).max(12.0) * 1.1, Some(pr.gate_threshold_db))
-        .on_hover_text("Grey: what comes in. Mint: what it lets through. The amber line hanging from the top is how far it turns it down.");
+        .on_hover_text("Grey: what comes in. Coloured: what it lets through. The amber line hanging from the top is how far it turns it down.");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        cx.hold(ui, "Hear what it goes by", Listen::Gate(Part::Detector)).on_hover_text("This is your sound after Low cut and High cut");
-        cx.hold(ui, "Hear what's muted", Listen::Gate(Part::Removed));
+        cx.hold(ui, "Hear what it goes by", "Hold to hear your sound after Low cut and High cut", Listen::Gate(Part::Detector));
+        cx.hold(ui, "Hear what's muted", "Hold to hear only what it takes away", Listen::Gate(Part::Removed));
     });
 }
 
@@ -273,8 +259,8 @@ impl Plot {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::drag());
         let plot = Self { rect, x, y };
         let painter = ui.painter_at(rect);
-        painter.rect(rect, 6.0, p.bg, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
-        let (font, line) = (FontId::proportional(10.0), Stroke::new(1.0, p.divider));
+        painter.rect(rect, 6.0, p.graph, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
+        let (font, line) = (FontId::proportional(11.0), Stroke::new(1.0, p.divider));
         let mut g = (x.min / step).ceil() * step;
         while g < x.max {
             let at = plot.at(g, g);
@@ -290,7 +276,7 @@ impl Plot {
             g += step;
         }
         // Unchanged sound.
-        painter.extend(Shape::dashed_line(&[plot.at(x.min, x.min), plot.at(y.max.min(x.max), y.max.min(x.max))], Stroke::new(1.0, p.seg), 3.0, 3.0));
+        painter.extend(Shape::dashed_line(&[plot.at(x.min, x.min), plot.at(y.max.min(x.max), y.max.min(x.max))], Stroke::new(1.0, p.track), 3.0, 3.0));
         let id = resp.id.with("curve");
         let old = ui.data(|d| d.get_temp::<Drawn>(id)).filter(|c| c.0 == rect && c.1 == key);
         let drawn = old.unwrap_or_else(|| {
@@ -324,13 +310,13 @@ impl Plot {
             let at = self.rect.left_top() + Vec2::new(8.0, 6.0 + 15.0 * k as f32);
             let painter = ui.painter_at(self.rect);
             let words = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), *color);
-            painter.rect_filled(Rect::from_min_size(at, words.size()).expand2(Vec2::new(3.0, 0.0)), 2.0, ui::pal(ui).bg);
+            painter.rect_filled(Rect::from_min_size(at, words.size()).expand2(Vec2::new(3.0, 0.0)), 2.0, ui::pal(ui).graph);
             painter.galley(at, words, *color);
         }
     }
 
     pub fn dot(&self, ui: &egui::Ui, i: f32, o: f32, color: Color32) {
-        ui.painter_at(self.rect).circle(self.at(i, o), 5.0, color, Stroke::new(1.5, ui::pal(ui).bg));
+        ui.painter_at(self.rect).circle(self.at(i, o), 5.0, color, Stroke::new(1.5, ui::pal(ui).graph));
     }
 }
 
@@ -350,25 +336,23 @@ pub(super) fn pull(ui: &egui::Ui, resp: &Response, along: impl Fn(Vec2) -> f32, 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::{Saved, Tab, dsp, shot::Shot};
+    use crate::{Page, Saved, dsp, shot::Shot};
 
-    /// The window on one step, with these settings and a bit of sound playing.
-    pub fn open(tab: Tab, step: usize, params: Params, clip: Vec<f32>, size: [usize; 2]) -> Shot {
+    /// The window on one page, with these settings and a bit of sound playing.
+    pub fn open(page: Page, params: Params, clip: Vec<f32>, size: [usize; 2]) -> Shot {
         let mut s = Shot::new(Saved { params, ..Saved::default() }, clip, size, true);
-        (s.app.tab, s.app.sel_cleanup) = (tab, step);
+        s.app.goto(page);
         s.run(1.0, vec![]);
-        std::thread::sleep(std::time::Duration::from_millis(250)); // the page slides in by the clock
-        s.run(0.1, vec![]);
         s
     }
 
     /// Looking at a step, moving the mouse over it and a press without a move leave every
     /// setting as it was, at the smallest, usual and a large window.
-    pub fn looking_changes_nothing(tab: Tab, step: usize, params: Params, grab: &str) {
+    pub fn looking_changes_nothing(page: Page, params: Params, grab: &str) {
         let ron = |p: &Params| ron::to_string(p).unwrap();
         for (size, text) in [([720, 520], None), ([1320, 820], Some(grab)), ([2200, 1300], Some(grab))] {
             let clip = dsp::tests::read_wav("tests/fixtures/steps.wav");
-            let mut s = open(tab, step, params.clone(), clip, size);
+            let mut s = open(page, params.clone(), clip, size);
             for y in (100..size[1]).step_by(60) {
                 s.act(&format!("move {},{y}", size[0] * 3 / 5));
             }
@@ -384,9 +368,9 @@ pub(super) mod tests {
 
     /// Each of these texts is somewhere on the page, whole, at the smallest window and the next.
     /// A page wider than the window cuts them off.
-    pub fn all_in_reach(tab: Tab, step: usize, texts: &[&str]) {
+    pub fn all_in_reach(page: Page, texts: &[&str]) {
         for size in [[720, 520], [1000, 700]] {
-            let mut s = open(tab, step, loaded(), dsp::tests::read_wav("tests/fixtures/steps.wav"), size);
+            let mut s = open(page, loaded(), dsp::tests::read_wav("tests/fixtures/steps.wav"), size);
             let mut missing = texts.to_vec();
             for _ in 0..40 {
                 missing.retain(|t| s.find(t).is_none());
@@ -428,33 +412,33 @@ pub(super) mod tests {
     #[test]
     fn looking_at_the_gate_changes_nothing() {
         for gate_mode in [GateMode::Voice, GateMode::Level] {
-            looking_changes_nothing(Tab::CleanUp, 2, Params { gate_mode, ..loaded() }, "opens at");
+            looking_changes_nothing(Page::Gate, Params { gate_mode, ..loaded() }, "opens at");
         }
     }
 
     #[test]
     fn the_gate_fits_a_small_window() {
-        let first = ["opens at", "closes at", "Voice", "level ", "Hear what it goes by", "Hear what's muted", "THRESHOLD", "HYSTERESIS", "FLOOR", "RATIO"];
-        let rest = ["ATTACK", "HOLD", "RELEASE", "KNEE", "LOOKAHEAD", "Adds 3.3 ms of delay", "CONFIDENCE", "LOW CUT", "HIGH CUT", "LOOSENESS", "Singing detector"];
-        all_in_reach(Tab::CleanUp, 2, &[&first[..], &rest].concat());
+        let first = ["opens at", "closes at", "Voice", "level ", "Hear what it goes by", "Hear what's muted", "Threshold", "Hysteresis", "Floor", "Ratio"];
+        let rest = ["Attack", "Hold", "Release", "Knee", "Lookahead", "Adds 3.3 ms of delay", "Confidence", "Low cut", "High cut", "Looseness", "Singing detector"];
+        all_in_reach(Page::Gate, &[&first[..], &rest].concat());
     }
 
     /// In bypass the engine leaves the meters of these two as they were.
     #[test]
     fn bypass_shows_no_old_sound() {
-        for (step, live) in [(2, "level −"), (3, "turning you up")] {
+        for (page, live) in [(Page::Gate, "level −"), (Page::Level, "turning you up")] {
             let clip = dsp::tests::read_wav("tests/fixtures/pink.wav");
-            let mut s = open(Tab::CleanUp, step, Params { gate: true, gate_mode: GateMode::Level, agc: true, ..Params::default() }, clip, [1320, 820]);
+            let mut s = open(page, Params { gate: true, gate_mode: GateMode::Level, agc: true, ..Params::default() }, clip, [1320, 820]);
             s.run(2.0, vec![]);
             assert!(s.find(live).is_some(), "{live}");
             s.app.saved.params.bypass = true;
             s.run(1.0, vec![]);
-            assert!(s.find(live).is_none() && s.find("bypassed").is_some(), "{step}");
+            assert!(s.find(live).is_none() && s.find("Bypassed").is_some(), "{page:?}");
         }
     }
 
     fn tall(gate_mode: GateMode) -> Shot {
-        open(Tab::CleanUp, 2, Params { gate: true, gate_mode, ..Params::default() }, Vec::new(), [1320, 1400])
+        open(Page::Gate, Params { gate: true, gate_mode, ..Params::default() }, Vec::new(), [1320, 1400])
     }
 
     #[test]
@@ -475,40 +459,39 @@ pub(super) mod tests {
         assert_eq!(s.app.saved.params.gate_threshold_db, -80.0, "stops at the end of its range");
     }
 
-    /// The dial under a label.
-    fn dial(s: &Shot, label: &str) -> egui::Pos2 {
-        s.find(label).unwrap_or_else(|| panic!("no {label}")).center_bottom() + Vec2::new(0.0, 40.0)
+    /// Drags the slider with this name from near its left end, `by` points along.
+    pub fn slide(s: &mut Shot, label: &str, by: f32) {
+        let name = s.find(label).unwrap_or_else(|| panic!("no {label}"));
+        let (x, y) = (name.left() + 30.0, name.center().y + 24.0);
+        s.act(&format!("drag {x},{y} {},{y}", x + by));
     }
 
     #[test]
     fn the_mode_greys_what_it_does_not_use() {
         let mut s = tall(GateMode::Voice);
-        let nudge = |s: &mut Shot| {
-            for label in ["CONFIDENCE", "LOOSENESS"] {
-                let at = dial(s, label);
-                s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y - 30.0));
+        let nudge = |s: &mut Shot, by: f32| {
+            for label in ["Confidence", "Looseness"] {
+                slide(s, label, by);
             }
             (s.app.saved.params.vad_threshold, s.app.saved.params.learn_match)
         };
         let old = (s.app.saved.params.vad_threshold, s.app.saved.params.learn_match);
-        let new = nudge(&mut s);
+        let new = nudge(&mut s, 600.0);
         assert!(new.0 > old.0 && new.1 > old.1, "{old:?} {new:?}");
         let at = s.find("Level").unwrap().center();
         s.act(&format!("click {},{}", at.x, at.y));
         assert!(s.app.saved.params.gate_mode == GateMode::Level);
-        assert_eq!(nudge(&mut s), new, "greyed in Level mode");
+        assert_eq!(nudge(&mut s, -600.0), new, "greyed in Level mode");
     }
 
     #[test]
     fn the_detector_cuts_stay_apart() {
         let mut s = tall(GateMode::Level);
         s.app.saved.params.gate_sc_hi_hz = 1500.0;
-        let at = dial(&s, "LOW CUT");
-        s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y - 300.0));
+        slide(&mut s, "Low cut", 600.0);
         let p = &s.app.saved.params;
         assert_eq!((p.gate_sc_lo_hz, p.gate_sc_hi_hz), (2000.0, 2400.0));
-        let at = dial(&s, "HIGH CUT");
-        s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y + 300.0));
+        slide(&mut s, "High cut", -600.0);
         let p = &s.app.saved.params;
         assert!(p.gate_sc_hi_hz == 1000.0 && p.gate_sc_lo_hz * 1.2 <= 1000.1, "{}", p.gate_sc_lo_hz);
     }
@@ -530,10 +513,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "a measurement: median time App::ui takes on each of these panels"]
     fn paint_time() {
-        for (name, tab, step) in [("gate", Tab::CleanUp, 2), ("auto level", Tab::CleanUp, 3), ("clip guard", Tab::Protect, 0)] {
+        for (name, page) in [("gate", Page::Gate), ("auto level", Page::Level), ("limiter", Page::Limiter)] {
             let p = Params { gate: true, agc: true, output_gain_db: 12.0, ..Params::default() };
             let clip = dsp::tests::read_wav("tests/fixtures/pink.wav");
-            let mut s = open(tab, step, p, clip, [1320, 820]);
+            let mut s = open(page, p, clip, [1320, 820]);
             s.run(6.0, vec![]);
             s.ms.clear();
             s.run(10.0, vec![]);

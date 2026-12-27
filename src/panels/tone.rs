@@ -1,11 +1,11 @@
-//! What the pages of Soften S sounds, Warmth and Air have in common: the live sound over frequency
+//! What the pages of the de-esser, Warmth and Air have in common: the live sound over frequency
 //! to draw a filter on, handles to drag, legends, and curves that are only worked out once.
 
 use super::Cx;
 use super::spectrum::{self, Spectrum};
 use crate::graphs::band_fill;
 use crate::ui;
-use eframe::egui::{self, Align2, Color32, FontId, Painter, PointerButton, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Painter, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2};
 use std::sync::{Arc, Mutex};
 
 /// The least height of the pictures.
@@ -55,15 +55,15 @@ pub fn picture(ui: &mut egui::Ui, rest: f32) -> (Rect, Response, Painter) {
     let size = Vec2::new(ui.available_width(), height_here(ui, rest));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::drag());
     let painter = ui.painter_at(rect);
-    painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+    painter.rect(rect, 6.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     (rect, resp, painter)
 }
 
 /// A small label on a picture, with some of the background behind it to stay readable over the sound.
 pub fn label(painter: &Painter, pal: &ui::Palette, at: Pos2, align: Align2, text: impl Into<String>) {
-    let words = painter.layout_no_wrap(text.into(), FontId::proportional(10.0), pal.text2);
+    let words = painter.layout_no_wrap(text.into(), FontId::proportional(11.0), pal.text2);
     let r = align.anchor_size(at, words.size());
-    painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 2.0, pal.bg.gamma_multiply(0.7));
+    painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 2.0, pal.graph.gamma_multiply(0.7));
     painter.galley(r.min, words, pal.text2);
 }
 
@@ -100,11 +100,11 @@ impl Freq {
             g.painter.vline(g.x(hz), rect.y_range(), Stroke::new(1.0, pal.divider));
         }
         for &db in ticks {
-            let line = if db == 0.0 { pal.stroke2.gamma_multiply(0.5) } else { pal.divider };
+            let line = if db == 0.0 { pal.strong.gamma_multiply(0.5) } else { pal.divider };
             g.painter.hline(rect.x_range(), g.y(db), Stroke::new(1.0, line));
         }
 
-        // The sound itself has its own scale, -90..0 dBFS over the whole height, as on Tone's page.
+        // The sound itself has its own scale, -90..0 dBFS over the whole height, as on the EQ's page.
         let kept = keep::<Spectrum>(ui, "tone pages' spectrum");
         let mut s = kept.lock().unwrap();
         s.update(cx.scope, cx.id, ui.input(|i| i.stable_dt));
@@ -114,14 +114,14 @@ impl Freq {
             v[FIRST..].iter().enumerate().map(|(i, &db)| Pos2::new(rect.left() + i as f32 * step, y(db))).collect()
         };
         let (before, after) = (line(&s.before().unwrap_or_default()), line(&s.after().unwrap_or_default()));
-        g.painter.add(band_fill(after.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.seg.gamma_multiply(0.75)));
+        g.painter.add(band_fill(after.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.track.gamma_multiply(0.75)));
         g.painter.add(Shape::line(before, Stroke::new(1.0, pal.text2.gamma_multiply(0.6))));
         g.painter.add(Shape::line(after, Stroke::new(1.0, pal.accent.gamma_multiply(0.6))));
         for (hz, text) in HZ {
-            label(&g.painter, &pal, Pos2::new(g.x(hz) + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, text);
+            label(&g.painter, pal, Pos2::new(g.x(hz) + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, text);
         }
         for &db in ticks {
-            label(&g.painter, &pal, Pos2::new(rect.left() + 5.0, g.y(db) - 1.0), Align2::LEFT_BOTTOM, signed(db, 0));
+            label(&g.painter, pal, Pos2::new(rect.left() + 5.0, g.y(db) - 1.0), Align2::LEFT_BOTTOM, signed(db, 0));
         }
         g
     }
@@ -177,7 +177,7 @@ pub enum Act<T, S> {
     Nothing,
     /// The settings when it was pressed, and how far it's from there now.
     Move(T, S, Vec2),
-    /// A double click puts it back to its default, as on a knob.
+    /// A double click puts it back to its default, as on a slider.
     Reset(T),
 }
 
@@ -232,46 +232,12 @@ pub fn signed(v: f32, digits: usize) -> String {
     format!("{}{t}", if zero { "" } else if v < 0.0 { "−" } else { "+" })
 }
 
-/// What a picture's colours mean, under it.
-pub fn legend(ui: &mut egui::Ui, of: &[(Color32, &str)]) {
-    ui.spacing_mut().interact_size.y = 14.0; // or the row is as tall as a button
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-        let text2 = ui::pal(ui).text2;
-        for &(color, text) in of {
-            // One piece each, so a narrow window doesn't break them apart.
-            let words = ui.painter().layout_no_wrap(text.into(), FontId::proportional(11.0), text2);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(words.size().x + 21.0, 14.0), Sense::hover());
-            ui.painter().rect_filled(Rect::from_center_size(r.left_center() + Vec2::new(4.5, 0.0), Vec2::new(9.0, 3.0)), 1.5, color);
-            ui.painter().galley(Pos2::new(r.left() + 13.0, r.center().y - words.size().y / 2.0), words, text2);
-        }
-    });
-}
-
-/// A column this wide beside a knob, starting at its dial.
-pub fn beside(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let fits = ui.available_size_before_wrap().x >= width;
-    if !fits {
-        ui.end_row();
-    }
-    ui.vertical(|ui| {
-        ui.set_width(width);
-        ui.add_space(if fits { 24.0 } else { 0.0 });
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        add(ui);
-    });
-}
-
-/// A line under a control that says what it's set to.
-pub fn note(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.0).color(ui::pal(ui).text2));
-}
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::dsp::{self, Fx, Listen, Params, Part, Slot};
-    use crate::{Devices, Saved, shot::Shot};
+    use crate::{Devices, Page, Saved, shot::Shot};
 
     /// The window with just this effect in it, open, and noise playing.
     pub fn open(fx: Fx, size: [usize; 2]) -> Shot {
@@ -282,9 +248,8 @@ pub(super) mod tests {
         let devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), monitor: Some("Headphones".into()), ..Default::default() };
         let saved = Saved { params, devices, ..Saved::default() };
         let mut s = Shot::new(saved, dsp::tests::read_wav("tests/fixtures/pink.wav"), size, true);
+        s.app.goto(Page::Fx(7));
         s.run(1.0, vec![]);
-        std::thread::sleep(std::time::Duration::from_millis(250)); // the page slides in by the clock
-        s.run(0.1, vec![]);
         s
     }
 
@@ -346,9 +311,13 @@ pub(super) mod tests {
         for f in [Fx::Deess(late), Fx::Warmth(smooth), Fx::Air(Default::default())] {
             for size in [[1320, 820], [1600, 900], [1920, 1080]] {
                 let mut s = open(f, size);
-                let top = at(&s, "Hold to compare");
-                s.act("move 200,650; scroll 200,650 -40; wait 0.5");
-                assert_eq!(at(&s, "Hold to compare"), top, "{f:?} {size:?}");
+                // The words alone: readings change.
+                let words = |s: &Shot| s.texts().filter(|t| s.page().contains(t.1.center()) && !t.0.contains(char::is_numeric)).cloned().collect::<Vec<_>>();
+                let was = words(&s);
+                // On the scroll bar, where no tooltip opens.
+                let at = s.page().right() - 14.0;
+                s.act(&format!("move {at},650; scroll {at},650 -40; wait 0.5"));
+                assert_eq!(words(&s), was, "{f:?} {size:?}");
             }
         }
     }

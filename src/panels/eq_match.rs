@@ -1,6 +1,6 @@
 //! EQ match: bands that give what's heard the tone of a recording.
 
-use super::eq::{KNOB, column, knob};
+use super::eq::{column, knob};
 use crate::dsp::{self, Analyzer, BANDS, Band, SR, Scope, Side, Tone};
 use crate::{plugins, ui};
 use eframe::egui::{self, RichText, Vec2};
@@ -244,14 +244,14 @@ impl Match {
     pub fn show(&mut self, ui: &mut egui::Ui, owner: Option<isize>, max: usize) -> Option<Done> {
         let p = ui::pal(ui);
         let mut done = None;
-        ui::faceplate_bay(ui, "Match a recording", |ui| {
+        ui::columns(ui, &["Match a recording"], 340.0, |ui, _| {
             let small = |text: &str| RichText::new(text).size(12.0);
-            // Beside the knobs, or above them all.
+            // Beside the sliders, or above them all.
             let width = if ui.available_width() < 720.0 { ui.available_width() } else { 400.0 };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 8.0);
                 column(ui, width, |ui| {
-                    ui.label(small("Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.").color(p.text_mu));
+                    ui.label(small("Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.").color(p.text2));
                     ui.horizontal(|ui| {
                         let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
                         if pick.clicked()
@@ -276,10 +276,9 @@ impl Match {
                         ui.label(small(&text).color(if enough { p.good } else { p.text }));
                     });
                 });
-                knob(ui, ui::Knob::new("Strength", &mut self.strength, 0.0, 1.0, 0.01, 1.0, "").percent(), None, "How far to go. Half is often enough.");
-                knob(ui, ui::Knob::new("Bands", &mut self.count, 1.0, 10.0, 1.0, 6.0, ""), None, "The most bands it may use. Fewer only do the broad strokes.");
+                knob(ui, ui::Slider::new("Strength", &mut self.strength, 0.0, 1.0, 0.01, 1.0, "").percent(), None, "How far to go. Half is often enough.");
+                knob(ui, ui::Slider::new("Bands", &mut self.count, 1.0, 10.0, 1.0, 6.0, ""), None, "The most bands it may use. Fewer only do the broad strokes.");
                 column(ui, 140.0, |ui| {
-                    ui.add_space((KNOB.y - 2.0 * 30.0 - 5.0) / 2.0);
                     let same = self.fit.is_empty() && !self.want.is_empty();
                     let add = ui::accent_button(ui, !self.fit.is_empty(), "Add these bands")
                         .on_hover_text("Adds them to the ones you have, and sets Output so your voice stays as loud. The dashed line is what's wanted, the thin one what they do.")

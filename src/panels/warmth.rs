@@ -2,7 +2,7 @@
 
 use super::{Cx, tone};
 use crate::dsp::{Drive, Fx, Part, Warmth, warmth_curve, warmth_harmonics};
-use crate::ui::{self, Knob, KnobSize};
+use crate::ui::{self, Mark, Slider};
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
 /// What a window has besides the pictures: see `tone::height`.
@@ -12,9 +12,9 @@ const REST: f32 = 632.0;
 const OFF: &str = "Does nothing while Drive is at 0";
 
 pub fn show(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
-    super::bays(ui, &[("How it bends the sound", 320.0), ("Harmonics it adds to a 200 Hz note", 320.0)], |ui, i| if i == 0 { curve(ui, w, cx) } else { harmonics(ui, w, cx) });
+    ui::columns(ui, &["How it bends the sound", "Harmonics it adds to a 200 Hz note"], 220.0, |ui, i| if i == 0 { curve(ui, w, cx) } else { harmonics(ui, w, cx) });
     let on = w.amount > 0.0;
-    super::bays(ui, &[("Drive", 352.0), ("What gets driven", 212.0), ("What comes out", 212.0)], |ui, i| match i {
+    ui::columns(ui, &["The drive", "What gets driven", "What comes out"], 220.0, |ui, i| match i {
         0 => drive(ui, w),
         1 => {
             ui.add_enabled_ui(on, |ui| driven(ui, w));
@@ -25,76 +25,62 @@ pub fn show(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
 }
 
 fn drive(ui: &mut egui::Ui, w: &mut Warmth) {
-    ui::seg_choice(ui, &mut w.drive, &[(Drive::Tube, "Tube"), (Drive::Tape, "Tape"), (Drive::Iron, "Iron"), (Drive::Soft, "Soft"), (Drive::Hard, "Hard")]);
-    tone::note(ui, match w.drive {
+    ui::choice(ui, &mut w.drive, &[(Drive::Tube, "Tube"), (Drive::Tape, "Tape"), (Drive::Iron, "Iron"), (Drive::Soft, "Soft"), (Drive::Hard, "Hard")]);
+    ui::caption(ui, match w.drive {
         Drive::Tube => "Round: mostly the octave, the 2nd harmonic",
         Drive::Tape => "Nearly all 2nd and 3rd harmonic, highs first",
         Drive::Iron => "Thickens low notes, leaves highs cleaner",
         Drive::Soft => "The gentlest: bends less and never goes flat",
         Drive::Hard => "Clean until it's loud, then a hard edge",
     });
-    super::knobs(ui, |ui| {
-        Knob::new("Drive", &mut w.amount, 0.0, 1.0, 0.01, 0.3, "%")
-            .size(KnobSize::Large)
+    Slider::new("Drive", &mut w.amount, 0.0, 1.0, 0.01, 0.3, "%")
+        .percent()
+        .show(ui)
+        .on_hover_text("How hard your voice is pushed into the curve. More drive, more harmonics.");
+    ui.add_enabled_ui(w.amount > 0.0, |ui| {
+        Slider::new("Even", &mut w.even, 0.0, 1.0, 0.01, 0.3, "%")
             .percent()
             .show(ui)
-            .on_hover_text("How hard your voice is pushed into the curve. More drive, more harmonics.");
-        ui.add_enabled_ui(w.amount > 0.0, |ui| {
-            Knob::new("Even", &mut w.even, 0.0, 1.0, 0.01, 0.3, "%")
-                .beside(KnobSize::Large)
-                .percent()
-                .show(ui)
-                .on_hover_text("Bends one side of the wave more than the other. That adds even harmonics, above all the octave over your note: fuller rather than edgier.")
-                .on_disabled_hover_text(OFF);
-        });
-        // Its delay is there at any drive, so it can always be turned off.
-        let late = Fx::Warmth(*w).latency_ms();
-        tone::beside(ui, 94.0, |ui| {
-            super::switch(ui, &mut w.smooth, "Smooth").on_hover_text("Works at twice the rate, so nothing folds back down as grit. For high drive and bright voices.");
-            tone::note(ui, &if late > 0.0 { format!("Adds {late:.2} ms of delay") } else { "Adds no delay".into() });
-        });
+            .on_hover_text("Bends one side of the wave more than the other. That adds even harmonics, above all the octave over your note: fuller rather than edgier.")
+            .on_disabled_hover_text(OFF);
     });
+    // Its delay is there at any drive, so it can always be turned off.
+    let late = Fx::Warmth(*w).latency_ms();
+    ui::check(ui, &mut w.smooth, "Smooth").on_hover_text("Works at twice the rate, so nothing folds back down as grit. For high drive and bright voices.");
+    ui::caption(ui, if late > 0.0 { format!("Adds {late:.2} ms of delay") } else { "Adds no delay".into() });
 }
 
 fn driven(ui: &mut egui::Ui, w: &mut Warmth) {
-    super::switch(ui, &mut w.follow, "Follow my level")
+    ui::check(ui, &mut w.follow, "Follow my level")
         .on_hover_text("Drives quiet and loud words alike. Off, loud ones get more, as on real gear.")
         .on_disabled_hover_text(OFF);
-    super::knobs(ui, |ui| {
-        let lo = Knob::new("From", &mut w.lo_hz, 20.0, 2000.0, 1.0, 20.0, "Hz")
-            .size(KnobSize::Small)
-            .log()
-            .show(ui)
-            .on_hover_text("Sound below this isn't driven. Raise it if the low end gets muddy.")
-            .on_disabled_hover_text(OFF);
-        let hi = Knob::new("To", &mut w.hi_hz, 1000.0, 20_000.0, 1.0, 6000.0, "Hz")
-            .size(KnobSize::Small)
-            .log()
-            .show(ui)
-            .on_hover_text("Sound above this isn't driven. Lower it if S sounds get harsh.")
-            .on_disabled_hover_text(OFF);
-        tone::apart(&mut w.lo_hz, &mut w.hi_hz, lo.changed(), hi.changed());
-    });
+    let lo = Slider::new("From", &mut w.lo_hz, 20.0, 2000.0, 1.0, 20.0, "Hz")
+        .log()
+        .show(ui)
+        .on_hover_text("Sound below this isn't driven. Raise it if the low end gets muddy.")
+        .on_disabled_hover_text(OFF);
+    let hi = Slider::new("To", &mut w.hi_hz, 1000.0, 20_000.0, 1.0, 6000.0, "Hz")
+        .log()
+        .show(ui)
+        .on_hover_text("Sound above this isn't driven. Lower it if S sounds get harsh.")
+        .on_disabled_hover_text(OFF);
+    tone::apart(&mut w.lo_hz, &mut w.hi_hz, lo.changed(), hi.changed());
 }
 
 fn result(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
     ui.add_enabled_ui(w.amount > 0.0, |ui| {
         let now = if w.keep_level { format!(" Now {} dB.", tone::signed(cx.fx.gain_db, 1)) } else { String::new() };
-        super::switch(ui, &mut w.keep_level, "Keep my level")
+        ui::check(ui, &mut w.keep_level, "Keep my level")
             .on_hover_text(format!("Bending squashes loud peaks. This gives back the level that costs, so only the harmonics are new.{now}"))
             .on_disabled_hover_text(OFF);
-        super::knobs(ui, |ui| {
-            Knob::new("Tone", &mut w.tone_db, -12.0, 12.0, 0.5, 0.0, "dB")
-                .size(KnobSize::Small)
-                .show(ui)
-                .on_hover_text("Makes just the added harmonics darker or brighter.")
-                .on_disabled_hover_text(OFF);
-            Knob::new("Level", &mut w.level_db, -24.0, 12.0, 0.5, 0.0, "dB")
-                .size(KnobSize::Small)
-                .show(ui)
-                .on_hover_text("How loud the added harmonics are. Your voice itself stays as it is.")
-                .on_disabled_hover_text(OFF);
-        });
+        Slider::new("Tone", &mut w.tone_db, -12.0, 12.0, 0.5, 0.0, "dB")
+            .show(ui)
+            .on_hover_text("Makes just the added harmonics darker or brighter.")
+            .on_disabled_hover_text(OFF);
+        Slider::new("Level", &mut w.level_db, -24.0, 12.0, 0.5, 0.0, "dB")
+            .show(ui)
+            .on_hover_text("How loud the added harmonics are. Your voice itself stays as it is.")
+            .on_disabled_hover_text(OFF);
     });
     cx.listen_button(ui, "Hear what's added", Part::Removed);
 }
@@ -112,11 +98,11 @@ fn curve(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
         let (x, y) = (at(v, 0.0).x, at(0.0, v).y);
         painter.vline(x, rect.y_range(), Stroke::new(1.0, pal.divider));
         painter.hline(rect.x_range(), y, Stroke::new(1.0, pal.divider));
-        tone::label(&painter, &pal, Pos2::new(x + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, db);
-        tone::label(&painter, &pal, Pos2::new(rect.left() + 5.0, y - 1.0), Align2::LEFT_BOTTOM, db);
+        tone::label(&painter, pal, Pos2::new(x + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, db);
+        tone::label(&painter, pal, Pos2::new(rect.left() + 5.0, y - 1.0), Align2::LEFT_BOTTOM, db);
     }
-    tone::label(&painter, &pal, rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, "in, dB");
-    tone::label(&painter, &pal, rect.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "out, dB");
+    tone::label(&painter, pal, rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, "in, dB");
+    tone::label(&painter, pal, rect.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "out, dB");
     painter.extend(Shape::dashed_line(&[at(-1.0, -1.0), at(1.0, 1.0)], Stroke::new(1.0, pal.text2.gamma_multiply(0.6)), 3.0, 3.0));
 
     let line = tone::once(ui, "Warmth's curve", *w, || (0..=N).map(|i| i as f32 / N as f32 * 2.0 - 1.0).map(|x| (x, warmth_curve(w, x))).collect::<Vec<_>>());
@@ -128,11 +114,11 @@ fn curve(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
         let used = Rect::from_x_y_ranges(at(-peak, 0.0).x..=at(peak, 0.0).x, rect.y_range());
         painter.with_clip_rect(used.intersect(painter.clip_rect())).add(Shape::line(line, Stroke::new(3.0, pal.warn)));
         for x in [-peak, peak] {
-            painter.circle(at(x, warmth_curve(w, x)), 4.5, pal.warn, Stroke::new(1.5, pal.bg));
+            painter.circle(at(x, warmth_curve(w, x)), 4.5, pal.warn, Stroke::new(1.5, pal.graph));
         }
     }
     let now = if peak > 0.003 { format!("your voice now, up to {} dB", tone::signed(20.0 * peak.log10(), 0)) } else { "your voice now".into() };
-    tone::legend(ui, &[(pal.accent, "the curve"), (pal.warn, &now)]);
+    ui::legend(ui, &[(Mark::Line, pal.accent, "the curve"), (Mark::Line, pal.warn, &now)]);
 }
 
 fn harmonics(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
@@ -141,7 +127,7 @@ fn harmonics(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
     let (rect, resp, painter) = tone::picture(ui, REST);
     let resp = resp.on_hover_text("For a steady note at −14 dB, measured against it. The even ones sound full, the odd ones edgy.");
     let y = |db: f32| rect.top() + 18.0 + (rect.height() - 36.0) * (db / LOWEST).clamp(0.0, 1.0);
-    let small = FontId::proportional(10.0);
+    let small = FontId::proportional(11.0);
     for db in [0.0, -20.0, -40.0, -60.0, -80.0] {
         painter.hline(rect.x_range(), y(db), Stroke::new(1.0, pal.divider));
         painter.text(Pos2::new(rect.right() - 4.0, y(db) - 1.0), Align2::RIGHT_BOTTOM, tone::signed(db, 0), small.clone(), pal.text2);
@@ -164,12 +150,13 @@ fn harmonics(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
     } else {
         "now none".into()
     };
-    tone::legend(ui, &[(pal.warn, "even"), (pal.accent, "odd"), (egui::Color32::TRANSPARENT, &now)]);
+    ui::legend(ui, &[(Mark::Fill, pal.warn, "even"), (Mark::Fill, pal.accent, "odd"), (Mark::Line, egui::Color32::TRANSPARENT, &now)]);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tone::tests::{at, drag, fx, looking_changes_nothing, open};
+    use super::super::gate::tests::slide;
+    use super::super::tone::tests::{at, fx, looking_changes_nothing, open};
     use super::*;
     use crate::shot::Shot;
 
@@ -194,8 +181,8 @@ mod tests {
             smooth: true,
             keep_level: true,
         };
-        looking_changes_nothing(Fx::Warmth(loaded), "HOW IT BENDS");
-        looking_changes_nothing(Fx::Warmth(Warmth { amount: 0.0, ..loaded }), "HOW IT BENDS");
+        looking_changes_nothing(Fx::Warmth(loaded), "How it bends");
+        looking_changes_nothing(Fx::Warmth(Warmth { amount: 0.0, ..loaded }), "How it bends");
     }
 
     #[test]
@@ -206,10 +193,10 @@ mod tests {
             s.act(&format!("click {},{}", p.x, p.y));
             assert_eq!(now(&s).drive, drive);
         }
-        // The switches sit left of their names.
+        // The boxes sit left of their names.
         let flip = |s: &mut Shot, name: &str| {
             let r = s.find(name).unwrap();
-            s.act(&format!("click {},{}", r.left() - 25.0, r.center().y));
+            s.act(&format!("click {},{}", r.left() - 18.0, r.center().y));
         };
         for name in ["Follow my level", "Keep my level", "Smooth"] {
             flip(&mut s, name);
@@ -218,22 +205,19 @@ mod tests {
         assert!(s.find("Adds 0.44 ms of delay").is_some(), "it says what it costs");
 
         // From pushes To along.
-        let from = at(&s, "FROM") + Vec2::new(0.0, 40.0);
-        drag(&mut s, from, Vec2::new(0.0, -300.0));
+        slide(&mut s, "From", 900.0);
         assert_eq!((now(&s).lo_hz, now(&s).hi_hz), (2000.0, 6000.0));
-        let to = at(&s, "TO") + Vec2::new(0.0, 40.0);
-        drag(&mut s, to, Vec2::new(0.0, 300.0));
+        slide(&mut s, "To", -900.0);
         assert_eq!(now(&s).hi_hz, 1000.0);
         assert!(now(&s).lo_hz <= 1000.0 / 1.2 + 0.1, "{:?}", now(&s));
 
-        let knob = Pos2::new(at(&s, "EVEN").x - 112.0, at(&s, "EVEN").y + 50.0);
-        drag(&mut s, knob, Vec2::new(0.0, 300.0));
+        slide(&mut s, "Drive", -900.0);
         let off = now(&s);
         assert_eq!(off.amount, 0.0);
         for name in ["Follow my level", "Keep my level"] {
             flip(&mut s, name);
         }
-        drag(&mut s, to, Vec2::new(0.0, -50.0));
+        slide(&mut s, "To", 900.0);
         assert_eq!(now(&s), off, "without drive these rest");
         flip(&mut s, "Smooth");
         assert!(!now(&s).smooth, "its delay can still be taken out");

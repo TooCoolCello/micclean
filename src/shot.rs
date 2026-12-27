@@ -5,9 +5,11 @@
 //! `MC_PNG=out.png MC_SET=settings.ron cargo test --release screenshot -- --ignored`
 //! MC_SET   a Params file, as render_wav reads (default: the built-in settings)
 //! MC_WAV   what plays (default: the pink noise fixture); MC_AT = seconds of it (default 6)
-//! MC_TAB   input, cleanup, effects (default), protect, output or settings
-//! MC_STEP  which step of the list is open, from 0
-//! MC_SIZE  1320x820; MC_LIGHT=1 for the light theme; MC_HEAR=1 turns Hear myself on
+//! MC_PAGE  overview (default), mic, echo, noise, gate, level, fx0 to fx7 (the rack's places),
+//!          limiter, output, tools, testmic, learn, scope, setup, settings, or tray for the tray's
+//!          own little window
+//! MC_SIZE  1320x820, in points; MC_SCALE=1.5 paints that many pixels per point
+//! MC_LIGHT=1 for the light theme; MC_ACCENT=mint or graphite; MC_HEAR=1 turns Hear myself on
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
 //!          "move 700,400; click 700,400; rclick 700,400; dclick 700,400; drag 700,400 760,350;
 //!          press 700,400; release 700,400; scroll 700,400 -3; key Escape; type 1200; wait 0.5"
@@ -24,7 +26,9 @@ use std::collections::HashMap;
 type Texture = ([usize; 2], Vec<Color32>);
 
 struct Canvas {
+    /// In pixels.
     size: [usize; 2],
+    /// Pixels per point.
     scale: f32,
     textures: HashMap<TextureId, Texture>,
     pixels: Vec<[f32; 3]>,
@@ -135,6 +139,8 @@ pub struct Shot {
     clip: Vec<f32>,
     frame: usize,
     start: Instant,
+    /// Paint the tray's window instead of the main one.
+    tray: bool,
     /// The keys a script holds down.
     mods: Modifiers,
     prims: Vec<egui::ClippedPrimitive>,
@@ -147,18 +153,18 @@ pub struct Shot {
 impl Shot {
     pub fn new(saved: Saved, clip: Vec<f32>, size: [usize; 2], dark: bool) -> Self {
         let ctx = egui::Context::default();
-        ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         app.saved = saved;
         app.saved.setup_done = true;
-        (app.tab, app.prev_tab, app.tool) = (Tab::Effects, Tab::Effects, None);
+        app.saved.theme = if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light };
+        app.page = Page::Overview;
         // Under one name everywhere, and nothing of this PC's in the pictures.
         app.inputs = vec!["Microphone".into()];
         app.outputs = vec!["CABLE Input".into(), "Headphones".into()];
         let canvas = Canvas { size, scale: 1.0, textures: HashMap::new(), pixels: Vec::new() };
         let mut chain = dsp::Chain::default();
         chain.scope = Some(app.shared.lock().unwrap().scope.clone());
-        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), mods: Modifiers::NONE, prims: Vec::new(), ms: Vec::new(), texts: Vec::new() }
+        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), tray: false, mods: Modifiers::NONE, prims: Vec::new(), ms: Vec::new(), texts: Vec::new() }
     }
 
     /// `secs` of the recording and the frames painted meanwhile, the first with `events`.
@@ -182,17 +188,23 @@ impl Shot {
             let now = self.start + Duration::from_millis(self.frame as u64 * 10);
             self.app.agc_hist.push(self.app.meters.agc_db, now);
             self.app.pitch_hist.push((self.app.meters.pitch_hz.unwrap_or(f32::NAN), self.app.meters.gate_open), now);
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(self.canvas.size[0] as f32, self.canvas.size[1] as f32))),
+            let scale = self.canvas.scale;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::from(self.canvas.size.map(|v| v as f32 / scale)))),
                 time: Some(self.frame as f64 / 100.0),
                 events: std::mem::take(&mut events),
                 ..Default::default()
             };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
             let mut frame = eframe::Frame::_new_kittest();
             let mut ui_ms = 0.0;
             let out = self.ctx.clone().run_ui(input, |ui| {
                 let t = Instant::now();
-                eframe::App::ui(&mut self.app, ui, &mut frame);
+                if self.tray {
+                    self.app.tray_flyout(ui, &self.app.meters.clone());
+                } else {
+                    eframe::App::ui(&mut self.app, ui, &mut frame);
+                }
                 ui_ms = t.elapsed().as_secs_f32() * 1000.0;
             });
             self.texts.clear();
@@ -210,10 +222,17 @@ impl Shot {
         }
     }
 
-    /// Where the first text that starts or (after an icon) ends with this is. Texts cut off by
-    /// the page don't count.
+    /// Where the first text that starts or (after an icon) ends with this is, on the page if it's
+    /// there. Texts cut off by the page don't count.
     pub fn find(&self, text: &str) -> Option<Rect> {
-        self.texts.iter().find(|t| t.0.starts_with(text) || t.0.ends_with(text)).map(|t| t.1)
+        let page = self.page();
+        let hits = || self.texts.iter().filter(|t| t.0.starts_with(text) || t.0.ends_with(text));
+        hits().find(|t| page.contains(t.1.center())).or_else(|| hits().next()).map(|t| t.1)
+    }
+
+    /// Where the page is: right of the list, between the title bar and the live bar.
+    pub fn page(&self) -> Rect {
+        crate::frame::page_rect(self.ctx.content_rect(), self.app.saved.list_folded)
     }
 
     /// Every text in view and where.
@@ -281,6 +300,12 @@ impl Shot {
         }
     }
 
+    /// Paints `scale` pixels per point from now on. The window keeps its size in points.
+    fn zoom(&mut self, scale: f32) {
+        self.canvas.size = self.canvas.size.map(|v| (v as f32 * scale / self.canvas.scale).round() as usize);
+        self.canvas.scale = scale;
+    }
+
     pub fn save(&mut self, path: &str) {
         self.canvas.paint(&self.prims);
         self.canvas.save(path);
@@ -299,17 +324,20 @@ fn screenshot() {
     devices.monitor = var("MC_HEAR").map(|_| "Headphones".into());
     let saved = Saved { params, devices, ..Default::default() };
     let mut s = Shot::new(saved, clip, [w.parse().unwrap(), h.parse().unwrap()], var("MC_LIGHT").is_none());
-    s.app.tab = match var("MC_TAB").as_deref() {
-        None | Some("effects") => Tab::Effects,
-        Some("input") => Tab::Input,
-        Some("cleanup") => Tab::CleanUp,
-        Some("protect") => Tab::Protect,
-        Some("output") => Tab::Output,
-        Some("settings") => Tab::Settings,
-        Some(t) => panic!("no such tab: {t}"),
+    s.app.saved.accent = match var("MC_ACCENT").as_deref() {
+        None | Some("blue") => ui::Accent::Blue,
+        Some("mint") => ui::Accent::Mint,
+        Some("graphite") => ui::Accent::Graphite,
+        Some(a) => panic!("no such accent: {a}"),
     };
-    let step = var("MC_STEP").map_or(0, |s| s.parse().unwrap());
-    (s.app.sel_cleanup, s.app.sel_effect) = (step, step);
+    s.zoom(var("MC_SCALE").map_or(1.0, |s| s.parse().unwrap()));
+    let page = var("MC_PAGE").unwrap_or("overview".into());
+    s.tray = page == "tray";
+    if s.tray {
+        s.canvas.size = [tray::SIZE.x, tray::SIZE.y].map(|v| (v * s.canvas.scale) as usize);
+    } else {
+        s.app.page = page_named(&page, &s.app.saved.params);
+    }
     s.run(var("MC_AT").map_or(6.0, |s| s.parse().unwrap()), vec![]);
     s.act(&var("MC_DO").unwrap_or_default());
     std::thread::sleep(Duration::from_millis(250)); // the app's own slides go by the clock
@@ -320,18 +348,81 @@ fn screenshot() {
     s.save(&var("MC_PNG").expect("MC_PNG=where to write"));
 }
 
-/// Every page and step lays out at the smallest, usual and a large window, in both themes.
+/// The page MC_PAGE names.
+fn page_named(name: &str, p: &Params) -> Page {
+    if let Some(place) = name.strip_prefix("fx") {
+        let place: usize = place.parse().expect("fx0 to fx7");
+        return Page::Fx(p.rack[place].expect("nothing at that place of the rack").id);
+    }
+    *PAGES.iter().find(|p| format!("{p:?}").to_lowercase() == name).unwrap_or_else(|| panic!("no such page: {name}"))
+}
+
+/// Every page but the effects'.
+pub const PAGES: [Page; 14] = [
+    Page::Overview,
+    Page::Mic,
+    Page::Echo,
+    Page::Noise,
+    Page::Gate,
+    Page::Level,
+    Page::Limiter,
+    Page::Output,
+    Page::Tools,
+    Page::TestMic,
+    Page::Learn,
+    Page::Scope,
+    Page::Setup,
+    Page::Settings,
+];
+
+/// An effect of every kind but plugins, for the tests that go through all pages.
+pub fn full_rack() -> Params {
+    let mut p = Params::default();
+    for (i, kind) in FxKind::ALL.into_iter().enumerate() {
+        p.rack[i] = Some(dsp::Slot { id: 100 + i as u32, on: i % 2 == 0, fx: kind.new() });
+    }
+    p
+}
+
+/// Every page lays out at the smallest, the usual and a large window, in both themes.
 #[test]
 fn every_page_paints_at_every_size() {
-    for (size, dark) in [([720, 520], true), ([1320, 820], false), ([2200, 1300], true)] {
-        let mut s = Shot::new(Saved::default(), Vec::new(), size, dark);
-        for tab in [Tab::Input, Tab::CleanUp, Tab::Effects, Tab::Protect, Tab::Output, Tab::Settings] {
-            s.app.tab = tab;
-            for step in 0..5 {
-                (s.app.sel_cleanup, s.app.sel_effect) = (step, step);
+    for size in [[720, 520], [1320, 820], [2200, 1300]] {
+        for dark in [true, false] {
+            let mut s = Shot::new(Saved { params: full_rack(), ..Default::default() }, Vec::new(), size, dark);
+            let effects = s.app.saved.params.rack.iter().flatten().map(|f| Page::Fx(f.id));
+            for page in PAGES.into_iter().chain(effects.collect::<Vec<_>>()) {
+                s.app.goto(page);
                 s.run(0.1, vec![]);
                 assert!(!s.prims.is_empty(), "nothing painted");
+                assert_eq!(s.app.page, page);
+                // Overview's title is how your mic is doing.
+                let title = match page {
+                    Page::Overview => s.app.headline(&s.app.meters).0.to_string(),
+                    Page::Mic | Page::Output => page.node(&s.app.saved.params).unwrap().title().to_string(),
+                    _ => s.app.page_name(page),
+                };
+                let on_page = s.page();
+                assert!(s.texts().any(|(t, r)| *t == title && on_page.contains_rect(*r)), "{page:?} doesn't show its name at {size:?}");
             }
         }
+    }
+}
+
+/// Picking a row in the list shows it's picked, and that's all: no text in there moves, grows,
+/// shrinks or changes.
+#[test]
+fn picking_a_row_moves_no_text_in_the_list() {
+    let mut s = Shot::new(Saved { params: full_rack(), ..Default::default() }, Vec::new(), [1320, 820], true);
+    s.run(1.0, vec![]);
+    let list = |s: &Shot| -> Vec<(String, Rect)> { s.texts().filter(|(_, r)| r.right() < 320.0 && r.top() > 48.0 && r.bottom() < 756.0).cloned().collect() };
+    let (before, rows) = (list(&s), s.app.saved.params.rack.iter().flatten().map(|f| Page::Fx(f.id)).collect::<Vec<_>>());
+    let fixed = [Page::Mic, Page::Echo, Page::Noise, Page::Gate, Page::Level, Page::Limiter, Page::Output, Page::Tools, Page::Settings, Page::Overview];
+    for page in fixed.into_iter().chain(rows) {
+        let name = s.app.page_name(page);
+        let at = before.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("no row for {name}")).1.center();
+        s.act(&format!("click {},{}; wait 0.4", at.x, at.y));
+        assert_eq!(s.app.page, page, "a click on {name}");
+        assert_eq!(list(&s), before, "after picking {name}");
     }
 }

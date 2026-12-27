@@ -1,9 +1,9 @@
-//! Soften S sounds' controls.
+//! The de-esser's controls.
 
 use super::tone::{self, Act, Freq};
 use super::{Cx, TRACE, Trace};
 use crate::dsp::{Deess, DeessMode, Fx, LOOKAHEAD_MAX_MS, Part, deess_response_db};
-use crate::ui::{self, Knob, KnobSize};
+use crate::ui::{self, Mark, Slider};
 use eframe::egui::{self, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
 /// The deepest cut there is (dB).
@@ -15,8 +15,8 @@ const LEVELS: f32 = -60.0;
 const REST: f32 = 668.0;
 
 pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    super::bays(ui, &[("What gets softened", 400.0), ("S sounds against the threshold", 250.0)], |ui, i| if i == 0 { range(ui, d, cx) } else { moving(ui, d, cx) });
-    super::bays(ui, &[("How much", 336.0), ("Where", 212.0), ("How fast", 212.0)], |ui, i| match i {
+    ui::columns(ui, &["What gets softened", "S sounds against the threshold"], 220.0, |ui, i| if i == 0 { range(ui, d, cx) } else { moving(ui, d, cx) });
+    ui::columns(ui, &["How much", "Where", "How fast"], 220.0, |ui, i| match i {
         0 => how_much(ui, d, cx),
         1 => place(ui, d, cx),
         _ => timing(ui, d),
@@ -24,77 +24,61 @@ pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
 }
 
 fn how_much(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    super::switch(ui, &mut d.relative, "Go by my voice").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
-    tone::note(ui, if d.relative { "Judged against your voice, vowels left alone" } else { "Judged by a fixed level" });
-    super::knobs(ui, |ui| {
-        if d.relative {
-            Knob::new("Threshold", &mut d.relative_db, -30.0, 10.0, 0.5, -6.0, "dB")
-                .size(KnobSize::Large)
-                .show(ui)
-                .on_hover_text("How loud an S may get for your voice before it's turned down. 0 is an average S; lower catches more.");
-        } else {
-            Knob::new("Threshold", &mut d.threshold_db, -60.0, 0.0, 0.5, -24.0, "dB")
-                .size(KnobSize::Large)
-                .show(ui)
-                .on_hover_text("S sounds louder than this are turned down. Lower catches softer ones.");
-        }
-        Knob::new("Range", &mut d.range_db, 0.0, DEPTH, 0.5, 12.0, "dB")
-            .beside(KnobSize::Large)
+    ui::check(ui, &mut d.relative, "Go by my voice").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
+    ui::caption(ui, if d.relative { "Judged against your voice, vowels left alone" } else { "Judged by a fixed level" });
+    if d.relative {
+        Slider::new("Threshold", &mut d.relative_db, -30.0, 10.0, 0.5, -6.0, "dB")
             .show(ui)
-            .on_hover_text("The most it takes off. Lower it if S sounds start to lisp.");
-        Knob::new("Ratio", &mut d.ratio, 1.0, 20.0, 0.1, 4.0, ":1")
-            .size(KnobSize::Small)
-            .beside(KnobSize::Large)
-            .log()
+            .on_hover_text("How loud an S may get for your voice before it's turned down. 0 is an average S; lower catches more.");
+    } else {
+        Slider::new("Threshold", &mut d.threshold_db, -60.0, 0.0, 0.5, -24.0, "dB")
             .show(ui)
-            .on_hover_text("How firmly it holds an S down once it's over the threshold. At 1:1 nothing happens.");
-    });
+            .on_hover_text("S sounds louder than this are turned down. Lower catches softer ones.");
+    }
+    Slider::new("Range", &mut d.range_db, 0.0, DEPTH, 0.5, 12.0, "dB")
+        .show(ui)
+        .on_hover_text("The most it takes off. Lower it if S sounds start to lisp.");
+    Slider::new("Ratio", &mut d.ratio, 1.0, 20.0, 0.1, 4.0, ":1")
+        .log()
+        .show(ui)
+        .on_hover_text("How firmly it holds an S down once it's over the threshold. At 1:1 nothing happens.");
     cx.listen_button(ui, "Hear what's cut", Part::Removed);
 }
 
 fn place(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    ui::seg_choice(ui, &mut d.mode, &[(DeessMode::Shelf, "Shelf"), (DeessMode::Band, "Band"), (DeessMode::Wide, "Wide")]);
-    tone::note(ui, match d.mode {
+    ui::choice(ui, &mut d.mode, &[(DeessMode::Shelf, "Shelf"), (DeessMode::Band, "Band"), (DeessMode::Wide, "Wide")]);
+    ui::caption(ui, match d.mode {
         DeessMode::Shelf => "Cuts everything above From",
         DeessMode::Band => "Cuts between From and To only",
         DeessMode::Wide => "Turns the whole voice down",
     });
-    super::knobs(ui, |ui| {
-        let lo = Knob::new("From", &mut d.lo_hz, 1000.0, 16_000.0, 1.0, 5000.0, "Hz")
-            .size(KnobSize::Small)
-            .log()
-            .show(ui)
-            .on_hover_text("Where your S sounds start. Lower for a deep voice, higher for a bright one.");
-        let hi = Knob::new("To", &mut d.hi_hz, 2000.0, 20_000.0, 1.0, 20_000.0, "Hz")
-            .size(KnobSize::Small)
-            .log()
-            .show(ui)
-            .on_hover_text("Nothing above this counts as an S. In Band it also ends the cut here.");
-        tone::apart(&mut d.lo_hz, &mut d.hi_hz, lo.changed(), hi.changed());
-    });
+    let lo = Slider::new("From", &mut d.lo_hz, 1000.0, 16_000.0, 1.0, 5000.0, "Hz")
+        .log()
+        .show(ui)
+        .on_hover_text("Where your S sounds start. Lower for a deep voice, higher for a bright one.");
+    let hi = Slider::new("To", &mut d.hi_hz, 2000.0, 20_000.0, 1.0, 20_000.0, "Hz")
+        .log()
+        .show(ui)
+        .on_hover_text("Nothing above this counts as an S. In Band it also ends the cut here.");
+    tone::apart(&mut d.lo_hz, &mut d.hi_hz, lo.changed(), hi.changed());
     cx.listen_button(ui, "Hear S sounds", Part::Detector);
 }
 
 fn timing(ui: &mut egui::Ui, d: &mut Deess) {
-    super::knobs(ui, |ui| {
-        Knob::new("Attack", &mut d.attack_ms, 0.1, 50.0, 0.1, 1.0, "ms")
-            .size(KnobSize::Small)
-            .log()
-            .show(ui)
-            .on_hover_text("How soon it turns an S down. Longer lets its start through.");
-        Knob::new("Release", &mut d.release_ms, 5.0, 500.0, 1.0, 60.0, "ms")
-            .size(KnobSize::Small)
-            .log()
-            .decimals(0)
-            .show(ui)
-            .on_hover_text("How soon it lets go after an S. Too long dulls the vowel after it.");
-        Knob::new("Look ahead", &mut d.lookahead_ms, 0.0, LOOKAHEAD_MAX_MS, 0.1, 0.0, "ms")
-            .size(KnobSize::Small)
-            .show(ui)
-            .on_hover_text("Gets ready before the S arrives, so not even its start slips through. Everything is late by as much.");
-        let late = Fx::Deess(*d).latency_ms();
-        tone::beside(ui, 84.0, |ui| tone::note(ui, &if late > 0.0 { format!("Adds {late:.1} ms of delay") } else { "Adds no delay".into() }));
-    });
+    Slider::new("Attack", &mut d.attack_ms, 0.1, 50.0, 0.1, 1.0, "ms")
+        .log()
+        .show(ui)
+        .on_hover_text("How soon it turns an S down. Longer lets its start through.");
+    Slider::new("Release", &mut d.release_ms, 5.0, 500.0, 1.0, 60.0, "ms")
+        .log()
+        .decimals(0)
+        .show(ui)
+        .on_hover_text("How soon it lets go after an S. Too long dulls the vowel after it.");
+    Slider::new("Look ahead", &mut d.lookahead_ms, 0.0, LOOKAHEAD_MAX_MS, 0.1, 0.0, "ms")
+        .show(ui)
+        .on_hover_text("Gets ready before the S arrives, so not even its start slips through. Everything is late by as much.");
+    let late = Fx::Deess(*d).latency_ms();
+    ui::caption(ui, if late > 0.0 { format!("Adds {late:.1} ms of delay") } else { "Adds no delay".into() });
 }
 
 /// What can be dragged on the picture: either end of the range, or the dot in it, which moves
@@ -173,13 +157,13 @@ fn range(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
         let grip = Pos2::new(x.clamp(g.rect.left() + 3.0, g.rect.right() - 3.0), g.rect.center().y);
         g.painter.rect_filled(Rect::from_center_size(grip, Vec2::new(5.0, 24.0)), 2.5, if lit { pal.text } else { pal.accent });
         if lit {
-            tone::tag(&g.painter, g.rect, &pal, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
+            tone::tag(&g.painter, g.rect, pal, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
         }
     }
-    g.handle(&pal, dot(d), pal.warn, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), tone::signed(-d.range_db, 1)));
+    g.handle(pal, dot(d), pal.warn, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), tone::signed(-d.range_db, 1)));
     let shown = ui::eased(ui, g.resp.id.with("cut"), cx.fx.change_db, 0.15);
     let now = format!("cut now {} dB", tone::signed(shown, 1));
-    tone::legend(ui, &[(pal.text2, "before"), (pal.accent, "after"), (pal.warn, &now), (faint, "the most it cuts")]);
+    ui::legend(ui, &[(Mark::Line, pal.text2, "before"), (Mark::Line, pal.accent, "after"), (Mark::Line, faint, "the most it cuts"), (Mark::Line, pal.warn, &now)]);
 }
 
 fn khz(hz: f32) -> String {
@@ -225,13 +209,14 @@ fn moving(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
     if hot.is_some() {
         let (db, at) = if d.relative { (d.relative_db, line.last().map(|p| p.y)) } else { (d.threshold_db, Some(y(d.threshold_db))) };
         let at = Pos2::new(rect.center().x, at.unwrap_or(rect.center().y));
-        tone::tag(&painter, rect, &pal, at + Vec2::new(0.0, 8.0), format!("threshold {} dB", tone::signed(db, 1)));
+        tone::tag(&painter, rect, pal, at + Vec2::new(0.0, 8.0), format!("threshold {} dB", tone::signed(db, 1)));
     }
-    tone::legend(ui, &[(pal.text2, "S sounds"), (pal.accent, "softened"), (pal.warn, "cut, 6 dB a line")]);
+    ui::legend(ui, &[(Mark::Line, pal.text2, "S sounds"), (Mark::Line, pal.accent, "softened"), (Mark::Fill, pal.warn, "cut, 6 dB a line")]);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::gate::tests::slide;
     use super::super::tone::tests::{at, drag, fx, graph, looking_changes_nothing, open};
     use super::*;
     use crate::{Saved, dsp, shot::Shot};
@@ -264,8 +249,8 @@ mod tests {
             relative_db: -3.21,
             lookahead_ms: 3.33,
         };
-        looking_changes_nothing(Fx::Deess(loaded), "WHAT GETS SOFTENED");
-        looking_changes_nothing(Fx::Deess(Deess { relative: false, mode: DeessMode::Wide, ..loaded }), "WHAT GETS SOFTENED");
+        looking_changes_nothing(Fx::Deess(loaded), "What gets softened");
+        looking_changes_nothing(Fx::Deess(Deess { relative: false, mode: DeessMode::Wide, ..loaded }), "What gets softened");
     }
 
     #[test]
@@ -348,14 +333,14 @@ mod tests {
     #[test]
     fn the_threshold_is_dragged_on_the_moving_graph() {
         let mut s = open(Fx::Deess(Deess::default()), [1320, 820]);
-        let p = at(&s, "S SOUNDS AGAINST") + Vec2::new(0.0, 100.0);
+        let p = at(&s, "S sounds against") + Vec2::new(0.0, 100.0);
         let tenth = tone::height(820.0, REST) / 10.0;
         drag(&mut s, p, Vec2::new(5.0, tenth));
         assert!((now(&s).threshold_db + 30.0).abs() < 0.05, "{:?}", now(&s));
 
         // Going by the voice there's another threshold, and the fixed one waits as it was.
         let label = at(&s, "Go by my voice");
-        s.act(&format!("click {},{}", s.find("Go by my voice").unwrap().left() - 25.0, label.y));
+        s.act(&format!("click {},{}", label.x, label.y));
         assert!(now(&s).relative);
         assert!(s.find("Judged against your voice").is_some());
         drag(&mut s, p, Vec2::new(0.0, -tenth));
@@ -375,10 +360,9 @@ mod tests {
             s.act(&format!("click {},{}", p.x, p.y));
             assert_eq!(now(&s).mode, mode);
         }
-        let p = at(&s, "LOOK AHEAD") + Vec2::new(0.0, 40.0);
-        drag(&mut s, p, Vec2::new(0.0, -75.0));
-        assert!((now(&s).lookahead_ms - 5.0).abs() < 0.11, "{:?}", now(&s));
-        assert!(s.find("Adds 5.0 ms of delay").is_some(), "it says what it costs");
+        slide(&mut s, "Look ahead", 900.0);
+        assert_eq!(now(&s).lookahead_ms, LOOKAHEAD_MAX_MS);
+        assert!(s.find("Adds 10.0 ms of delay").is_some(), "it says what it costs");
     }
 
     #[test]
@@ -386,9 +370,9 @@ mod tests {
     fn tone_paint_time() {
         let clip = dsp::tests::read_wav(&std::env::var("MC_WAV").unwrap_or("tests/fixtures/pink.wav".into()));
         let params: dsp::Params = std::env::var("MC_SET").map_or_else(|_| dsp::Params::default(), |f| ron::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
-        for (step, slot) in params.rack.iter().flatten().enumerate() {
+        for slot in params.rack.iter().flatten() {
             let mut s = Shot::new(Saved { params: params.clone(), ..Default::default() }, clip.clone(), [1320, 820], true);
-            s.app.sel_effect = step;
+            s.app.goto(crate::Page::Fx(slot.id));
             s.run(3.0, vec![]);
             s.ms.clear();
             s.run(10.0, vec![]);

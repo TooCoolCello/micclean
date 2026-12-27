@@ -1,11 +1,11 @@
-//! Tame loud parts' controls: its curve and what it's doing to the sound, then every setting.
+//! The compressor's controls: its curve and what it's doing to the sound, then every setting.
 
 use super::spectrum::{self, Spectrum};
 use super::{Cx, TRACE};
 use crate::dsp::{self, Character, Comp, CompStyle, Fx, FxMeter, Part};
 use crate::graphs::band_fill;
-use crate::ui::{self, Knob, KnobSize};
-use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
+use crate::ui::{self, Slider};
+use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ const CUT: f32 = 24.0;
 const HEARS: f32 = 24.0;
 
 const STYLES: [(CompStyle, &str, &str); 8] = [
-    (CompStyle::Clean, "Clean", "Does exactly what the knobs say and adds nothing of its own. A safe start for talking."),
+    (CompStyle::Clean, "Clean", "Does exactly what the sliders say and adds nothing of its own. A safe start for talking."),
     (CompStyle::Classic, "Classic", "Listens to its own output, so it starts gently and eases off by itself. Forgiving on any voice."),
     (CompStyle::Opto, "Opto", "Goes by average loudness with a wide, soft bend. Lets go quickly at first, then slowly: calm on held notes."),
     (CompStyle::Vocal, "Vocal", "Sets the ratio and the timing by itself: quick on consonants, slow on held notes. Turn the threshold and you're done."),
@@ -77,8 +77,7 @@ struct State {
     /// level in it was started at to lean the curve over.
     grab: f32,
     lean: Option<f32>,
-    /// The side chain's filters are open, and their handle under the mouse: low cut, high cut, bell.
-    open: bool,
+    /// The side chain's handle under the mouse: low cut, high cut, bell.
     handle: Option<usize>,
     spectrum: Spectrum,
 }
@@ -129,7 +128,7 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
             if wide < 520.0 {
                 ui.spacing_mut().button_padding.x = 7.0;
             }
-            ui::seg_choice_tips(ui, &mut c.style, &STYLES);
+            ui::choice_with(ui, &mut c.style, &STYLES, false);
         });
     };
     if wide > 680.0 { ui.horizontal(top).inner } else { top(ui) }
@@ -139,36 +138,32 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
 
     let d = Comp::default();
     let vocal = (c.style == CompStyle::Vocal).then_some(VOCAL);
-    let mut opened = false;
-    super::bays(ui, &[("Amount", 409.0), ("Timing", 377.0), ("Output", 477.0), ("Side chain", 293.0)], |ui, i| {
-        ui.spacing_mut().interact_size.y = 20.0; // switches and buttons no taller than they need
+    ui::columns(ui, &["Amount", "Timing", "Output", "Side chain"], 220.0, |ui, i| {
         match i {
-            0 => row(ui, |ui| {
-                let k = Knob::new("Threshold", &mut c.threshold_db, LO, 0.0, 0.5, d.threshold_db, "dB");
-                knob(ui, None, k.size(KnobSize::Large), "Sound louder than this gets turned down. Lower it until the loud words show an amber cut in the graph.");
-                let k = Knob::new("Ratio", &mut c.ratio, 1.0, 100.0, 0.1, d.ratio, ":1").log();
-                knob(ui, vocal, k.beside(KnobSize::Large), "How firmly it turns down. At 4:1, sound 4 dB over the threshold comes out 1 dB over.");
-                let k = Knob::new("Knee", &mut c.knee_db, 0.0, 40.0, 1.0, d.knee_db, "dB").size(KnobSize::Small);
-                knob(ui, vocal, k.beside(KnobSize::Large), "How gradually it sets in around the threshold. Wide is smoother, 0 is a hard corner. Opto is always 12 dB wider than this.");
-                let k = Knob::new("Range", &mut c.range_db, 0.0, 60.0, 1.0, d.range_db, "dB").size(KnobSize::Small);
-                knob(ui, None, k.beside(KnobSize::Large), "The most it may ever turn down. Set it to a few dB to keep a sudden shout from being squashed.");
-            }),
+            0 => {
+                let k = Slider::new("Threshold", &mut c.threshold_db, LO, 0.0, 0.5, d.threshold_db, "dB");
+                knob(ui, None, k, "Sound louder than this gets turned down. Lower it until the loud words show an amber cut in the graph.");
+                let k = Slider::new("Ratio", &mut c.ratio, 1.0, 100.0, 0.1, d.ratio, ":1").log();
+                knob(ui, vocal, k, "How firmly it turns down. At 4:1, sound 4 dB over the threshold comes out 1 dB over.");
+                let k = Slider::new("Knee", &mut c.knee_db, 0.0, 40.0, 1.0, d.knee_db, "dB");
+                knob(ui, vocal, k, "How gradually it sets in around the threshold. Wide is smoother, 0 is a hard corner. Opto is always 12 dB wider than this.");
+                let k = Slider::new("Range", &mut c.range_db, 0.0, 60.0, 1.0, d.range_db, "dB");
+                knob(ui, None, k, "The most it may ever turn down. Set it to a few dB to keep a sudden shout from being squashed.");
+            }
             1 => {
-                row(ui, |ui| {
-                    let places = if c.attack_ms < 1.0 { 2 } else if c.attack_ms < 9.95 { 1 } else { 0 };
-                    let k = Knob::new("Attack", &mut c.attack_ms, 0.05, 250.0, 0.1, d.attack_ms, "ms").log().decimals(places);
-                    knob(ui, vocal, k.size(KnobSize::Small), "How fast it turns down. Slower lets the start of words through and sounds livelier, faster catches peaks.");
-                    let k = Knob::new("Release", &mut c.release_ms, 5.0, 2500.0, 1.0, d.release_ms, "ms").log().decimals(0);
-                    knob(ui, vocal, k.size(KnobSize::Small), "How fast it comes back up. Too fast flutters and brings up breaths, too slow keeps the next word quiet.");
-                    let k = Knob::new("Hold", &mut c.hold_ms, 0.0, 500.0, 5.0, d.hold_ms, "ms");
-                    knob(ui, None, k.size(KnobSize::Small), "Waits this long before it lets go. Stops the level from wobbling on low notes with a fast release.");
-                    let k = Knob::new("Lookahead", &mut c.lookahead_ms, 0.0, dsp::LOOKAHEAD_MAX_MS, 0.1, d.lookahead_ms, "ms");
-                    knob(ui, None, k.size(KnobSize::Small), "Hears peaks this much early, so a fast attack is down before they arrive. Delays your voice by as much.");
-                });
+                let places = if c.attack_ms < 1.0 { 2 } else if c.attack_ms < 9.95 { 1 } else { 0 };
+                let k = Slider::new("Attack", &mut c.attack_ms, 0.05, 250.0, 0.1, d.attack_ms, "ms").log().decimals(places);
+                knob(ui, vocal, k, "How fast it turns down. Slower lets the start of words through and sounds livelier, faster catches peaks.");
+                let k = Slider::new("Release", &mut c.release_ms, 5.0, 2500.0, 1.0, d.release_ms, "ms").log().decimals(0);
+                knob(ui, vocal, k, "How fast it comes back up. Too fast flutters and brings up breaths, too slow keeps the next word quiet.");
+                let k = Slider::new("Hold", &mut c.hold_ms, 0.0, 500.0, 5.0, d.hold_ms, "ms");
+                knob(ui, None, k, "Waits this long before it lets go. Stops the level from wobbling on low notes with a fast release.");
+                let k = Slider::new("Lookahead", &mut c.lookahead_ms, 0.0, dsp::LOOKAHEAD_MAX_MS, 0.1, d.lookahead_ms, "ms");
+                knob(ui, None, k, "Hears peaks this much early, so a fast attack is down before they arrive. Delays your voice by as much.");
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(vocal.is_none(), |ui| {
-                        super::switch(ui, &mut c.auto_release, "Auto release")
-                            .on_hover_text("Lets go quickly after a single peak and slowly after long loud parts. The release knob still sets the pace.")
+                        ui::check(ui, &mut c.auto_release, "Auto release")
+                            .on_hover_text("Lets go quickly after a single peak and slowly after long loud parts. Release still sets the pace.")
                             .on_disabled_hover_text(VOCAL);
                     });
                     let ms = Fx::Comp(*c).latency_ms();
@@ -177,55 +172,40 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
                     }
                 });
             }
-            2 => row(ui, |ui| {
-                let k = Knob::new("Lift", &mut c.lift_db, 0.0, 24.0, 0.5, d.lift_db, "dB").size(KnobSize::Small);
+            2 => {
+                let k = Slider::new("Lift", &mut c.lift_db, 0.0, 24.0, 0.5, d.lift_db, "dB");
                 knob(ui, None, k, "Turns up quiet words that stay under the threshold, by up to this much. Room noise below about −60 dB is left alone.");
-                let k = Knob::new("Makeup", &mut c.makeup_db, -12.0, 24.0, 0.5, d.makeup_db, "dB").size(KnobSize::Small);
+                let k = Slider::new("Makeup", &mut c.makeup_db, -12.0, 24.0, 0.5, d.makeup_db, "dB");
                 knob(ui, None, k, "Turns the result up again, to make up for what it took off.");
-                let k = Knob::new("Mix", &mut c.mix, 0.0, 1.0, 0.01, d.mix, "%").percent().size(KnobSize::Small);
+                let k = Slider::new("Mix", &mut c.mix, 0.0, 1.0, 0.01, d.mix, "%").percent();
                 knob(ui, None, k, "How much of the compressed sound replaces the original. Half and half keeps it lively while the quiet parts fill in (parallel compression).");
-                column(ui, 182.0, |ui| {
-                    ui::seg_choice_tips(ui, &mut c.character, &CHARACTERS);
-                    ui.horizontal(|ui| {
-                        super::switch(ui, &mut c.auto_gain, "Auto gain").on_hover_text("Makes up for the usual cut at these settings by itself. The makeup knob comes on top.");
-                        let p = ui::pal(ui);
-                        let color = if c.auto_gain { p.accent } else { p.text2.gamma_multiply(0.6) };
-                        ui.label(RichText::new(format!("{} dB", signed(st.auto_db))).size(12.0).color(color))
-                            .on_hover_text(if c.auto_gain { "The gain it adds now" } else { "The gain it would add" });
-                    });
-                    cx.listen_button(ui, "Hear what's cut", Part::Removed);
+                ui::choice_with(ui, &mut c.character, &CHARACTERS, false);
+                ui.horizontal(|ui| {
+                    ui::check(ui, &mut c.auto_gain, "Auto gain").on_hover_text("Makes up for the usual cut at these settings by itself. Makeup comes on top.");
+                    let p = ui::pal(ui);
+                    let color = if c.auto_gain { p.accent } else { p.text2.gamma_multiply(0.6) };
+                    ui.label(RichText::new(format!("{} dB", signed(st.auto_db))).size(12.0).color(color))
+                        .on_hover_text(if c.auto_gain { "The gain it adds now" } else { "The gain it would add" });
                 });
-            }),
-            _ => row(ui, |ui| {
+                cx.listen_button(ui, "Hear what's cut", Part::Removed);
+            }
+            _ => {
                 // What the engine uses, whatever the setting says.
                 let least = if matches!(c.style, CompStyle::Opto | CompStyle::Bus) { 0.5 } else { 0.0 };
                 let mut rms = c.rms.max(least);
-                let k = Knob::new("Average", &mut rms, least, 1.0, 0.01, least, "%").percent().size(KnobSize::Small);
+                let k = Slider::new("Average", &mut rms, least, 1.0, 0.01, least, "%").percent();
                 knob(ui, None, k, "0% goes by peaks, 100% by average loudness (RMS), which is closer to how loud it sounds. Opto and Bus use at least 50%.");
                 if rms != c.rms.max(least) {
                     c.rms = rms;
                 }
-                column(ui, 176.0, |ui| {
-                    let arrow = if st.open { ui::icon::CHEVRON_DOWN } else { ui::icon::CHEVRON_RIGHT };
-                    let tip = "Choose what it reacts to: less of the lows or highs, or more of one range. The sound itself isn't filtered.";
-                    if ui::icon_button(ui, true, arrow, "Filters").on_hover_text(tip).clicked() {
-                        st.open = !st.open;
-                        opened = st.open;
-                    }
-                    let (text, used) = filters(c);
-                    let p = ui::pal(ui);
-                    ui.label(RichText::new(text).size(12.0).color(if used { p.accent } else { p.text2 }));
-                    cx.listen_button(ui, "Hear what it goes by", Part::Detector);
-                });
-            }),
+                let (text, used) = filters(c);
+                let p = ui::pal(ui);
+                ui.label(RichText::new(text).size(12.0).color(if used { p.accent } else { p.text2 }));
+                cx.listen_button(ui, "Hear what it goes by", Part::Detector);
+            }
         }
     });
-    if st.open {
-        let at = side_chain(ui, c, cx, st);
-        if opened {
-            ui.scroll_to_rect(at, None);
-        }
-    }
+    ui::more(ui, "Filters", "What it reacts to: less of the lows or highs, or more of one range", |ui| side_chain(ui, c, cx, st));
 
     // As sanitize() has it: the cuts never cross. Only after a change by hand.
     if *c != was {
@@ -248,26 +228,9 @@ fn filters(c: &Comp) -> (String, bool) {
     (text, lo || hi || c.sc_bell_db != 0.0)
 }
 
-/// super::knobs, closer together so more fit in a row, and level at the top.
-fn row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(7.0, 10.0);
-        add(ui);
-    });
-}
-
-fn column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        add(ui);
-    });
-}
-
-/// One of a row of knobs. With `off` it's greyed and says why.
-fn knob(ui: &mut egui::Ui, off: Option<&str>, k: Knob, tip: &str) {
-    column(ui, k.size.col_width(), |ui| {
-        ui.add_enabled_ui(off.is_none(), |ui| k.show(ui).on_hover_text(tip).on_disabled_hover_text(off.unwrap_or_default()));
-    });
+/// One slider. With `off` it's greyed and says why.
+fn knob(ui: &mut egui::Ui, off: Option<&str>, k: Slider, tip: &str) {
+    ui.add_enabled_ui(off.is_none(), |ui| k.show(ui).on_hover_text(tip).on_disabled_hover_text(off.unwrap_or_default()));
 }
 
 fn quick_start(ui: &mut egui::Ui, c: &mut Comp, own: &mut Vec<Comp>) {
@@ -380,9 +343,9 @@ fn y_of(r: Rect, db: f32) -> f32 {
 
 /// A small word on a graph, on a scrap of background to stay readable over the sound.
 fn small(painter: &Painter, p: &ui::Palette, at: Pos2, align: Align2, text: impl ToString, color: Color32) {
-    let words = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.0), color);
+    let words = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.0), color);
     let r = align.anchor_size(at, words.size());
-    painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 2.0, p.bg.gamma_multiply(0.8));
+    painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 2.0, p.graph.gamma_multiply(0.8));
     painter.galley(r.min, words, color);
 }
 
@@ -392,7 +355,7 @@ fn dashes(a: Pos2, b: Pos2, hot: bool, color: Color32) -> Vec<Shape> {
 }
 
 fn dot(painter: &Painter, p: &ui::Palette, at: Pos2, hot: bool, color: Color32) {
-    painter.circle(at, if hot { 7.0 } else { 5.0 }, color, Stroke::new(1.5, p.bg));
+    painter.circle(at, if hot { 7.0 } else { 5.0 }, color, Stroke::new(1.5, p.graph));
 }
 
 /// `hot`: what the mouse can move, the threshold or (with a level) the curve above it.
@@ -401,32 +364,32 @@ fn curve_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, now: Option<(f32, f
     let painter = ui.painter_at(r);
     let x = |db: f32| r.left() + r.width() * ((db - LO) / -LO).clamp(0.0, 1.0);
     let on_curve = |db: f32| Pos2::new(x(db), y_of(r, dsp::comp_curve_db(c, db)));
-    painter.rect_filled(r, 6.0, p.bg);
+    painter.rect_filled(r, 6.0, p.graph);
     let knee = 0.5 * dsp::comp_knee_db(c);
     painter.rect_filled(Rect::from_x_y_ranges(x(c.threshold_db - knee)..=x(c.threshold_db + knee), r.y_range()), 0.0, p.warn.gamma_multiply(0.1));
     for db in [-48.0, -36.0, -24.0, -12.0] {
         painter.vline(x(db), r.y_range(), Stroke::new(1.0, p.divider));
         painter.hline(r.x_range(), y_of(r, db), Stroke::new(1.0, p.divider));
     }
-    painter.extend(Shape::dashed_line(&[r.left_bottom(), r.right_top()], Stroke::new(1.0, p.seg), 3.0, 3.0));
+    painter.extend(Shape::dashed_line(&[r.left_bottom(), r.right_top()], Stroke::new(1.0, p.track), 3.0, 3.0));
     let thr = x(c.threshold_db);
     painter.extend(dashes(Pos2::new(thr, r.top()), Pos2::new(thr, r.bottom()), hot == Some(None), p.warn));
     for db in [-48.0, -36.0, -24.0, -12.0] {
-        small(&painter, &p, Pos2::new(x(db), r.bottom() - 2.0), Align2::CENTER_BOTTOM, signed0(db), p.text2);
+        small(&painter, p, Pos2::new(x(db), r.bottom() - 2.0), Align2::CENTER_BOTTOM, signed0(db), p.text2);
         if db > -48.0 {
-            small(&painter, &p, Pos2::new(r.left() + 5.0, y_of(r, db)), Align2::LEFT_CENTER, signed0(db), p.text2);
+            small(&painter, p, Pos2::new(r.left() + 5.0, y_of(r, db)), Align2::LEFT_CENTER, signed0(db), p.text2);
         }
     }
-    small(&painter, &p, r.right_bottom() - Vec2::new(5.0, 2.0), Align2::RIGHT_BOTTOM, "in", p.text2);
-    small(&painter, &p, r.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "out", p.text2);
+    small(&painter, p, r.right_bottom() - Vec2::new(5.0, 2.0), Align2::RIGHT_BOTTOM, "in", p.text2);
+    small(&painter, p, r.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "out", p.text2);
     let line: Vec<Pos2> = st.curve.iter().enumerate().map(|(i, out)| Pos2::new(x(LO + 0.5 * i as f32), y_of(r, *out))).collect();
     if hot.flatten().is_some() {
         painter.add(Shape::line(line.iter().copied().filter(|p| p.x >= thr).collect(), Stroke::new(6.0, p.accent.gamma_multiply(0.4))));
     }
     painter.add(Shape::line(line, Stroke::new(2.5, p.accent)));
-    dot(&painter, &p, on_curve(c.threshold_db), hot == Some(None), p.warn);
+    dot(&painter, p, on_curve(c.threshold_db), hot == Some(None), p.warn);
     if let Some((level, out)) = now {
-        dot(&painter, &p, Pos2::new(x(level), y_of(r, out)), false, p.accent);
+        dot(&painter, p, Pos2::new(x(level), y_of(r, out)), false, p.accent);
     }
     // What a drag here changes.
     let (at, text) = match hot {
@@ -437,7 +400,7 @@ fn curve_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, now: Option<(f32, f
     if hot.is_some() {
         let left = at.x > r.center().x;
         let (dx, align) = if left { (-10.0, Align2::RIGHT_BOTTOM) } else { (10.0, Align2::LEFT_BOTTOM) };
-        small(&painter, &p, Pos2::new(at.x + dx, (at.y - 8.0).max(r.top() + 16.0)), align, text, p.text);
+        small(&painter, p, Pos2::new(at.x + dx, (at.y - 8.0).max(r.top() + 16.0)), align, text, p.text);
     }
     painter.rect_stroke(r, 6.0, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
 }
@@ -446,7 +409,7 @@ fn curve_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, now: Option<(f32, f
 fn past_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, change: f32, hot: bool, on: bool) {
     let p = ui::pal(ui);
     let painter = ui.painter_at(r);
-    painter.rect_filled(r, 6.0, p.bg);
+    painter.rect_filled(r, 6.0, p.graph);
     for db in [-48.0, -36.0, -24.0, -12.0] {
         painter.hline(r.x_range(), y_of(r, db), Stroke::new(1.0, p.divider));
     }
@@ -460,7 +423,7 @@ fn past_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, change: f32, hot: bo
             painter.add(Shape::line(st.past.iter().map(|&(t, i, g, o)| Pos2::new(x(t), y(i, g, o))).collect(), Stroke::new(1.5, color)));
         };
         fill(r.bottom(), &|_, _, o| y_of(r, o), p.accent.gamma_multiply(0.2));
-        fill(r.bottom(), &|i, _, _| y_of(r, i), p.seg.gamma_multiply(0.5));
+        fill(r.bottom(), &|i, _, _| y_of(r, i), p.track.gamma_multiply(0.5));
         line(&|_, _, o| y_of(r, o), p.accent);
         fill(r.top(), &|_, g, _| hang(-g), p.warn.gamma_multiply(0.12));
         line(&|_, g, _| hang(-g), p.warn);
@@ -471,10 +434,10 @@ fn past_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, change: f32, hot: bo
     let thr = y_of(r, c.threshold_db);
     painter.extend(dashes(Pos2::new(r.left(), thr), Pos2::new(r.right(), thr), hot, p.warn));
     for db in [-48.0, -36.0, -24.0, -12.0] {
-        small(&painter, &p, Pos2::new(r.right() - 5.0, y_of(r, db)), Align2::RIGHT_CENTER, signed0(db), p.text2);
+        small(&painter, p, Pos2::new(r.right() - 5.0, y_of(r, db)), Align2::RIGHT_CENTER, signed0(db), p.text2);
     }
     for db in [6.0, 12.0, 18.0] {
-        small(&painter, &p, Pos2::new(r.left() + 5.0, hang(db)), Align2::LEFT_CENTER, signed0(-db), p.warn);
+        small(&painter, p, Pos2::new(r.left() + 5.0, hang(db)), Align2::LEFT_CENTER, signed0(-db), p.warn);
     }
 
     let text = if on {
@@ -485,7 +448,7 @@ fn past_graph(ui: &egui::Ui, r: Rect, c: &Comp, st: &State, change: f32, hot: bo
     };
     let text = painter.layout_no_wrap(text, ui::semibold(12.0), p.text);
     let chip = Rect::from_min_size(r.left_bottom() + Vec2::new(5.0, -5.0 - 20.0), text.size() + Vec2::new(12.0, 4.0));
-    painter.rect_filled(chip, 4.0, p.bg.gamma_multiply(0.85));
+    painter.rect_filled(chip, 4.0, p.graph.gamma_multiply(0.85));
     painter.galley(chip.min + Vec2::new(6.0, 2.0), text, p.text);
     painter.rect_stroke(r, 6.0, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
 }
@@ -500,27 +463,21 @@ fn signed(db: f32) -> String {
     format!("{sign}{:.1}", db.abs())
 }
 
-/// The side chain's filters over the live spectrum, and their knobs. Where they are on screen.
-fn side_chain(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx, st: &mut State) -> Rect {
+/// The side chain's filters over the live spectrum, and their sliders.
+fn side_chain(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx, st: &mut State) {
     let d = Comp::default();
-    let top = ui.cursor().min;
-    ui::faceplate_bay(ui, "What it goes by", |ui| {
         hears_graph(ui, c, cx, st);
         ui.add_space(6.0);
-        row(ui, |ui| {
-            let lo = Knob::new("Low cut", &mut c.sc_lo_hz, 20.0, 2000.0, 1.0, d.sc_lo_hz, "Hz").log().size(KnobSize::Small);
-            knob(ui, None, lo, "Ignores what's below this, so pops and low notes don't turn the whole voice down. The sound itself isn't filtered.");
-            let hi = Knob::new("High cut", &mut c.sc_hi_hz, 1000.0, 20_000.0, 1.0, d.sc_hi_hz, "Hz").log().size(KnobSize::Small);
-            knob(ui, None, hi, "Ignores what's above this, so S sounds and hiss don't set it off.");
-            let hz = Knob::new("Bell", &mut c.sc_bell_hz, 20.0, 20_000.0, 1.0, d.sc_bell_hz, "Hz").log().size(KnobSize::Small);
-            knob(ui, None, hz, "The middle of the range that counts more or less.");
-            let db = Knob::new("Bell gain", &mut c.sc_bell_db, -HEARS, HEARS, 0.5, d.sc_bell_db, "dB").size(KnobSize::Small);
-            knob(ui, None, db, "Up reacts more to that range, for example a harsh 3 kHz. Down reacts less. 0 is off.");
-            let q = Knob::new("Bell width", &mut c.sc_bell_q, 0.1, 18.0, 0.1, d.sc_bell_q, "Q").log().size(KnobSize::Small);
-            knob(ui, None, q, "How narrow the bell is: a higher Q is narrower.");
-        });
-    });
-    Rect::from_min_max(top, Pos2::new(ui.max_rect().right(), ui.cursor().top()))
+        let lo = Slider::new("Low cut", &mut c.sc_lo_hz, 20.0, 2000.0, 1.0, d.sc_lo_hz, "Hz").log();
+        knob(ui, None, lo, "Ignores what's below this, so pops and low notes don't turn the whole voice down. The sound itself isn't filtered.");
+        let hi = Slider::new("High cut", &mut c.sc_hi_hz, 1000.0, 20_000.0, 1.0, d.sc_hi_hz, "Hz").log();
+        knob(ui, None, hi, "Ignores what's above this, so S sounds and hiss don't set it off.");
+        let hz = Slider::new("Bell", &mut c.sc_bell_hz, 20.0, 20_000.0, 1.0, d.sc_bell_hz, "Hz").log();
+        knob(ui, None, hz, "The middle of the range that counts more or less.");
+        let db = Slider::new("Bell gain", &mut c.sc_bell_db, -HEARS, HEARS, 0.5, d.sc_bell_db, "dB");
+        knob(ui, None, db, "Up reacts more to that range, for example a harsh 3 kHz. Down reacts less. 0 is off.");
+        let q = Slider::new("Bell width", &mut c.sc_bell_q, 0.1, 18.0, 0.1, d.sc_bell_q, "Q").log();
+        knob(ui, None, q, "How narrow the bell is: a higher Q is narrower.");
 }
 
 fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
@@ -586,7 +543,7 @@ fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
 
     let p = ui::pal(ui);
     let painter = ui.painter_at(r);
-    painter.rect_filled(r, 6.0, p.bg);
+    painter.rect_filled(r, 6.0, p.graph);
     const TICKS: [(f32, &str); 8] = [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1e3, "1k"), (2e3, "2k"), (5e3, "5k"), (1e4, "10k")];
     for (hz, _) in TICKS {
         painter.vline(x(hz), r.y_range(), Stroke::new(1.0, p.divider));
@@ -601,21 +558,21 @@ fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
             let level = |i: usize| r.bottom() - r.height() * ((before[i] + extra(i) + 90.0) / 90.0).clamp(0.0, 1.0);
             (0..spectrum::POINTS).step_by(2).map(|i| (Pos2::new(x(spectrum::freq(i)), level(i)), Pos2::new(x(spectrum::freq(i)), r.bottom()))).collect::<Vec<_>>()
         };
-        painter.add(band_fill(points(&|_| 0.0).into_iter(), p.seg.gamma_multiply(0.6)));
+        painter.add(band_fill(points(&|_| 0.0).into_iter(), p.track.gamma_multiply(0.6)));
         painter.add(band_fill(points(&|i| st.hears[i]).into_iter(), p.accent.gamma_multiply(0.25)));
     }
     for (hz, label) in TICKS {
-        small(&painter, &p, Pos2::new(x(hz), r.bottom() - 2.0), Align2::CENTER_BOTTOM, label, p.text2);
+        small(&painter, p, Pos2::new(x(hz), r.bottom() - 2.0), Align2::CENTER_BOTTOM, label, p.text2);
     }
     for (db, label) in [(-12.0, "−12"), (12.0, "+12")] {
-        small(&painter, &p, Pos2::new(r.left() + 5.0, y(db)), Align2::LEFT_CENTER, label, p.text2);
+        small(&painter, p, Pos2::new(r.left() + 5.0, y(db)), Align2::LEFT_CENTER, label, p.text2);
     }
     // Not held inside, as y() does: a steep cut runs out of the picture.
     let line = st.hears.iter().enumerate().step_by(3).map(|(i, db)| Pos2::new(x(spectrum::freq(i)), r.center().y - inner.height() * 0.5 * db / HEARS)).collect();
     painter.add(Shape::line(line, Stroke::new(2.0, p.accent)));
     for (i, at) in at.into_iter().enumerate() {
         let hot = st.handle == Some(i);
-        dot(&painter, &p, at, hot, if i == 2 { p.warn } else { p.accent });
+        dot(&painter, p, at, hot, if i == 2 { p.warn } else { p.accent });
         if hot {
             let text = match i {
                 0 => format!("low cut {}", hz(c.sc_lo_hz)),
@@ -624,7 +581,7 @@ fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
             };
             let right = at.x > r.center().x;
             let (dx, align) = if right { (-12.0, Align2::RIGHT_BOTTOM) } else { (12.0, Align2::LEFT_BOTTOM) };
-            small(&painter, &p, Pos2::new(at.x + dx, (at.y - 6.0).max(r.top() + 16.0)), align, text, p.text);
+            small(&painter, p, Pos2::new(at.x + dx, (at.y - 6.0).max(r.top() + 16.0)), align, text, p.text);
         }
     }
     painter.rect_stroke(r, 6.0, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
@@ -648,7 +605,7 @@ fn spot(_: &egui::Ui, _: &str, _: Rect) {}
 mod tests {
     use super::{Id, Pos2, Rect};
     use crate::dsp::{self, Character, Comp, CompStyle, Fx, Listen, Part, Slot};
-    use crate::{Saved, shot::Shot};
+    use crate::{Page, Saved, shot::Shot};
 
     /// Everything set to something.
     const LOADED: Comp = Comp {
@@ -681,6 +638,7 @@ mod tests {
         saved.params.rack = Default::default();
         saved.params.rack[0] = Some(Slot { id: 1, on: true, fx: Fx::Comp(c) });
         let mut s = Shot::new(saved, dsp::tests::read_wav("tests/fixtures/pink.wav"), size, true);
+        s.app.goto(Page::Fx(1));
         s.run(0.5, vec![]);
         s
     }
@@ -704,7 +662,7 @@ mod tests {
 
     /// Where a text is, scrolling down to it from beside the graphs.
     fn see(s: &mut Shot, text: &str) -> Rect {
-        let from = Pos2::new(spot(s, "curve").left() - 6.0, s.ctx.content_rect().center().y + 60.0);
+        let from = Pos2::new(s.page().right() - 14.0, s.page().center().y);
         for _ in 0..40 {
             if let Some(r) = s.find(text) {
                 return r;
@@ -898,7 +856,8 @@ mod tests {
         let params = ron::from_str(&std::fs::read_to_string(var("MC_SET")).unwrap()).unwrap();
         let clip = dsp::tests::read_wav(&var("MC_WAV"));
         let mut s = Shot::new(Saved { params, ..Default::default() }, clip, [1320, 820], true);
-        s.app.sel_effect = 4;
+        let id = s.app.saved.params.rack[4].expect("its fifth effect is the compressor").id;
+        s.app.goto(Page::Fx(id));
         for what in ["closed", "open"] {
             s.run(2.0, vec![]);
             s.ms.clear();

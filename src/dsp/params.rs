@@ -452,11 +452,11 @@ impl FxKind {
 
     pub fn title(self) -> &'static str {
         match self {
-            FxKind::Eq => "Tone",
+            FxKind::Eq => "EQ",
             FxKind::Air => "Air",
-            FxKind::Deess => "Soften S sounds",
+            FxKind::Deess => "De-esser",
             FxKind::Warmth => "Warmth",
-            FxKind::Comp => "Tame loud parts",
+            FxKind::Comp => "Compressor",
             FxKind::Plugin => "Plugin",
         }
     }

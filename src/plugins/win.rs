@@ -1268,7 +1268,7 @@ impl Loaded {
                         wm::SWP_NOMOVE | wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
                     );
                 }
-                crate::ui::title_bar(e.hwnd as isize, dark);
+                crate::ui::setup_window(e.hwnd as isize, dark);
             }
             unsafe {
                 wm::ShowWindow(e.hwnd, wm::SW_SHOW);
@@ -1278,7 +1278,7 @@ impl Loaded {
         }
         match self.new_editor(dpi) {
             Ok(e) => {
-                crate::ui::title_bar(e.hwnd as isize, dark);
+                crate::ui::setup_window(e.hwnd as isize, dark);
                 unsafe {
                     wm::ShowWindow(e.hwnd, wm::SW_SHOW);
                     wm::SetForegroundWindow(e.hwnd);
@@ -1295,7 +1295,7 @@ impl Loaded {
         if self.editor.is_none() {
             match self.new_editor(dpi) {
                 Ok(e) => {
-                    crate::ui::title_bar(e.hwnd as isize, dark);
+                    crate::ui::setup_window(e.hwnd as isize, dark);
                     self.editor = Some(e);
                     self.editor_error = None;
                 }
