@@ -10,13 +10,14 @@ mod graphs;
 mod install;
 mod logfile;
 mod os;
+mod panels;
 mod plugins;
 mod smart;
 mod ui;
 mod update;
 
 use audio::{Devices, Engine, Shared};
-use dsp::{Band, BandKind, Denoiser, Fx, FxKind, Kind, Meters, NoiseProfile, Params, Profiles, SPEC_BINS, SPEC_LO, SPEC_SPAN};
+use dsp::{Band, BandKind, Denoiser, Fx, FxKind, FxMeter, Kind, Listen, Meters, NoiseProfile, Params, Profiles, SPEC_BINS, SPEC_LO, SPEC_SPAN};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Stroke, ViewportCommand};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -651,7 +652,9 @@ struct App {
     outputs: Vec<String>,
     status: String,
     glitches: (u32, String),
-    eq_ui: graphs::EqEditor,
+    eq_ui: panels::EqEditor,
+    /// The open step's moving graph.
+    trace: panels::Trace,
     learn_msg: String,
     meters: Meters,
     last_frames: u64,
@@ -680,6 +683,11 @@ struct App {
     /// A/B: the stage being held off this frame, and the one the audio got (and the button shows).
     ab_hold: Option<Stage>,
     ab_shown: Option<Stage>,
+    /// The same for a button that plays one part of an effect by itself.
+    listen_hold: Listen,
+    listen_shown: Listen,
+    /// Slot::id of the open effect, for the meters only its panel shows.
+    fx_shown: u32,
     /// The window drew last frame, so the display-only spectra are worth computing.
     viz: bool,
     /// Device delays in microseconds: mic capture, Discord output.
@@ -862,6 +870,7 @@ impl App {
             status: String::new(),
             glitches: (0, String::new()),
             eq_ui: Default::default(),
+            trace: Default::default(),
             learn_msg: String::new(),
             meters: Meters::default(),
             last_frames: 0,
@@ -887,6 +896,9 @@ impl App {
             preset_name: String::new(),
             ab_hold: None,
             ab_shown: None,
+            listen_hold: Listen::Off,
+            listen_shown: Listen::Off,
+            fx_shown: 0,
             viz: false,
             latency_us: (0, 0),
             agc_hist: graphs::History::new(0.0, 100),                    // 30 s
@@ -1147,7 +1159,8 @@ impl App {
         let mut sh = self.shared.lock().unwrap();
         let mut want = self.saved.params.clone();
         want.bypass |= self.bypass_hold;
-        if let Some(s) = self.ab_shown {
+        // Only while the window draws: hidden with a button held, nothing would let go of it.
+        if let Some(s) = self.ab_shown.filter(|_| self.viz) {
             s.turn_off(&mut want);
         }
         if self.calib.is_some() {
@@ -1165,7 +1178,9 @@ impl App {
             sh.params_ver += 1;
         }
         sh.viz = self.viz || self.calib.is_some();
-        sh.mute_sent = self.calib.is_some() || self.mute_output;
+        sh.listen = if self.viz { self.listen_shown } else { Listen::Off };
+        sh.watch = self.fx_shown;
+        sh.mute_sent = self.calib.is_some() || self.mute_output || sh.listen != Listen::Off;
         self.latency_us = (sh.latency.capture_us.load(Ordering::Relaxed), sh.latency.output_us.load(Ordering::Relaxed));
         // Dropped here, on the GUI thread: the audio thread never frees anything.
         (sh.old_profiles, sh.discarded, sh.old_plugins) = (None, None, None);
@@ -1728,6 +1743,8 @@ impl eframe::App for App {
 
         // Whatever was held down last frame is what the audio hears now; buttons re-arm it.
         self.ab_shown = self.ab_hold.take();
+        self.listen_shown = std::mem::take(&mut self.listen_hold);
+        self.fx_shown = 0;
         self.handle_shortcuts(&ctx);
 
         if self.update_prompt {
@@ -3113,17 +3130,6 @@ impl App {
     fn protect_tab(&mut self, ui: &mut egui::Ui, m: &Meters) {
         let p = ui::pal(ui);
         let limiting = m.lim_db > 0.1;
-        let ceil = self.saved.params.limiter.ceiling_db;
-        let peak_txt = if m.out_db <= -59.0 {
-            "−∞ dB".into()
-        } else {
-            format!("{:.1} dB", m.out_db).replace('-', "−")
-        };
-        let lim_txt = if limiting {
-            format!("−{:.1} dB", m.lim_db)
-        } else {
-            "Idle".into()
-        };
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Protect").font(ui::semibold(20.0)).color(p.accent));
@@ -3132,51 +3138,29 @@ impl App {
         });
         ui.add_space(4.0);
 
+        self.trace.push(u32::MAX - 2, m.frames, m.out_db + m.lim_db, -m.lim_db);
+        let mut cx = panels::Cx {
+            m,
+            fx: FxMeter::default(),
+            id: 0,
+            on: true,
+            trace: &self.trace,
+            can_hear: self.saved.devices.monitor.is_some(),
+            heard: self.listen_shown,
+            listen: &mut self.listen_hold,
+        };
         ui::accent_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Clip guard").font(ui::semibold(20.0)).color(p.accent));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if limiting {
-                        ui::pill(ui, &format!("Limiting {lim_txt}"), p.warn, p.on_warn);
+                        ui::pill(ui, &format!("Limiting −{:.1} dB", m.lim_db), p.warn, p.on_warn);
                     } else {
                         ui::pill(ui, "Always on · Idle", p.accent, p.on_accent);
                     }
                 });
             });
-            ui.label(
-                RichText::new("Brickwall limiter fixed at −0.26 dBFS. Catches sudden peaks so nothing you send can ever clip.")
-                    .color(p.text_mu),
-            );
-            ui.add_space(10.0);
-
-            ui::faceplate_bay(ui, "LIVE CEILING & REDUCTION", |ui| {
-                let col = if limiting { p.warn } else { p.accent };
-                graphs::meter_row(ui, "Output peak", m.out_db, -60.0, 0.0, Some(ceil), col, &peak_txt);
-                graphs::meter_row(ui, "Gain reduction", m.lim_db, 0.0, 12.0, None, p.warn, &lim_txt);
-            });
-            ui.add_space(8.0);
-
-            ui::faceplate_bay(ui, "HARDWARE SPEC", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(20.0, 8.0);
-                    for (k, v, hi) in [
-                        ("CEILING", format!("{ceil:.2} dBFS").replace('-', "−"), false),
-                        ("STATUS", if limiting { "Catching peaks".into() } else { "Clear".into() }, limiting),
-                        ("MODE", "Always on (even in bypass)".into(), false),
-                    ] {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(k).size(11.0).color(p.text2));
-                            ui.label(RichText::new(v).font(ui::semibold(13.0)).color(if hi { p.warn } else { p.text }));
-                        });
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("No controls here — it looks after itself. If it works on every word, turn Loudness down in the top strip or Output tab.")
-                    .small()
-                    .color(p.text2),
-            );
+            panels::limiter(ui, &mut self.saved.params.limiter, &mut cx);
         });
     }
 
@@ -3465,15 +3449,8 @@ impl App {
                         let can_hear = self.saved.devices.monitor.is_some();
                         let held = self.ab_shown == Some(st);
                         let label = if held { "Off while held" } else { "Hold to compare" };
-                        let btn = egui::Button::new(
-                            RichText::new(label).color(if held { p.on_warn } else { p.text }),
-                        )
-                        .fill(if held { p.warn } else { p.control })
-                        .corner_radius(4);
-                        let resp = ui
-                            .add_enabled(can_hear, btn)
+                        let resp = ui::hold_button(ui, can_hear, held, label)
                             .on_disabled_hover_text("Turn on Hear myself in the top strip to compare");
-                        ui::focus_ring(ui, &resp, 4.0);
                         if resp.is_pointer_button_down_on() {
                             self.ab_hold = Some(st);
                         }
@@ -3509,10 +3486,29 @@ impl App {
     /// Unique analog hardware faceplate for each Clean up and Effects step.
     fn effect_faceplate(&mut self, ui: &mut egui::Ui, node: Node, m: &Meters) {
         let p = ui::pal(ui);
-        let snap = self.saved.params.clone();
-        let (agc_hist, pitch_hist, eq_ui) = (&self.agc_hist, &self.pitch_hist, &mut self.eq_ui);
+        // What this step hears and does, for its moving graph (the number tells the steps apart).
+        let (id, on, fx) = match node {
+            Node::Fx(i) => self.saved.params.rack[i].map_or((0, false, FxMeter::default()), |s| (s.id, s.on, m.fx[i])),
+            _ => (0, true, FxMeter::default()),
+        };
+        match node {
+            Node::Gate => self.trace.push(u32::MAX, m.frames, m.gate_level_db, m.gate_gain_db),
+            Node::Level => self.trace.push(u32::MAX - 1, m.frames, m.gate_level_db + m.gate_gain_db, m.agc_db),
+            Node::Fx(_) => self.trace.push(id, m.frames, fx.level_db, fx.change_db),
+            _ => {}
+        }
+        self.fx_shown = id;
+        let mut cx = panels::Cx {
+            m,
+            fx,
+            id,
+            on,
+            trace: &self.trace,
+            can_hear: self.saved.devices.monitor.is_some(),
+            heard: self.listen_shown,
+            listen: &mut self.listen_hold,
+        };
         let (d, outputs) = (&mut self.saved.devices, &self.outputs);
-        let deep_state = (self.deep_ready, self.deep_error.clone());
         let pr = &mut self.saved.params;
         let (host, entries, owner) = (&mut self.plugins, &mut self.saved.plugins, self.hwnd);
         let mut refresh = false;
@@ -3571,254 +3567,15 @@ impl App {
             }
 
             Node::Noise => {
-                ui.label(RichText::new("Removes fans, keyboard clicks, and room noise while preserving voice.").color(p.text_mu));
-                ui.add_space(6.0);
-                graphs::denoise_view(ui, m);
-                ui.add_space(10.0);
-
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let half = ((ui.available_width() - 12.0) * 0.56).max(210.0);
-                    let rest = (ui.available_width() - 12.0 - half).max(180.0);
-
-                    ui.allocate_ui_with_layout(egui::vec2(half, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                        ui.set_width(half);
-                        ui::faceplate_bay(ui, "SUPPRESSION", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 14.0;
-                                ui::Knob::new("Strength", &mut pr.denoise_strength, 0.0, 1.0, 0.05, 1.0, "%")
-                                    .size(ui::KnobSize::Large)
-                                    .percent()
-                                    .show(ui);
-                                ui::Knob::new("Sing protect", &mut pr.sing_protect, 0.0, 1.0, 0.05, 0.3, "%")
-                                    .size(ui::KnobSize::Medium)
-                                    .percent()
-                                    .show(ui)
-                                    .on_hover_text("Back off noise removal on held sung notes if they sound thin");
-                            });
-                        });
-                    });
-
-                    ui.allocate_ui_with_layout(egui::vec2(rest, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                        ui.set_width(rest);
-                        ui::faceplate_bay(ui, "MODEL ENGINE", |ui| {
-                            ui::seg_choice(
-                                ui,
-                                &mut pr.denoiser,
-                                &[(Denoiser::DeepFilterNet, "DeepFilterNet"), (Denoiser::RNNoise, "RNNoise")],
-                            );
-                            ui.add_space(6.0);
-                            let note = match (pr.denoiser, &deep_state) {
-                                (Denoiser::RNNoise, _) => "Light on CPU and gentle on held sung notes.".to_string(),
-                                (Denoiser::DeepFilterNet, (true, _)) => "Cleaner voice in loud rooms (~10% of one CPU core).".to_string(),
-                                (Denoiser::DeepFilterNet, (_, Some(e))) => format!("DeepFilterNet failed ({e}); running RNNoise."),
-                                (Denoiser::DeepFilterNet, _) => "Loading DeepFilterNet… RNNoise runs until ready.".to_string(),
-                            };
-                            ui.label(RichText::new(note).small().color(p.text2));
-                        });
-                    });
-                });
+                let deep = (self.deep_ready, self.deep_error.as_deref());
+                panels::noise(ui, pr, deep, &mut cx);
             }
-
-            Node::Gate => {
-                ui.label(RichText::new("Mutes background noise between words while holding open for speech and singing.").color(p.text_mu));
-                ui.add_space(6.0);
-                if let Some(t) = graphs::gate_graph(ui, &snap, m) {
-                    pr.gate_threshold_db = t.clamp(-80.0, -10.0);
-                }
-                ui.add_space(8.0);
-
-                // Trigger bay + Envelope & Depth bay
-                ui::faceplate_bay(ui, "TRIGGER & VOICE DETECTOR", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(14.0, 10.0);
-                        ui::Knob::new("Threshold", &mut pr.gate_threshold_db, -80.0, -10.0, 1.0, -45.0, "dB")
-                            .size(ui::KnobSize::Large)
-                            .show(ui);
-                        ui::Knob::new("Hysteresis", &mut pr.gate_hysteresis_db, 0.0, 20.0, 0.5, 6.0, "dB")
-                            .size(ui::KnobSize::Small)
-                            .show(ui)
-                            .on_hover_text("How much quieter the signal must drop before closing");
-                        ui::Knob::new("Voice conf", &mut pr.vad_threshold, 0.05, 0.95, 0.05, 0.5, "%")
-                            .size(ui::KnobSize::Small)
-                            .percent()
-                            .show(ui)
-                            .on_hover_text("Higher rejects more non-voice sounds");
-                    });
-                });
-                ui.add_space(8.0);
-
-                ui::faceplate_bay(ui, "ENVELOPE & FLOOR", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(14.0, 10.0);
-                        ui::Knob::new("Hold", &mut pr.gate_hold_ms, 0.0, 2000.0, 25.0, 400.0, "ms")
-                            .size(ui::KnobSize::Medium)
-                            .decimals(0)
-                            .show(ui);
-                        ui::Knob::new("Attack", &mut pr.gate_attack_ms, 0.5, 50.0, 0.5, 3.0, "ms")
-                            .size(ui::KnobSize::Small)
-                            .show(ui);
-                        ui::Knob::new("Release", &mut pr.gate_release_ms, 10.0, 500.0, 10.0, 60.0, "ms")
-                            .size(ui::KnobSize::Small)
-                            .decimals(0)
-                            .show(ui);
-                        ui::Knob::new("Floor", &mut pr.gate_floor_db, -90.0, 0.0, 1.0, -60.0, "dB")
-                            .size(ui::KnobSize::Medium)
-                            .decimals(0)
-                            .show(ui)
-                            .on_hover_text("Attenuation when closed (−90 dB = silent)");
-                    });
-                });
-                ui.add_space(8.0);
-
-                ui::faceplate_bay(ui, "SINGING DETECTOR (LAST 6 S)", |ui| {
-                    graphs::pitch_view(ui, pitch_hist, m, "held notes keep gate open");
-                });
-            }
-
-            Node::Level => {
-                ui.label(RichText::new("Automatic gain control: lifts quiet phrases and calms loud ones smoothly.").color(p.text_mu));
-                ui.add_space(6.0);
-                graphs::history_graph(
-                    ui,
-                    agc_hist,
-                    -12.0,
-                    snap.agc_max_gain_db.max(1.0),
-                    Some(0.0),
-                    p.accent,
-                    "gain applied, last 30 s",
-                );
-                ui.add_space(10.0);
-                ui::faceplate_bay(ui, "LEVELER", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(18.0, 10.0);
-                        ui::Knob::new("Target level", &mut pr.agc_target_db, -36.0, -10.0, 0.5, -18.0, "dB")
-                            .size(ui::KnobSize::Large)
-                            .show(ui);
-                        ui::Knob::new("Max boost", &mut pr.agc_max_gain_db, 0.0, 30.0, 1.0, 15.0, "dB")
-                            .size(ui::KnobSize::Medium)
-                            .decimals(0)
-                            .show(ui);
-                    });
-                });
-            }
+            Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
+            Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
 
             Node::Fx(i) => {
                 let Some(dsp::Slot { on, fx, .. }) = &mut pr.rack[i] else { return };
-                let fm = m.fx[i];
                 match fx {
-                    Fx::Eq(tone) => {
-                        ui.label(RichText::new("Parametric parametric EQ over your live output spectrum. Drag dots directly or turn the band knobs.").color(p.text_mu));
-                        ui.add_space(4.0);
-                        eq_ui.show(ui, &mut tone.bands, &m.spec_out);
-                    }
-                    Fx::Deess(dsp::Deess { threshold_db, .. }) => {
-                        let cut = -fm.change_db;
-                        ui.label(RichText::new("Dynamic sibilance control targeting sharp 5 kHz+ S sounds.").color(p.text_mu));
-                        ui.add_space(6.0);
-                        ui::faceplate_bay(ui, "SIBILANCE METERS", |ui| {
-                            let (lvl, thr) = (fm.level_db, *threshold_db);
-                            let hot = if lvl > thr { p.warn } else { p.accent };
-                            graphs::meter_row(ui, "S band (5 kHz+)", lvl, -60.0, 0.0, Some(thr), hot, &format!("{lvl:.0} dB").replace('-', "−"));
-                            graphs::meter_row(ui, "Gain reduction", cut, 0.0, 12.0, None, p.warn, &format!("−{cut:.1} dB"));
-                        });
-                        ui.add_space(8.0);
-                        ui::faceplate_bay(ui, "DETECTOR", |ui| {
-                            ui.horizontal(|ui| {
-                                ui::Knob::new("Threshold", threshold_db, -50.0, 0.0, 1.0, -24.0, "dB")
-                                    .size(ui::KnobSize::Large)
-                                    .decimals(0)
-                                    .show(ui);
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.add_space(18.0);
-                                    ui.label(RichText::new("Lower threshold catches softer S sounds.").small().color(p.text2));
-                                    ui.label(RichText::new("Drag up/down or click a side to nudge.").small().color(p.text2));
-                                });
-                            });
-                        });
-                    }
-                    Fx::Warmth(dsp::Warmth { amount, .. }) => {
-                        let added = if *on { format!("{:.0} dB", fm.level_db).replace('-', "−") } else { "off".into() };
-                        ui.label(RichText::new("Soft tube/tape saturation adding warm even harmonics.").color(p.text_mu));
-                        ui.add_space(6.0);
-                        ui::faceplate_bay(ui, "HARMONICS", |ui| {
-                            graphs::meter_row(ui, "Harmonics added", fm.level_db, -60.0, 0.0, None, p.accent, &added);
-                        });
-                        ui.add_space(8.0);
-                        ui::faceplate_bay(ui, "SATURATION STAGE", |ui| {
-                            ui.horizontal(|ui| {
-                                ui::Knob::new("Drive", amount, 0.0, 1.0, 0.05, 0.3, "%")
-                                    .size(ui::KnobSize::Large)
-                                    .percent()
-                                    .show(ui);
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.add_space(18.0);
-                                    ui.label(RichText::new("Adds subtle fullness without muddying clarity.").small().color(p.text2));
-                                });
-                            });
-                        });
-                    }
-                    Fx::Air(dsp::Air { amount, .. }) => {
-                        let lift = if *on { format!("+{:.1} dB", fm.change_db) } else { "off".into() };
-                        ui.label(RichText::new("Opens up top-end presence while automatically backing off on S sounds.").color(p.text_mu));
-                        ui.add_space(6.0);
-                        ui::faceplate_bay(ui, "PRESENCE LIFT", |ui| {
-                            graphs::meter_row(ui, "Top end lifted", fm.change_db, 0.0, dsp::AIR_MAX_DB, None, p.accent, &lift);
-                        });
-                        ui.add_space(8.0);
-                        ui::faceplate_bay(ui, "SHELF EXCITER", |ui| {
-                            ui.horizontal(|ui| {
-                                ui::Knob::new("Air", amount, 0.0, 1.0, 0.05, 0.35, "%")
-                                    .size(ui::KnobSize::Large)
-                                    .percent()
-                                    .show(ui);
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.add_space(18.0);
-                                    ui.label(RichText::new(format!("Dynamic high shelf up to +{:.0} dB.", dsp::AIR_MAX_DB)).small().color(p.text2));
-                                });
-                            });
-                        });
-                    }
-                    Fx::Comp(c) => {
-                        ui.label(RichText::new("Dynamics processor keeping loud and quiet words balanced.").color(p.text_mu));
-                        ui.add_space(6.0);
-                        if let Some(t) = graphs::comp_graph(ui, &{ *c }, &fm) {
-                            c.threshold_db = t.clamp(-50.0, 0.0);
-                        }
-                        ui.add_space(8.0);
-                        ui::faceplate_bay(ui, "DYNAMICS", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(16.0, 10.0);
-                                ui::Knob::new("Threshold", &mut c.threshold_db, -50.0, 0.0, 1.0, -24.0, "dB")
-                                    .size(ui::KnobSize::Large)
-                                    .decimals(0)
-                                    .show(ui);
-                                ui::Knob::new("Ratio", &mut c.ratio, 1.0, 20.0, 0.5, 3.0, ":1")
-                                    .size(ui::KnobSize::Medium)
-                                    .log()
-                                    .show(ui);
-                            });
-                        });
-                        ui.add_space(8.0);
-                        ui::faceplate_bay(ui, "ENVELOPE & OUTPUT", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(14.0, 10.0);
-                                ui::Knob::new("Attack", &mut c.attack_ms, 0.5, 50.0, 0.5, 5.0, "ms")
-                                    .size(ui::KnobSize::Small)
-                                    .show(ui);
-                                ui::Knob::new("Release", &mut c.release_ms, 20.0, 1000.0, 10.0, 120.0, "ms")
-                                    .size(ui::KnobSize::Small)
-                                    .decimals(0)
-                                    .show(ui);
-                                ui::Knob::new("Makeup", &mut c.makeup_db, 0.0, 24.0, 0.5, 4.0, "dB")
-                                    .size(ui::KnobSize::Medium)
-                                    .show(ui);
-                            });
-                        });
-                    }
                     Fx::Plugin { key } => {
                         let key = *key;
                         let entry = entries.iter_mut().find(|e| e.key == key);
@@ -3935,6 +3692,7 @@ impl App {
                         }
                         *on |= again;
                     }
+                    fx => panels::effect(ui, fx, &mut self.eq_ui, &mut cx),
                 }
             }
             Node::Input | Node::Limiter | Node::Output => {}

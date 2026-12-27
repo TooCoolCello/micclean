@@ -751,6 +751,17 @@ pub fn button(ui: &mut Ui, enabled: bool, text: impl Into<String>) -> Response {
     resp
 }
 
+/// A button for something that lasts while it's pressed; amber while `held` says it does.
+pub fn hold_button(ui: &mut Ui, enabled: bool, held: bool, label: &str) -> Response {
+    let p = pal(ui);
+    let btn = egui::Button::new(RichText::new(label).color(if held { p.on_warn } else { p.text }))
+        .fill(if held { p.warn } else { p.control })
+        .corner_radius(4);
+    let resp = ui.add_enabled(enabled, btn);
+    focus_ring(ui, &resp, 4.0);
+    resp
+}
+
 /// Icon + text button.
 pub fn icon_button(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Response {
     let resp = ui.add_enabled(enabled, egui::Button::new(icon_text(ui, icon, text)).corner_radius(4));

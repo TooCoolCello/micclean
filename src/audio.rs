@@ -58,6 +58,9 @@ pub struct Shared {
     pub mute_sent: bool,
     /// The window is on screen, so the display-only spectra are worth computing.
     pub viz: bool,
+    /// One part of the chain to play by itself, and the effect whose panel is open.
+    pub listen: crate::dsp::Listen,
+    pub watch: u32,
     pub latency: Arc<Latency>,
     pub meters: Meters,
     /// Peak (linear) of each input channel since the GUI last looked, before one is picked,
@@ -413,7 +416,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         sh.recorded_taps = taps.take();
                     }
                     (mute_monitor, mute_sent) = (sh.mute_monitor, sh.mute_sent);
-                    chain.viz = sh.viz;
+                    (chain.viz, chain.listen, chain.watch) = (sh.viz, sh.listen, sh.watch);
                     sh.meters = chain.meters.clone();
                 }
 
