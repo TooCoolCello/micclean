@@ -3,21 +3,40 @@
 A small Windows and Mac app that cleans up your microphone before Discord (or anything else) hears it.
 The Mac version is new and untested so far; it has everything except plugins.
 
-- Noise removal (RNNoise) and echo cancellation (WebRTC AEC3, for speakers or open-back headphones).
-  Echo cancellation can listen to everything you hear except MicClean, so hearing yourself doesn't
-  cancel your own voice
+- Noise removal with RNNoise (light) or DeepFilterNet (a cleaner voice in loud rooms, for more CPU).
+  You set the most it takes away, how much of it works in each of five ranges, how much more goes
+  between words, and how firmly it keeps held notes and whispers
+- CPU use: CPUNUMBERS
+- Echo cancellation (WebRTC AEC3, for speakers or open-back headphones). It can listen to everything
+  you hear except MicClean, so hearing yourself doesn't cancel your own voice
 - Hidden from screen shares: MicClean takes VB-Cable for itself (exclusive mode), so a Discord
   screen share with sound doesn't send your voice a second time
-- A voice gate that knows the difference between singing and fan hum, so long held notes aren't cut off
+- A voice gate that knows the difference between singing and fan hum, so long held notes aren't cut
+  off. Its Level mode opens for anything loud enough. Threshold, hysteresis, floor, ratio (from a
+  gentle expander to a full gate), knee, timing and lookahead, and filters on what it listens to
 - Teach it sounds to remove (keyboard, fan) and your own voice to keep
-- 5-band parametric EQ, de-esser, auto level and compressor, with live graphs
-- Smart setup: 3 seconds of your room and 15 of you reading set every effect for your voice, then
+- Auto level, by loudness (LUFS) or by plain level, with a limit on how far and how fast it goes
+- Tone, a parametric EQ with up to 24 bands: ten shapes, slopes up to 96 dB per octave and brickwall
+  cuts. A band can be dynamic (its gain moves when its sound gets loud) or spectral (only the narrow
+  bits that stick out move). Match adds bands that bring your voice towards the tone of a WAV file
+- Soften S sounds, a de-esser that goes by a set level or by how loud you're talking. It cuts the
+  top end, one range or the whole voice
+- Tame loud parts, a compressor with eight styles, knee, range, hold, lookahead, mix, auto gain, a
+  lift for quiet words and filters on what it listens to
+- Warmth adds harmonics, with five curves and a choice of which range gets driven. Air lifts the top
+  end and backs off on S sounds
+- A clip guard at the end that is always on, with ceiling, release, a soft corner, lookahead and
+  true peak
+- Live graphs, most of which you can drag. With Hear myself on, hold a button to hear only what an
+  effect takes away, adds or listens to (others hear silence meanwhile). Controls that add delay
+  show how much
+- Smart setup: 3 seconds of your room and 15 of you reading set the main controls for your voice, then
   get tried on that recording so your loudest words stay clear of the limiter. Undo, and a
   Suggest button in each effect
 - Record 10 seconds, then compare the original with the processed version
 - Setup walks you through your mic (and which input of an audio interface it's on), VB-Cable,
-  headphones or speakers, then Smart setup. Home keeps the everyday switches and says what to
-  fix when something's off; every effect and setting is under Advanced
+  headphones or speakers, then Smart setup. The tabs follow your voice (Input, Clean up, Effects,
+  Protect, Output), and a banner says what to fix when something's off
 - Lives in the tray, can start with Windows, reconnects if the mic is unplugged
 
 ## Install
@@ -52,8 +71,8 @@ Nothing changes on a Mac.
 ## Use it with Discord
 
 MicClean sends its output to a virtual cable. Install the free [VB-Cable](https://vb-audio.com/Cable/)
-(not bundled, its license doesn't allow that), then click the Output box in the signal chain and
-follow its "Using it with Discord" steps.
+(not bundled, its license doesn't allow that), then open Setup (F9) and follow the steps under
+"Then in your voice app".
 
 On a Mac, MicClean brings its own virtual device, "MicClean": Setup's Install button adds it (macOS asks
 for your password once, and all sound pauses for a moment while Core Audio restarts). Then pick
@@ -94,8 +113,14 @@ settings and install, no audio) that updates from that folder. Install it with
 `MicCleanTest-win-Setup.exe` (or, for one-click updates on a Mac, `MicCleanTest-osx-Setup.pkg`) from that folder, raise the version
 in `Cargo.toml` and build again: that publishes the update to the folder.
 
+Both noise removal engines are written in this repo (`src/rnn.rs`, `src/dfn.rs`) and run the original
+weights, in `assets`. Only the tests use the original libraries (nnnoiseless, and deep_filter from
+DeepFilterNet's GitHub repo), to compare with. `tools/dfn3/pack.py` writes `assets/dfn3.bin` from
+DeepFilterNet's model; you only need it (Python, numpy and onnx) to change that file.
+
 `licenses.ps1` rewrites `THIRD-PARTY-NOTICES.txt` (shown in Settings) from the license files of every
-library in the exe. `build-installer.ps1` runs it; run it yourself after changing dependencies.
+library in the exe, and of the two the noise removal weights come from. `build-installer.ps1` runs it;
+run it yourself after changing dependencies.
 
 A release (the Windows installer and update feed, and the Mac disk image) is built by pushing a tag that
 matches the version in `Cargo.toml`, e.g. `git tag v0.2.0 && git push --tags`. Running the Release workflow

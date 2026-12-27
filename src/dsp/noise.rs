@@ -189,6 +189,8 @@ struct Now<'a> {
 
 /// How long a pitch has to last to be a held note, frames.
 const HELD: u32 = 12;
+/// From how long a note is surely sung, frames, and as long again until it's guarded in full.
+const SUNG: u32 = 30;
 /// Most harmonics a note has: 70 Hz is the lowest, 20 kHz the highest looked at.
 const HARMONICS: usize = 288;
 const TOP: usize = 400;
@@ -415,9 +417,11 @@ impl Guard {
             }
         }
         // Only a note the engine takes away needs keeping: nothing while it's within 3 dB, all of it
-        // from 6 dB on.
+        // from 6 dB on. A long one can be heard sinking by less: from 0.5 and 1 dB once it's sung.
         let lost = 10.0 * (asked / made).log10();
-        let by = strength * ((lost - 3.0) / 3.0).clamp(0.0, 1.0);
+        let sung = ((self.run as f32 - SUNG as f32) / SUNG as f32).clamp(0.0, 1.0);
+        let (from, over) = (3.0 - 2.5 * sung, 3.0 - 2.5 * sung);
+        let by = strength * ((lost - from) / over).clamp(0.0, 1.0);
         if by > 0.0 {
             for (f, w) in floor.iter_mut().zip(want) {
                 *f = f.max(w * by);
