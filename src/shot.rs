@@ -135,6 +135,10 @@ pub struct Shot {
     frame: usize,
     start: Instant,
     prims: Vec<egui::ClippedPrimitive>,
+    /// How long App::ui and turning what it drew into triangles took, per frame, in ms.
+    pub ms: Vec<[f32; 2]>,
+    /// The texts in view and where, for the mouse to aim at.
+    texts: Vec<(String, Rect)>,
 }
 
 impl Shot {
@@ -151,7 +155,7 @@ impl Shot {
         let canvas = Canvas { size, scale: 1.0, textures: HashMap::new(), pixels: Vec::new() };
         let mut chain = dsp::Chain::default();
         chain.scope = Some(app.shared.lock().unwrap().scope.clone());
-        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), prims: Vec::new() }
+        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), prims: Vec::new(), ms: Vec::new(), texts: Vec::new() }
     }
 
     /// `secs` of the recording and the frames painted meanwhile, the first with `events`.
@@ -182,10 +186,36 @@ impl Shot {
                 ..Default::default()
             };
             let mut frame = eframe::Frame::_new_kittest();
-            let out = self.ctx.clone().run_ui(input, |ui| eframe::App::ui(&mut self.app, ui, &mut frame));
+            let mut ui_ms = 0.0;
+            let out = self.ctx.clone().run_ui(input, |ui| {
+                let t = Instant::now();
+                eframe::App::ui(&mut self.app, ui, &mut frame);
+                ui_ms = t.elapsed().as_secs_f32() * 1000.0;
+            });
+            self.texts.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape
+                    && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                {
+                    self.texts.push((t.galley.text().into(), t.visual_bounding_rect()));
+                }
+            }
+            let t = Instant::now();
             self.prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+            self.ms.push([ui_ms, t.elapsed().as_secs_f32() * 1000.0]);
             self.canvas.upload(out.textures_delta);
         }
+    }
+
+    /// Where the first text that starts or (after an icon) ends with this is. Texts cut off by
+    /// the page don't count.
+    pub fn find(&self, text: &str) -> Option<Rect> {
+        self.texts.iter().find(|t| t.0.starts_with(text) || t.0.ends_with(text)).map(|t| t.1)
+    }
+
+    /// Every text in view and where.
+    pub fn texts(&self) -> impl Iterator<Item = &(String, Rect)> {
+        self.texts.iter()
     }
 
     /// The mouse and keyboard script described at the top.

@@ -19,7 +19,7 @@ pub use noise::show as noise;
 
 use crate::dsp::{Fx, FxMeter, Listen, Meters, Part, Scope};
 use crate::ui;
-use eframe::egui::{self, Align2, FontId, Pos2, RichText, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, FontId, Pos2, Sense, Shape, Stroke, Vec2};
 use std::collections::VecDeque;
 
 /// What a step's controls get besides its settings.
@@ -115,7 +115,6 @@ pub fn bays(ui: &mut egui::Ui, of: &[(&str, f32)], mut add: impl FnMut(&mut egui
             ui.data_mut(|d| d.insert_temp(id, next));
             ui.ctx().request_repaint();
         }
-        ui.add_space(GAP);
     }
 }
 
@@ -136,12 +135,21 @@ pub fn fold(ui: &mut egui::Ui, label: &str, changed: bool, add: impl FnOnce(&mut
     }
 }
 
-/// A labelled switch, small enough to sit among knobs.
+/// A labelled switch, small enough to sit among knobs. A click on the label works it too.
 pub fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    let words = ui.painter().layout_no_wrap(label.into(), FontId::proportional(12.0), ui.visuals().text_color());
+    // Like a knob's column, a row in a row doesn't wrap by itself: it would run out of the bay.
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < 40.0 + ui.spacing().item_spacing.x + words.size().x {
+        ui.end_row();
+    }
     ui.horizontal(|ui| {
-        let r = ui::toggle(ui, on);
-        ui.label(RichText::new(label).size(12.0));
-        r
+        let mut r = ui::toggle(ui, on);
+        let l = ui.add(egui::Label::new(words).selectable(false).sense(Sense::click()));
+        if l.clicked() {
+            *on = !*on;
+            r.mark_changed();
+        }
+        r | l
     })
     .inner
 }
@@ -173,40 +181,55 @@ impl Trace {
         }
     }
 
+    /// The most it turned the sound down in there, dB (0 or less).
+    pub fn most_down(&self) -> f32 {
+        self.v.iter().map(|v| v.2).fold(0.0, f32::min)
+    }
+
     /// Level in (grey) and out (mint) from `lo` dB up, and the gain hanging from the top line
-    /// (amber down, green up) on a scale of `gain` dB. `thresh` is a dashed line.
-    pub fn graph(&self, ui: &mut egui::Ui, height: f32, lo: f32, gain: f32, thresh: Option<f32>) {
+    /// (amber down, green up) on a scale of `gain` dB, or left out at 0. `thresh` is a dashed line.
+    pub fn graph(&self, ui: &mut egui::Ui, height: f32, lo: f32, gain: f32, thresh: Option<f32>) -> egui::Response {
         let pal = ui::pal(ui);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
         let y = |db: f32| rect.bottom() - rect.height() * ((db - lo) / -lo).clamp(0.0, 1.0);
-        let mut db = lo + 12.0;
-        while db < 0.0 {
+        let step = if y(-12.0) - y(0.0) < 16.0 { 24.0 } else { 12.0 };
+        let ticks = || (1..).map(|k| (lo / step).floor() * step + step * k as f32).take_while(|db| *db < 0.0);
+        for db in ticks() {
             painter.hline(rect.x_range(), y(db), Stroke::new(1.0, pal.divider));
-            painter.text(Pos2::new(rect.right() - 4.0, y(db)), Align2::RIGHT_BOTTOM, format!("{db:.0}"), FontId::proportional(10.0), pal.text2);
-            db += 12.0;
         }
-        let Some(&(now, ..)) = self.v.back() else { return };
-        let x = |f: u64| rect.right() - rect.width() * (now - f) as f32 / TRACE as f32;
-        let zero = rect.top() + 2.0;
-        let line = |f: &dyn Fn(f32, f32) -> f32| self.v.iter().map(|&(t, l, c)| Pos2::new(x(t), f(l, c))).collect::<Vec<_>>();
-        let (input, output) = (line(&|l, _| y(l)), line(&|l, c| y(l + c)));
-        let floor = |p: &[Pos2]| p.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))).collect::<Vec<_>>();
-        painter.add(crate::graphs::band_fill(floor(&input).into_iter(), pal.seg.gamma_multiply(0.8)));
-        painter.add(crate::graphs::band_fill(floor(&output).into_iter(), pal.accent.gamma_multiply(0.3)));
-        painter.add(Shape::line(output, Stroke::new(1.5, pal.accent)));
-        // Boosts and cuts both hang from the top, told apart by colour.
-        let hang = |c: f32| zero + rect.height() * (c.abs() / gain).min(1.0);
-        for (up, color) in [(false, pal.warn), (true, pal.good)] {
-            let pts = line(&|_, c| if (c > 0.0) == up { hang(c) } else { zero });
-            painter.add(Shape::line(pts, Stroke::new(2.0, color)));
+        if let Some(&(now, ..)) = self.v.back() {
+            let x = |f: u64| rect.right() - rect.width() * (now - f) as f32 / TRACE as f32;
+            let line = |f: &dyn Fn(f32, f32) -> f32| self.v.iter().map(|&(t, l, c)| Pos2::new(x(t), f(l, c))).collect::<Vec<_>>();
+            let (input, output) = (line(&|l, _| y(l)), line(&|l, c| y(l + c)));
+            let fill = |p: &[Pos2], color| painter.add(crate::graphs::band_fill(p.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), color));
+            fill(&input, pal.seg.gamma_multiply(0.8));
+            fill(&output, pal.accent.gamma_multiply(0.3));
+            painter.add(Shape::line(output, Stroke::new(1.5, pal.accent)));
+            // Boosts and cuts both hang from the top, told apart by colour.
+            let zero = rect.top() + 2.0;
+            for (sign, color) in [(-1.0, pal.warn), (1.0, pal.good)] {
+                if gain > 0.0 && self.v.iter().any(|v| v.2 * sign > 0.05) {
+                    painter.add(Shape::line(line(&|_, c| zero + rect.height() * (c * sign / gain).clamp(0.0, 1.0)), Stroke::new(2.0, color)));
+                }
+            }
         }
         if let Some(t) = thresh {
             painter.extend(Shape::dashed_line(&[Pos2::new(rect.left(), y(t)), Pos2::new(rect.right(), y(t))], Stroke::new(1.5, pal.warn), 5.0, 4.0));
         }
-        let secs = format!("last {} s", TRACE / 100);
-        painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, secs, FontId::proportional(10.0), pal.text2);
+        // Over the sound, or it hides them.
+        let label = |at: Pos2, align: Align2, text: String| {
+            let words = painter.layout_no_wrap(text, FontId::proportional(10.0), pal.text2);
+            let r = align.anchor_size(at, words.size());
+            painter.rect_filled(r.expand2(Vec2::new(2.0, 0.0)), 2.0, pal.bg);
+            painter.galley(r.min, words, pal.text2);
+        };
+        for db in ticks() {
+            label(Pos2::new(rect.right() - 4.0, y(db)), Align2::RIGHT_BOTTOM, format!("−{:.0}", -db));
+        }
+        label(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, format!("last {} s", TRACE / 100));
+        resp
     }
 }
 

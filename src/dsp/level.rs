@@ -61,6 +61,8 @@ const CATCH_FASTER: f32 = 5.0;
 /// denoiser and would pump the noise up.
 pub struct Leveler {
     pub gain_db: f32,
+    /// What it judged your voice at in the last frame, before its gain. None: that wasn't voice.
+    pub voice_db: Option<f32>,
     /// The gain the last frame ended on. 0 = there was no last frame.
     gain: f32,
     k: [Biquad; 2],
@@ -72,7 +74,7 @@ pub struct Leveler {
 
 impl Default for Leveler {
     fn default() -> Self {
-        Self { gain_db: 0.0, gain: 0.0, k: K_WEIGHT, loud: [0.0; SHORT_TERM], at: 0, heard: 0 }
+        Self { gain_db: 0.0, voice_db: None, gain: 0.0, k: K_WEIGHT, loud: [0.0; SHORT_TERM], at: 0, heard: 0 }
     }
 }
 
@@ -90,6 +92,7 @@ impl Leveler {
             self.gain = if p.agc { db2lin(self.gain_db) } else { 1.0 };
         }
         let heard = if !p.agc { None } else if p.agc_loudness { self.loudness(voice.is_some(), x) } else { voice.map(|v| (v, v)) };
+        self.voice_db = heard.map(|h| h.0);
         if let Some((level, now)) = heard {
             let err = p.agc_target_db - (level + self.gain_db);
             let err = err.signum() * (err.abs() - p.agc_tolerance_db).max(0.0);

@@ -574,9 +574,14 @@ impl Node {
             Node::Gate => {
                 (p.gate_threshold_db, p.gate_hysteresis_db, p.vad_threshold) = (d.gate_threshold_db, d.gate_hysteresis_db, d.vad_threshold);
                 (p.gate_hold_ms, p.gate_attack_ms, p.gate_release_ms) = (d.gate_hold_ms, d.gate_attack_ms, d.gate_release_ms);
-                p.gate_floor_db = d.gate_floor_db;
+                (p.gate_mode, p.gate_floor_db, p.gate_ratio, p.gate_knee_db) = (d.gate_mode, d.gate_floor_db, d.gate_ratio, d.gate_knee_db);
+                (p.gate_lookahead_ms, p.gate_sc_lo_hz, p.gate_sc_hi_hz) = (d.gate_lookahead_ms, d.gate_sc_lo_hz, d.gate_sc_hi_hz);
+                p.learn_match = d.learn_match;
             }
-            Node::Level => (p.agc_target_db, p.agc_max_gain_db) = (d.agc_target_db, d.agc_max_gain_db),
+            Node::Level => {
+                (p.agc_target_db, p.agc_tolerance_db, p.agc_loudness) = (d.agc_target_db, d.agc_tolerance_db, d.agc_loudness);
+                (p.agc_max_gain_db, p.agc_max_cut_db, p.agc_speed_db_s) = (d.agc_max_gain_db, d.agc_max_cut_db, d.agc_speed_db_s);
+            }
             Node::Fx(i) => {
                 // A plugin's settings are its own (in its window).
                 if let Some(s) = p.rack[i].as_mut().filter(|s| s.fx.kind() != FxKind::Plugin) {
@@ -2606,10 +2611,10 @@ impl App {
                 None => (0.15, "listening".into()),
             },
             Node::Noise => ((m.denoise_db / 24.0).clamp(0.0, 1.0), format!("−{:.1} dB", m.denoise_db)),
-            Node::Gate => (
-                if m.gate_open { 1.0 } else { 0.08 },
-                if m.gate_open { "Open".into() } else { "Muted".into() },
-            ),
+            Node::Gate if m.gate_open => (1.0, "Open".into()),
+            // An expander may only turn it down a little.
+            Node::Gate if m.gate_gain_db > -20.0 => (1.0 + m.gate_gain_db / 20.0 * 0.92, format!("{:.1} dB", m.gate_gain_db).replace('-', "−")),
+            Node::Gate => (0.08, "Muted".into()),
             Node::Level => (
                 (m.agc_db.abs() / 12.0).clamp(0.0, 1.0),
                 format!("{:+.1} dB", m.agc_db).replace('-', "−"),
@@ -3212,6 +3217,10 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Clip guard").font(ui::semibold(20.0)).color(p.accent));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (l, d) = (&mut self.saved.params.limiter, dsp::Limiter::default());
+                    if ui::icon_button(ui, *l != d, icon::REFRESH, "Reset").on_hover_text("Reset the clip guard's controls to defaults").clicked() {
+                        *l = d;
+                    }
                     if limiting {
                         ui::pill(ui, &format!("Limiting −{:.1} dB", m.lim_db), p.warn, p.on_warn);
                     } else {
@@ -3465,6 +3474,10 @@ impl App {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(RichText::new(&title).font(ui::semibold(20.0)).color(p.accent));
             ui.label(RichText::new(&readout).font(ui::semibold(13.0)).color(p.text));
+            // The buttons go below where they don't fit beside the title.
+            if !is_plugin && ui.available_size_before_wrap().x < 490.0 {
+                ui.end_row();
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Plugin pane: Pop out button only (no Tacet controls, no Suggest icon).
@@ -3551,8 +3564,10 @@ impl App {
             _ => (0, true, FxMeter::default()),
         };
         match node {
+            // In bypass these two measure nothing: their meters stay as they were.
+            Node::Gate | Node::Level if m.reason == "bypassed" => self.trace.push(u32::MAX - u32::from(node == Node::Level), m.frames, -120.0, 0.0),
             Node::Gate => self.trace.push(u32::MAX, m.frames, m.gate_level_db, m.gate_gain_db),
-            Node::Level => self.trace.push(u32::MAX - 1, m.frames, m.gate_level_db + m.gate_gain_db, m.agc_db),
+            Node::Level => self.trace.push(u32::MAX - 1, m.frames, m.agc_voice_db.unwrap_or(-120.0), m.agc_db),
             Node::Fx(_) => self.trace.push(id, m.frames, fx.level_db, fx.change_db),
             _ => {}
         }

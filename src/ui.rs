@@ -1101,7 +1101,8 @@ impl<'a> Knob<'a> {
         let id = id.with("typing");
         let Some(mut text) = ui.data(|d| d.get_temp::<String>(id)) else { return false };
         let edit = egui::TextEdit::singleline(&mut text).id(id.with("box")).font(semibold(12.0)).horizontal_align(Align::Center);
-        let r = ui.add(edit.desired_width(self.size.col_width() - 16.0));
+        ui.spacing_mut().interact_size.y = 0.0; // as tall as the value it stands in for
+        let r = ui.add(edit.margin(Margin::symmetric(7, 3)).desired_width(self.size.col_width()));
         if !r.has_focus() && !r.lost_focus() {
             r.request_focus();
             let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
@@ -1128,6 +1129,10 @@ impl<'a> Knob<'a> {
         let col_w = self.size.col_width();
         let enabled = ui.is_enabled();
 
+        // A column doesn't wrap by itself: it would run out of the bay.
+        if ui.layout().main_wrap() && ui.available_size_before_wrap().x < col_w {
+            ui.end_row();
+        }
         ui.vertical(|ui| {
             ui.set_width(col_w);
             ui.spacing_mut().item_spacing.y = 5.0;

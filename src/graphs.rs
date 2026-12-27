@@ -155,7 +155,7 @@ pub fn history_graph<const N: usize>(ui: &mut egui::Ui, h: &History<f32, N>, lo:
     painter.add(Shape::line(pts, Stroke::new(2.0, if ui.is_enabled() { color } else { pal.text2 })));
     let small = FontId::proportional(10.0);
     painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, format!("{hi:+.0} dB"), small.clone(), pal.text2);
-    painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, format!("{lo:+.0} dB"), small.clone(), pal.text2);
+    painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, format!("{lo:+.0} dB").replace('-', "−"), small.clone(), pal.text2);
     painter.text(rect.right_bottom() + Vec2::new(-6.0, -4.0), Align2::RIGHT_BOTTOM, span, small, pal.text2);
 }
 
@@ -179,8 +179,9 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
             let state = match m.reason {
                 "singing" => "holding your note",
                 "voice" | "learned voice" => "voice",
-                _ if m.pitch_hz.is_some() => "pitched, not voice",
-                _ => "no pitch",
+                _ if m.pitch_hz.is_none() => "no pitch",
+                "not voice" | "learned noise" => "pitched, not voice",
+                _ => "pitched",
             };
             ui.label(RichText::new(state).small().color(if m.gate_open { pal.good } else { pal.text2 }));
         });
