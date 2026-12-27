@@ -13,6 +13,8 @@ mod os;
 mod panels;
 mod plugins;
 mod smart;
+#[cfg(test)]
+mod shot;
 mod ui;
 mod update;
 
@@ -841,6 +843,7 @@ impl App {
         // No tray (e.g. no shell running) just means closing the window quits.
         let tray = match tray_icon::Icon::from_rgba(icon_rgba(false), ICON, ICON)
             .map_err(|e| e.to_string())
+            .and_then(|icon| if cfg!(test) { Err("not in tests".into()) } else { Ok(icon) })
             .and_then(|icon| {
                 TrayIconBuilder::new()
                     .with_icon(icon)
@@ -1018,7 +1021,7 @@ impl App {
         }
         app.restart();
         // Auto-scan plugin folders once on first start (shows the 44 px bottom scan bar).
-        if plugins::SUPPORTED && !app.saved.plugins_scanned && app.saved.plugin_list.is_empty() && os::TEST_FEED.is_none() {
+        if plugins::SUPPORTED && !app.saved.plugins_scanned && app.saved.plugin_list.is_empty() && os::TEST_FEED.is_none() && !cfg!(test) {
             app.first_scan = true;
             app.start_search();
         }
@@ -1037,6 +1040,9 @@ impl App {
         self.stats = Stats::default();
         self.last_beat = Instant::now();
         self.needs_restart = false;
+        if cfg!(test) {
+            return; // tests never open a device
+        }
         if os::TEST_FEED.is_some() && !audio::test_cables_only(&self.saved.devices) {
             // Beside the real MicClean, a test build would take the mic and the cable from it.
             self.status = "Test build: no audio (it plays only into the test cables CABLE-A to CABLE-D).".into();
@@ -1342,7 +1348,7 @@ impl App {
     /// the problem banners.
     fn watch(&mut self) {
         let m = &self.meters;
-        let running = self.engine.is_some();
+        let running = self.running();
         let (raw, out) = if running { (m.in_db - self.saved.params.input_gain_db, m.out_db) } else { (-120.0, -120.0) };
         self.raw_hold = raw.max(self.raw_hold - 0.5);
         self.out_hold = out.max(self.out_hold - 0.5);
@@ -1376,7 +1382,7 @@ impl App {
             let desc = format!("Pick where the cleaned sound goes, like {} for your voice or streaming apps.", os::cable::NAME);
             return Some(("no_output", "Nothing is being sent".into(), desc, Some(Fix::Setup)));
         }
-        if self.engine.is_none() {
+        if !self.running() {
             // Unplugged or renamed: Restart would only try the same device again.
             let gone = [(&d.input, &self.inputs), (&d.output, &self.outputs)].into_iter().find(|(n, list)| !n.is_empty() && !list.contains(n));
             if let Some((name, _)) = gone {
@@ -1735,7 +1741,9 @@ impl eframe::App for App {
 
         // Always keep the secondary tray popup viewport registered so logic() can show it
         // instantaneously even while the main window is hidden in the tray.
-        self.tray_popup_viewport(&ctx, &m);
+        if !cfg!(test) {
+            self.tray_popup_viewport(&ctx, &m);
+        }
         if self.hidden {
             self.plugins.hide_all_docked_except(None);
             return;
@@ -1973,7 +1981,7 @@ impl App {
         let hear_before = hear_on;
         let mut mute_on = self.mute_output;
         let (verdict, ok) = self.verdict(m);
-        let running = self.engine.is_some();
+        let running = self.running();
         let db = self.meter_out_smooth;
         let loud_db = self.saved.params.output_gain_db;
         let dark = ctx.theme() == egui::Theme::Dark;
@@ -2166,7 +2174,7 @@ impl App {
 
     /// Verdict label and whether it is in the good state.
     fn verdict(&self, m: &Meters) -> (&'static str, bool) {
-        let running = self.engine.is_some();
+        let running = self.running();
         let bypassed = self.saved.params.bypass || self.bypass_hold;
         if self.mute_output || !running {
             ("Muted", false)
@@ -2255,7 +2263,7 @@ impl App {
         let vbg = if ok { p.accent } else { p.warn };
         let vfg = if ok { p.on_accent } else { p.on_warn };
         let bypassed = self.saved.params.bypass || self.bypass_hold;
-        let running = self.engine.is_some();
+        let running = self.running();
         let db = self.meter_out_smooth;
         let db_text = if !running || self.mute_output || db <= -59.0 {
             "−∞ dB".to_string()
@@ -2458,7 +2466,7 @@ impl App {
     /// Footer on title-bar color: F5-F12 keycaps + live status.
     fn footer_panel(&mut self, ui: &mut egui::Ui, m: &Meters) {
         let p = ui::pal(ui);
-        let running = self.engine.is_some();
+        let running = self.running();
         let (cap, out) = (self.latency_us.0 as f32 / 1000.0, self.latency_us.1 as f32 / 1000.0);
         let total_ms = cap + 10.0 + out;
         let current_preset = self
@@ -2533,7 +2541,7 @@ impl App {
             n.switch(&mut pr.clone()).is_none_or(|b| *b)
         };
         let bypassed = pr.bypass || self.bypass_hold;
-        if self.engine.is_none() {
+        if !self.running() {
             return (0.0, "—".into());
         }
         if bypassed && !matches!(n, Node::Echo | Node::Limiter) {
@@ -2770,7 +2778,7 @@ impl App {
                                 ),
                             );
                         });
-                        let level_note = if self.engine.is_none() {
+                        let level_note = if !self.running() {
                             "Audio not running."
                         } else if self.stats.voiced < 100 {
                             "Talk normally for a few seconds to check your hardware level."
@@ -3735,8 +3743,13 @@ impl App {
         }
     }
 
+    /// Audio is running (in tests, shot.rs plays a recording instead of a device).
+    fn running(&self) -> bool {
+        self.engine.is_some() || cfg!(test)
+    }
+
     fn live_meters(&self) -> Meters {
-        if self.engine.is_some() {
+        if self.running() {
             self.meters.clone()
         } else {
             let quiet = -120.0;
@@ -3749,7 +3762,7 @@ impl App {
         let recording = self.record_progress.is_some() && self.calib.is_none();
         // Not while Smart setup listens: the playback would end up in its measurement.
         let has_clip = self.clip.is_some() && !recording && self.calib.is_none();
-        let can_record = self.record_progress.is_none() && self.engine.is_some();
+        let can_record = self.record_progress.is_none() && self.running();
         let (mut record, mut original, mut processed, mut stop) = (false, false, false, false);
         let desc = "Record 10 seconds, then play it as it was and cleaned up, on Hear myself's device or your speakers";
         ui::card(ui, |ui| {
@@ -3783,7 +3796,7 @@ impl App {
     /// any step can be changed again later.
     fn setup(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui);
-        let running = self.engine.is_some();
+        let running = self.running();
         let (holds, raw_hold, n) = (self.chan_hold, self.raw_hold, self.in_channels);
         let (voiced, raw_peak) = (self.stats.voiced, self.stats.raw_peak);
         let out_rate = self.rates[1].filter(|&r| r != dsp::SR as u32);
@@ -4444,7 +4457,7 @@ impl App {
     /// with Run again and Undo.
     fn smart_card(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui);
-        let can_start = self.engine.is_some() && !self.saved.params.bypass && self.record_progress.is_none();
+        let can_start = self.running() && !self.saved.params.bypass && self.record_progress.is_none();
         let has_smart = self.saved.smart.is_some();
         let has_undo = self.smart_undo.is_some();
         let (mut start, mut cancel, mut undo, mut dismiss) = (false, false, false, false);
@@ -4580,7 +4593,7 @@ impl App {
         let p = ui::pal(ui);
         let learning = self.meters.learning;
         // Sounds are learned after noise removal, which Bypass skips.
-        let busy = learning.is_some() || self.engine.is_none() || self.saved.params.bypass;
+        let busy = learning.is_some() || !self.running() || self.saved.params.bypass;
         let why = "Needs audio running and Bypass off";
 
         section(ui, "Sounds to remove");

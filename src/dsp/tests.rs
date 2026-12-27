@@ -4,7 +4,7 @@ use super::*;
 use std::f32::consts::TAU;
 
 /// 16-bit or 32-bit float WAV, first channel, -1..1.
-fn read_wav(path: &str) -> Vec<f32> {
+pub(crate) fn read_wav(path: &str) -> Vec<f32> {
     let b = std::fs::read(path).unwrap();
     let word = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
     let fmt = b.windows(4).position(|w| w == b"fmt ").unwrap() + 8;

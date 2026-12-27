@@ -14,7 +14,7 @@ mod math;
 mod params;
 mod sat;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use analysis::{Kind, Learner, NoiseProfile, Profile, Profiles};
 pub use comp::comp_curve_db;
