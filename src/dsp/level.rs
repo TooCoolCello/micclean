@@ -43,6 +43,9 @@ const K_WEIGHT: [Biquad; 2] = [
     Biquad { b: [1.0, -2.0, 1.0], a: [-1.990_047_5, 0.990_072_25], z: [0.0; 2] },
 ];
 
+/// Short-term loudness is of 3 s.
+const SHORT_TERM: usize = 300;
+
 /// Auto level: own leveler rather than sonora's AGC2, because that one sits before the
 /// denoiser and would pump the noise up.
 pub struct Leveler {
@@ -50,14 +53,15 @@ pub struct Leveler {
     /// The gain the last frame ended on. 0 = there was no last frame.
     gain: f32,
     k: [Biquad; 2],
-    /// K-weighted mean square over about the last 3 s of voice, and how many frames it's from.
-    loud: f32,
-    heard: f32,
+    /// K-weighted mean squares of the last 3 s of voice, their sum, and how many frames there were.
+    loud: [f32; SHORT_TERM],
+    sum: f64,
+    heard: usize,
 }
 
 impl Default for Leveler {
     fn default() -> Self {
-        Self { gain_db: 0.0, gain: 0.0, k: K_WEIGHT, loud: 0.0, heard: 0.0 }
+        Self { gain_db: 0.0, gain: 0.0, k: K_WEIGHT, loud: [0.0; SHORT_TERM], sum: 0.0, heard: 0 }
     }
 }
 
@@ -107,9 +111,11 @@ impl Leveler {
         if !voice || !ms.is_finite() {
             return None;
         }
-        self.heard = (self.heard + 1.0).min(300.0);
-        self.loud += (ms - self.loud) / self.heard;
-        Some(-0.691 + 10.0 * (self.loud + 1e-12).log10())
+        // No sound is over 4: a broken sample would drown the rest for 3 s.
+        let ms = ms.min(4.0);
+        self.sum += ms as f64 - std::mem::replace(&mut self.loud[self.heard % SHORT_TERM], ms) as f64;
+        self.heard += 1;
+        Some(-0.691 + 10.0 * (self.sum as f32 / self.heard.min(SHORT_TERM) as f32 + 1e-12).log10())
     }
 }
 
@@ -159,9 +165,9 @@ impl Limiter {
 
 /// The clip guard's running state.
 pub struct LimitState {
-    /// Where the output gain and the ceiling were last frame. 0 = there was none.
+    /// The output gain of last frame, and the ceiling of the last two. 0 = there was none.
     gain: f32,
-    ceil: f32,
+    ceil: [f32; 2],
     /// The sound over the ceiling (1 = at it), falling back by the release, and auto release's
     /// slow stage.
     env: f32,
@@ -179,7 +185,7 @@ pub struct LimitState {
 
 impl Default for LimitState {
     fn default() -> Self {
-        Self { gain: 0.0, ceil: 0.0, env: 0.0, slow: 0.0, hold: 0, idle: 0, kept: true, seen: (0, false), past: [0.0; PAST], over: [0.0; PAST] }
+        Self { gain: 0.0, ceil: [0.0; 2], env: 0.0, slow: 0.0, hold: 0, idle: 0, kept: true, seen: (0, false), past: [0.0; PAST], over: [0.0; PAST] }
     }
 }
 
@@ -195,10 +201,16 @@ impl LimitState {
         let now = if self.kept { want } else { (0, false) };
         self.kept = want.0 > 0;
         if self.gain == 0.0 {
-            (self.gain, self.ceil, self.seen) = (gain, ceil, now);
+            (self.gain, self.ceil, self.seen) = (gain, [ceil; 2], now);
         }
         fade(x, self.gain, gain);
         self.gain = gain;
+        let [before, from] = self.ceil;
+        self.ceil = [from, ceil];
+        if !(self.env + self.slow).is_finite() {
+            // A setting was broken last frame.
+            (self.env, self.slow) = (0.0, 0.0);
+        }
         let mut top = peak(x);
         if top.is_nan() || top >= 1e3 {
             x.iter_mut().for_each(|s| *s = if s.is_finite() { s.clamp(-1e3, 1e3) } else { 0.0 });
@@ -209,10 +221,9 @@ impl LimitState {
             top = TP_MOST * top.max(peak(&self.past[PAST - TAPS..]));
         }
         let rest = self.env <= 1.0 && self.slow <= 1.0;
-        let mut quiet = rest && top <= ceil.min(self.ceil) * db2lin(-KNEE_DB * l.soft);
+        let mut quiet = rest && top <= ceil.min(from) * db2lin(-KNEE_DB * l.soft);
         let late = self.kept || now.0 > 0 || self.seen.0 > 0;
         if quiet && !late {
-            self.ceil = ceil;
             return 0.0;
         }
         let mut new = [0.0; FRAME];
@@ -225,23 +236,20 @@ impl LimitState {
             } else {
                 new.iter_mut().zip(&*x).for_each(|(o, s)| *o = s.abs());
             }
-            fade(&mut new, 1.0 / self.ceil, 1.0 / ceil);
+            fade(&mut new, 1.0 / from, 1.0 / ceil);
             if l.soft > 0.0 {
                 round_off(&mut new, KNEE_DB * l.soft);
             }
-            quiet = rest && ceil == self.ceil && peak(&new) <= 1.0;
+            quiet = rest && peak(&new) <= 1.0;
         }
         if !late {
             self.release(l, &mut new);
-            let worst = turn_down(x, &new.map(gain_for), [self.ceil, ceil]);
-            self.ceil = ceil;
-            return worst;
+            return turn_down(x, &new.map(gain_for), [from, ceil]);
         }
         self.idle = if quiet { self.idle.saturating_add(1) } else { 0 };
         // With a delay, what it did up to two frames ago still counts.
         let still = self.idle > 2;
         if still && now == self.seen {
-            self.ceil = ceil;
             let dry = *x;
             if now.0 > 0 {
                 let (old, new) = x.split_at_mut(now.0);
@@ -266,7 +274,13 @@ impl LimitState {
         over[PAST..].copy_from_slice(&new);
         let turned_down = |(n, true_peak): (usize, bool), y: &mut [f32; FRAME]| {
             y.copy_from_slice(&all[PAST - n..PAST - n + FRAME]);
-            turn_down(y, &gains(&over, n, true_peak), [self.ceil, ceil])
+            // A true peak is known TP_LAG later, which leaves less time to turn it down.
+            let ahead = if true_peak { n - TP_LAG } else { n };
+            let gains = gains(&over, ahead, n);
+            // The ceiling moves as late as the sound does: its gain is for the one it came in under.
+            let part = ahead as f32 / FRAME as f32;
+            let (a, b) = y.split_at_mut(ahead);
+            turn_down(a, &gains[..ahead], [from + (before - from) * part, from]).max(turn_down(b, &gains[ahead..], [from, ceil + (from - ceil) * part]))
         };
         let mut most = turned_down(now, x);
         if now != self.seen {
@@ -278,7 +292,6 @@ impl LimitState {
             }
             self.seen = now;
         }
-        self.ceil = ceil;
         self.past.copy_from_slice(&all[FRAME..]);
         self.over.copy_from_slice(&over[FRAME..]);
         most
@@ -288,9 +301,11 @@ impl LimitState {
     fn release(&mut self, l: &Limiter, over: &mut [f32; FRAME]) {
         let rel = coef(l.release_ms);
         if !l.auto_release {
-            self.slow = 0.0;
+            // From where auto release left it.
+            (self.env, self.slow) = (self.env.max(self.slow), 0.0);
             for o in over {
-                self.env = o.max(self.env * rel);
+                let fall = self.env * rel;
+                self.env = if fall > *o { fall } else { *o };
                 *o = self.env;
             }
             return;
@@ -372,24 +387,21 @@ fn gain_for(over: f32) -> f32 {
 
 /// Applies the gains. The clamp, to a ceiling that moves from one to the other, is for the last
 /// rounding error. Returns the most it took off, dB.
-fn turn_down(x: &mut [f32; FRAME], gains: &[f32; FRAME], ceil: [f32; 2]) -> f32 {
-    let step = (ceil[1] - ceil[0]) / FRAME as f32;
-    let mut least = 1.0;
+fn turn_down(x: &mut [f32], gains: &[f32], ceil: [f32; 2]) -> f32 {
+    let step = (ceil[1] - ceil[0]) / x.len() as f32;
     for (i, (s, g)) in x.iter_mut().zip(gains).enumerate() {
         let c = ceil[0] + step * i as i32 as f32;
         *s = (*s * g).min(c).max(-c);
-        least = if *g < least { *g } else { least };
     }
-    -20.0 * least.log10()
+    // As whole numbers, like `peak`.
+    -20.0 * f32::from_bits(gains.iter().fold(1f32.to_bits() as i32, |m, g| m.min(g.to_bits() as i32)) as u32).log10()
 }
 
-/// The gain for each sample of the frame, as it comes out `n` samples late: low enough for
-/// every peak in the window, and moved smoothly there. An average of gains that are all low
-/// enough is too, so with one no longer than the window the peak meets exactly its gain.
-/// (Two averages in a row: a smoother ramp than one.)
-fn gains(over: &[f32; PAST + FRAME], n: usize, true_peak: bool) -> [f32; FRAME] {
-    // A true peak counts for all the samples that made it.
-    let (ahead, hold) = if true_peak { (n - TP_LAG, n + TP_LAG) } else { (n, n) };
+/// The gain for each sample of the frame, as it comes out `hold` samples late: low enough for
+/// every peak in the window, and moved there smoothly over `ahead` samples. An average of gains
+/// that are all low enough is too, so with one no longer than the window the peak meets exactly
+/// its gain. (Two averages in a row: a smoother ramp than one.)
+fn gains(over: &[f32; PAST + FRAME], ahead: usize, hold: usize) -> [f32; FRAME] {
     let mut all = *over;
     let w = &mut all[PAST - ahead - hold..];
     // Each the highest of itself and the `hold` after it, by windows twice as long each time.
@@ -524,10 +536,11 @@ pub mod tests {
         assert_eq!((&y[240..], most), (&x[..x.len() - 240], 0.0));
     }
 
-    /// Any sound and any settings, moved all the time: never a sample over the ceiling.
+    /// Any sound and any settings, moved all the time: never a sample over the ceiling (over the
+    /// one it came in under, when that moves: at most two frames back).
     #[test]
     fn never_over_the_ceiling() {
-        let (mut rng, mut s, mut l, mut was, mut gain, mut hz) = (Rng(7), LimitState::default(), Limiter::default(), 1.0, 0.0, 0.1);
+        let (mut rng, mut s, mut l, mut was, mut gain, mut hz) = (Rng(7), LimitState::default(), Limiter::default(), [1.0; 2], 0.0, 0.1);
         for i in 0..12_000 {
             if i % 5 == 0 {
                 let mut r = |lo: f32, hi: f32| [lo, hi, lo + (hi - lo) * rng.next()][(rng.next() * 3.0) as usize];
@@ -545,18 +558,22 @@ pub mod tests {
             }
             let took = s.run(&l, gain, &mut x);
             let ceil = db2lin(l.ceiling_db);
-            assert!(peak(&x) <= f32::max(ceil, was) * 1.000_001, "frame {i}: {} over {ceil}, {l:?}", peak(&x));
+            assert!(peak(&x) <= ceil.max(was[0]).max(was[1]) * 1.000_001, "frame {i}: {} over {ceil}, {l:?}", peak(&x));
             assert!(took.is_finite() && took >= 0.0);
-            was = ceil;
+            was = [was[1], ceil];
         }
         // Broken settings get their frame, and then it's as before.
-        s.run(&Limiter { ceiling_db: f32::NAN, release_ms: f32::NAN, lookahead_ms: f32::NAN, true_peak: true, auto_release: true, soft: f32::NAN }, f32::NAN, &mut [0.5; FRAME]);
-        let mut y = [0.0; FRAME];
-        for _ in 0..400 {
-            y = [0.5; FRAME];
-            s.run(&Limiter::default(), 0.0, &mut y);
+        for bad in [f32::NAN, f32::INFINITY, -f32::INFINITY] {
+            for auto_release in [false, true] {
+                s.run(&Limiter { ceiling_db: bad, release_ms: bad, lookahead_ms: bad, true_peak: true, auto_release, soft: bad }, bad, &mut [0.5; FRAME]);
+                let mut y = [0.0; FRAME];
+                for _ in 0..400 {
+                    y = [0.5; FRAME];
+                    s.run(&Limiter::default(), 0.0, &mut y);
+                }
+                assert_eq!(y, [0.5; FRAME], "{bad}");
+            }
         }
-        assert_eq!(y, [0.5; FRAME]);
     }
 
     /// The true peak by an interpolator of its own: 16 times, 128 taps.
@@ -585,6 +602,8 @@ pub mod tests {
             noise.iter_mut().enumerate().for_each(|(i, s)| *s += ((TAU * hz * i as f64 / 48_000.0 + at).sin() * 0.25) as f32);
         }
         sounds.push(noise);
+        // Never a sample over the ceiling, only what's between them.
+        sounds.push((0..9600).map(|i| if i % 4 < 2 { 0.9 } else { -0.9 }).collect());
         for (i, x) in sounds.iter().enumerate() {
             for lookahead_ms in [0.0, 1.0, 5.0] {
                 let l = Limiter { lookahead_ms, ..Default::default() };
@@ -603,6 +622,30 @@ pub mod tests {
         let (a, b) = (part(f64::sin), part(f64::cos));
         let left: f64 = y.iter().enumerate().map(|(i, s)| (*s as f64 - a * (TAU * hz * i as f64 / 48_000.0).sin() - b * (TAU * hz * i as f64 / 48_000.0).cos()).powi(2)).sum();
         (10.0 * (left / 24_000.0 / (a * a + b * b)).log10()) as f32
+    }
+
+    /// A louder or quieter ceiling, and auto release switched off after a loud stretch: only a
+    /// gain that moves. With a lookahead the ceiling mustn't cut off what's still on its way.
+    #[test]
+    fn no_click_when_the_ceiling_or_release_moves() {
+        for lookahead_ms in [0.0, 1.0, 2.0, 5.0] {
+            for (true_peak, auto_release) in [(false, false), (true, false), (false, true)] {
+                let old = Limiter { lookahead_ms, true_peak, auto_release, ..Default::default() };
+                for (was, new, amp) in [
+                    (old, Limiter { ceiling_db: -12.0, ..old }, [1.0, 1.0]),
+                    (Limiter { ceiling_db: -12.0, ..old }, old, [1.0, 1.0]),
+                    (Limiter { auto_release: true, release_ms: 200.0, ..old }, Limiter { auto_release: false, release_ms: 200.0, ..old }, [2.5, 0.25]),
+                ] {
+                    let mut s = LimitState::default();
+                    let mut y = sine(440.0, FRAME * 100, 1.0);
+                    for (i, f) in y.chunks_mut(FRAME).enumerate() {
+                        s.run(if i < 70 { &was } else { &new }, lin2db(amp[(i > 40) as usize]), f);
+                    }
+                    let (at, most) = (highs_db(&y[FRAME * 68..FRAME * 80]), if lookahead_ms > 0.0 || was.release_ms > 100.0 { -95.0 } else { -45.0 });
+                    assert!(at < most, "{was:?} to {new:?}: {at} dB over 10 kHz");
+                }
+            }
+        }
     }
 
     #[test]
@@ -653,6 +696,23 @@ pub mod tests {
         };
         assert!((read(997.0) + 23.01).abs() < 0.05, "{}", read(997.0));
         assert!(read(10_000.0) - read(997.0) > 3.0 && read(40.0) - read(997.0) < -4.0);
+        // One broken sample doesn't keep it down for minutes.
+        let mut a = Leveler::default();
+        let mut x = sine(997.0, 48_000 * 15, 0.1);
+        x[48_100] = 1e15;
+        let last = x.chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap();
+        assert!((last + 23.01).abs() < 1.0, "{last}");
+        // Nor do NaN and infinity, and after silence its filters are at a true 0.
+        a.loudness(true, &[f32::NAN; FRAME]);
+        a.loudness(true, &[f32::INFINITY; FRAME]);
+        (0..1000).for_each(|_| _ = a.loudness(false, &[0.0; FRAME]));
+        assert_eq!(a.k.map(|b| b.z), [[0.0; 2]; 2]);
+        // Its 3 s are 3 s: nothing of a loud voice is left in it after that.
+        let mut a = Leveler::default();
+        let mut x = sine(997.0, 48_000 * 10, 0.5);
+        x[48_000 * 7..].iter_mut().for_each(|s| *s *= 0.02);
+        let last = x.chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap();
+        assert!((last + 43.01).abs() < 0.2, "{last}");
     }
 
     #[test]

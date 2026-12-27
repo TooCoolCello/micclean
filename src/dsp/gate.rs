@@ -10,16 +10,17 @@ use super::{FRAME, Meters, Part, SR};
 
 /// The gate's running state.
 pub struct GateState {
-    /// Which part to hear by itself.
+    /// Which part to hear by itself, and which that was last frame.
     pub listen: Option<Part>,
+    was: Option<Part>,
     /// Left before it closes: frames, or samples in Level mode.
     hold: u32,
     gain: f32,
-    /// Level mode: whether it's open, and the peak it judges, which holds still for `held` more
-    /// samples and then falls.
+    /// Level mode: whether it's open, the peak it judges, and the highest of the last three
+    /// times HELD samples.
     open: bool,
     env: f32,
-    held: u32,
+    tops: [f32; 3],
     /// What narrows down the sound it judges, and where that's set.
     sc: [Biquad; 2],
     sc_hz: [f32; 2],
@@ -31,7 +32,7 @@ pub struct GateState {
 
 impl Default for GateState {
     fn default() -> Self {
-        Self { listen: None, hold: 0, gain: 1.0, open: false, env: 0.0, held: 0, sc: Default::default(), sc_hz: [0.0; 2], delay: 0, kept: true, past: [0.0; FRAME] }
+        Self { listen: None, was: None, hold: 0, gain: 1.0, open: false, env: 0.0, tops: [0.0; 3], sc: Default::default(), sc_hz: [0.0; 2], delay: 0, kept: true, past: [0.0; FRAME] }
     }
 }
 
@@ -39,9 +40,9 @@ impl Default for GateState {
 /// threshold: an expander turns it down well too, a gate all the way.
 pub const NOT_VOICE_DB: f32 = 12.0;
 
-/// Level mode's peak detector: how long it holds a peak (half a period of 50 Hz, so it doesn't
-/// follow the waveform), and how fast it falls then.
-const HELD: u32 = 480;
+/// Level mode's peak detector: it holds a peak for three to four times this long (over a period of
+/// the lowest voice, so it doesn't follow the waveform), and how fast it falls then.
+const HELD: usize = 240;
 const FALL_MS: f32 = 5.0;
 
 /// What the gate makes of a steady level while it's closed, dB in to dB out: its curve. It
@@ -88,7 +89,9 @@ impl GateState {
         let loud = rms(x);
         let narrow = p.gate_sc_lo_hz > 20.0 || p.gate_sc_hi_hz < 20_000.0;
         // Copied only for what needs it: memory that's cold every 10 ms is most of the cost.
-        let heard = (narrow || p.gate_mode == GateMode::Level || self.listen.is_some()).then(|| {
+        let listen = [std::mem::replace(&mut self.was, self.listen), self.listen];
+        let listens = listen != [None; 2];
+        let heard = (narrow || p.gate_mode == GateMode::Level || listens).then(|| {
             let mut heard = *x;
             if narrow {
                 self.narrow(p, &mut heard);
@@ -97,7 +100,7 @@ impl GateState {
         });
         let delay = if p.gate { (p.gate_lookahead_ms * 0.001 * SR).round() as usize } else { 0 };
         self.late(delay.min(FRAME), x);
-        let dry = self.listen.map(|_| *x);
+        let dry = listens.then_some(*x);
 
         let (open_c, close_c) = (coef(p.gate_attack_ms), coef(p.gate_release_ms));
         let want;
@@ -171,10 +174,16 @@ impl GateState {
             self.gain = 1.0;
         }
         m.gate_gain_db = 20.0 * self.gain.max(1e-6).log10();
-        match (self.listen, dry, heard) {
-            (Some(Part::Removed), Some(dry), _) => x.iter_mut().zip(&dry).for_each(|(s, d)| *s = d - *s),
-            (Some(Part::Detector), _, Some(heard)) => *x = heard,
-            _ => {}
+        if let (Some(dry), Some(heard)) = (dry, heard) {
+            // What you hear fades over within a frame when that changes.
+            for (i, s) in x.iter_mut().enumerate() {
+                let [a, b] = listen.map(|l| match l {
+                    Some(Part::Removed) => dry[i] - *s,
+                    Some(Part::Detector) => heard[i],
+                    _ => *s,
+                });
+                *s = a + (b - a) * (i as i32 as f32 / FRAME as f32);
+            }
         }
         want.then_some(loud)
     }
@@ -199,23 +208,28 @@ impl GateState {
         let (hold, fall) = ((p.gate_hold_ms * 0.001 * SR) as u32, coef(FALL_MS));
         self.hold = self.hold.min(hold);
         let mut any = false;
-        for (s, l) in heard.iter().zip(levels) {
-            let a = s.abs();
-            if a > self.env * 0.98 {
-                (self.env, self.held) = (a.min(1e3).max(self.env), HELD);
-            } else if self.held > 0 {
-                self.held -= 1;
-            } else {
-                self.env *= fall;
+        for (x, levels) in heard.as_chunks::<HELD>().0.iter().zip(levels.as_chunks_mut::<HELD>().0) {
+            let [a, b, c] = self.tops;
+            let (held, mut now) = (a.max(b).max(c), 0.0);
+            for (s, l) in x.iter().zip(levels) {
+                now = if s.abs() > now { s.abs().min(1e3) } else { now };
+                let top = if now > held { now } else { held };
+                // Branches: most samples change nothing, and guessing that is quicker than sums.
+                if top > self.env {
+                    self.env = top;
+                } else if top <= self.env * 0.98 {
+                    self.env *= fall;
+                }
+                if self.env > if self.open { close_at } else { open_at } {
+                    (self.open, self.hold, any) = (true, hold, true);
+                } else if self.hold > 0 {
+                    self.hold -= 1;
+                } else {
+                    self.open = false;
+                }
+                *l = if self.open { 1e3 } else { self.env };
             }
-            if self.env > if self.open { close_at } else { open_at } {
-                (self.open, self.hold, any) = (true, hold, true);
-            } else if self.hold > 0 {
-                self.hold -= 1;
-            } else {
-                self.open = false;
-            }
-            *l = if self.open { 1e3 } else { self.env };
+            self.tops = [now, a, b];
         }
         if self.env < 1e-9 {
             self.env = 0.0;
@@ -277,7 +291,7 @@ impl GateState {
 #[cfg(test)]
 mod tests {
     use super::super::level::tests::{Rng, highs_db, sine};
-    use super::super::{Chain, Limiter, Profiles};
+    use super::super::{Chain, Limiter, Listen, Profiles};
     use super::*;
 
     /// The gate as 0.13.0 had it: (hold, gain), one frame. True when it's your voice.
@@ -369,6 +383,55 @@ mod tests {
     }
 
     #[test]
+    fn the_curve_goes_where_the_settings_say() {
+        let at = |gate_ratio, gate_knee_db, db| gate_curve_db(&Params { gate_threshold_db: -30.0, gate_floor_db: -60.0, gate_ratio, gate_knee_db, ..Default::default() }, db);
+        // 2:1 is 2 dB down for each under the threshold. A knee of 20 bends over all of its
+        // 20 dB, and ends 10 dB above the line without one.
+        for (ratio, knee, db, out) in [(2.0, 0.0, -29.0, -29.0), (2.0, 0.0, -50.0, -70.0), (4.0, 0.0, -35.0, -50.0), (2.0, 20.0, -40.0, -42.5), (2.0, 20.0, -50.0, -60.0), (2.0, 20.0, -60.0, -80.0), (100.0, 0.0, -31.0, -91.0)] {
+            assert!((at(ratio, knee, db) - out).abs() < 0.01, "{ratio}:1 knee {knee}: {db} to {}", at(ratio, knee, db));
+        }
+    }
+
+    #[test]
+    fn hysteresis_and_hold_keep_it_open() {
+        for gate_mode in [GateMode::Level, GateMode::Voice] {
+            // Loud, then 3 dB under the threshold, with other settings halfway through that.
+            let open = |p: &Params, then: &Params| {
+                let (mut g, mut m) = (GateState::default(), Meters::default());
+                let mut run = |p: &Params, peak| sine(1000.0, 24_000, db2lin(peak)).chunks_mut(FRAME).for_each(|f| _ = g.run(p, None, 1.0, false, f, &mut m));
+                let peak = if gate_mode == GateMode::Level { -43.0 } else { -40.0 };
+                run(p, -10.0);
+                run(p, peak);
+                run(then, peak);
+                m.gate_open
+            };
+            let p = Params { gate_mode, gate_threshold_db: -40.0, gate_hold_ms: 0.0, gate_hysteresis_db: 6.0, ..Default::default() };
+            let none = Params { gate_hysteresis_db: 0.0, ..p.clone() };
+            let hold = Params { gate_hold_ms: 2000.0, ..none.clone() };
+            assert!(open(&p, &p) && !open(&none, &none) && open(&hold, &hold), "{gate_mode:?}");
+            assert!(!open(&hold, &none), "{gate_mode:?}: a hold turned down holds no longer than it says");
+        }
+    }
+
+    #[test]
+    fn a_broken_setting_does_not_stick() {
+        for gate_mode in [GateMode::Level, GateMode::Voice] {
+            for bad in [f32::NAN, f32::INFINITY, -f32::INFINITY] {
+                let p = Params { gate_mode, gate_hold_ms: 0.0, gate_ratio: 2.0, gate_threshold_db: -10.0, ..Default::default() };
+                let (mut g, mut m) = (GateState::default(), Meters::default());
+                g.run(&Params { gate_floor_db: bad, gate_ratio: 100.0, ..p.clone() }, None, 0.0, false, &mut [0.01; FRAME], &mut m);
+                let mut x = [0.0; FRAME];
+                for i in 0..50 {
+                    // Never the same level twice: each sample its own gain.
+                    x = std::array::from_fn(|j| 0.1 * 0.9999f32.powi(i * 480 + j as i32));
+                    g.run(&p, None, 0.0, false, &mut x, &mut m);
+                }
+                assert!(x.iter().all(|s| s.is_finite()) && x[479] > 0.0 && m.gate_gain_db.is_finite(), "{gate_mode:?} {bad}");
+            }
+        }
+    }
+
+    #[test]
     fn level_mode_keeps_its_times() {
         let p = Params { gate_mode: GateMode::Level, gate_threshold_db: -30.0, gate_hold_ms: 50.0, gate_attack_ms: 0.05, gate_release_ms: 20.0, ..Default::default() };
         // A burst that starts and ends inside a frame, in the quiet noise a gate is for.
@@ -383,9 +446,9 @@ mod tests {
         };
         let g = gain(&p);
         assert!(g(from - 100) < -59.0 && g(from + 48) > -0.1, "opens: {} {}", g(from - 100), g(from + 48));
-        // 10 ms of held peak, 5.7 ms down to 36 dB lower (hysteresis included), 50 ms of hold.
+        // 15 to 20 ms of held peak, 14.7 ms down to where it closes, 50 ms of hold.
         let shuts = (to..to + 9600).step_by(48).find(|&i| g(i) < -0.5).unwrap() - to;
-        assert!((2400 + 480..2400 + 480 + 1800).contains(&shuts), "holds for {} ms", shuts as f32 / 48.0);
+        assert!((2400 + 720 + 700..2400 + 960 + 850).contains(&shuts), "holds for {} ms", shuts as f32 / 48.0);
         // One time constant: a gate's gain is 63% of the way down.
         let one = 20.0 * (0.001f32 + 0.999 * (-1.0f32).exp()).log10();
         assert!((g(to + shuts + 20 * 48) - one).abs() < 0.8, "{} dB after one release, not {one}", g(to + shuts + 960));
@@ -407,6 +470,21 @@ mod tests {
             was = m.gate_open;
         }
         assert_eq!(shut, 1);
+        // Sung low: one high peak a period, each a little lower than the last.
+        for hz in [82.0, 110.0, 147.0] {
+            let x: Vec<f32> = (0..FRAME * 500).map(|i| {
+                let t = i as f32 / SR;
+                let at = std::f32::consts::TAU * (hz * t).fract();
+                (1..20).map(|k| (at * k as f32).cos() / k as f32).sum::<f32>() * db2lin(-20.0 - 9.0 * t) * (1.0 + 0.2 * (35.0 * t).sin())
+            }).collect();
+            let (mut g, mut m, mut was, mut shut) = (GateState::default(), Meters::default(), true, 0);
+            for f in x.chunks(FRAME) {
+                g.run(&p, None, 0.0, false, &mut f.to_vec(), &mut m);
+                shut += (was && !m.gate_open) as u32;
+                was = m.gate_open;
+            }
+            assert_eq!(shut, 1, "{hz} Hz");
+        }
     }
 
     #[test]
@@ -428,7 +506,7 @@ mod tests {
         let mut rng = Rng(5);
         let x: Vec<f32> = (0..FRAME * 100).map(|i| (rng.next() - 0.5) * if i / 9000 % 2 == 0 { 0.5 } else { 0.01 }).collect();
         let heard = |listen| {
-            let (mut g, mut m) = (GateState { listen, ..Default::default() }, Meters::default());
+            let (mut g, mut m) = (GateState { listen, was: listen, ..Default::default() }, Meters::default());
             let mut y = x.clone();
             y.chunks_mut(FRAME).for_each(|f| _ = g.run(&p, None, 1.0, false, f, &mut m));
             y
@@ -438,6 +516,38 @@ mod tests {
         let mut cut = Biquad::new(BandKind::LowCut, 300.0, std::f32::consts::FRAC_1_SQRT_2, 0.0);
         let mut top = Biquad::new(BandKind::HighCut, 20_000.0, std::f32::consts::FRAC_1_SQRT_2, 0.0);
         assert!(x.iter().zip(&det).all(|(x, d)| (top.run(cut.run(*x)) - d).abs() < 1e-6));
+    }
+
+    #[test]
+    fn bypass_shows_an_open_gate() {
+        let (mut chain, mut p) = (Chain::default(), Params { gate_threshold_db: -10.0, ..Default::default() });
+        for f in sine(300.0, FRAME * 100, 0.01).chunks_mut(FRAME) {
+            p.bypass = chain.meters.frames >= 90;
+            chain.process(&p, &Profiles::default(), f);
+            assert!(chain.meters.frames != 90 || chain.meters.gate_gain_db < -59.0);
+        }
+        assert_eq!((chain.meters.gate_open, chain.meters.gate_gain_db), (true, 0.0));
+    }
+
+    #[test]
+    fn listening_and_bypass_start_and_stop_without_a_click() {
+        // An expander half closed, after auto level turned the voice up.
+        let p = Params { denoise: false, rack: Default::default(), gate_ratio: 2.0, gate_lookahead_ms: 5.0, gate_sc_lo_hz: 300.0, agc_target_db: -10.0, vad_threshold: 0.0, ..Default::default() };
+        for part in [Some(Part::Removed), Some(Part::Detector), None] {
+            let (mut chain, mut y) = (Chain::default(), sine(310.0, FRAME * 400, 0.1));
+            for (i, f) in y.chunks_mut(FRAME).enumerate() {
+                let on = (300..350).contains(&i);
+                chain.listen = part.filter(|_| on).map_or(Listen::Off, Listen::Gate);
+                chain.process(&Params { bypass: on && part.is_none(), gate_threshold_db: if i < 200 { -40.0 } else { -10.0 }, ..p.clone() }, &Profiles::default(), f);
+                assert!(i != 299 || chain.meters.agc_db > 5.0 && chain.meters.gate_gain_db < -10.0);
+            }
+            for at in [300, 350] {
+                let highs = highs_db(&y[FRAME * (at - 1)..FRAME * (at + 5)]);
+                // Bypass opens the gate in 3 ms, as any attack does.
+                assert!(highs < if part.is_some() { -80.0 } else { -65.0 }, "{part:?} at {at}: {highs} dB over 10 kHz");
+            }
+            assert!(top_db(&y[FRAME * 340..FRAME * 350]) > -30.0, "{part:?} is heard");
+        }
     }
 
     /// The chain delays by exactly what the settings say it does.
@@ -461,7 +571,8 @@ mod tests {
                 assert!(((at(&p) - none) as f32 - p.latency_ms() * 48.0).abs() < 1e-3, "gate {gate} ms, clip guard {look} ms, true peak {true_peak}");
             }
         }
-        assert_eq!(at(&Params { bypass: true, gate_lookahead_ms: 5.0, ..bare }), none);
+        let limiter = Limiter { lookahead_ms: 2.0, true_peak: true, ..Default::default() };
+        assert_eq!(at(&Params { bypass: true, gate_lookahead_ms: 5.0, limiter, ..bare }), none);
     }
 
     /// Everything about the gate, auto level and the clip guard moved while a tone or a voice

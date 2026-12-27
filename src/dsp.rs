@@ -367,7 +367,7 @@ impl Chain {
             (self.class, self.meters.noise_match) = (None, None);
             self.gate.bypass(x);
             self.agc.bypass(x);
-            (self.meters.gate_open, self.meters.reason) = (true, "bypassed");
+            (self.meters.gate_open, self.meters.gate_gain_db, self.meters.reason) = (true, 0.0, "bypassed");
             self.meters.fx = Default::default();
             self.limit(x, p);
             return;
@@ -392,6 +392,7 @@ impl Chain {
         };
         let voice = self.gate.run(p, class, vad, self.pitch.singing(), x, &mut self.meters);
         if self.gate.listen.is_some() {
+            self.agc.bypass(x);
             self.limit(x, p);
             return;
         }
