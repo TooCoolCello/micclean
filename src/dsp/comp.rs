@@ -225,7 +225,15 @@ fn lines(from_db: f32, points: &[f32; STEPS], gain: &mut [f32]) {
     }
 }
 
-/// The side chain's filters that do something: low cut, high cut, bell.
+/// Turns the side chain's filters: low cut, high cut, bell.
+fn set_filters(c: &Comp, f: &mut [Biquad; 3]) {
+    let q = std::f32::consts::FRAC_1_SQRT_2;
+    f[0].set(BandKind::LowCut, c.sc_lo_hz, q, 0.0);
+    f[1].set(BandKind::HighCut, c.sc_hi_hz, q, 0.0);
+    f[2].set(BandKind::Bell, c.sc_bell_hz, c.sc_bell_q, c.sc_bell_db);
+}
+
+/// The ones that do something.
 fn filters_on(c: &Comp) -> [bool; 3] {
     [c.sc_lo_hz > 20.0, c.sc_hi_hz < 20_000.0, c.sc_bell_db != 0.0]
 }
@@ -381,10 +389,7 @@ impl CompState {
         if !fresh && sc(&c) != sc(&self.set) {
             self.was = Some((self.filters, filters_on(&self.set)));
         }
-        let q = std::f32::consts::FRAC_1_SQRT_2;
-        self.filters[0].set(BandKind::LowCut, c.sc_lo_hz, q, 0.0);
-        self.filters[1].set(BandKind::HighCut, c.sc_hi_hz, q, 0.0);
-        self.filters[2].set(BandKind::Bell, c.sc_bell_hz, c.sc_bell_q, c.sc_bell_db);
+        set_filters(&c, &mut self.filters);
         self.set = c;
     }
 
@@ -555,6 +560,18 @@ pub fn comp_out_db(c: &Comp, m: &FxMeter) -> f32 {
     // The meter has the mix in it.
     let wet = if c.mix > 0.0 { 20.0 * hi((db2lin(m.change_db) - 1.0 + c.mix) / c.mix, 1e-6).log10() } else { 0.0 };
     out_db(c, m.level_db, wet, m.gain_db)
+}
+
+/// How wide the bend at the threshold is, dB: a style can make it wider than `knee_db`.
+pub fn comp_knee_db(c: &Comp) -> f32 {
+    2.0 * Law::of(c).half
+}
+
+/// How much louder or quieter the side chain hears each frequency, dB.
+pub fn comp_hears_db(c: &Comp, hz: &[f32]) -> Vec<f32> {
+    let (mut filters, on) = ([Biquad::default(); 3], filters_on(c));
+    set_filters(c, &mut filters);
+    hz.iter().map(|&hz| filters.iter().zip(on).map(|(f, on)| if on { f.gain_db(hz) } else { 0.0 }).sum()).collect()
 }
 
 fn out_db(c: &Comp, in_db: f32, change_db: f32, auto_db: f32) -> f32 {
@@ -1006,6 +1023,18 @@ mod tests {
         let c = Comp { sc_lo_hz: 1000.0, lookahead_ms: 2.0, ..plain(CompStyle::Clean) };
         let heard = run(&sine(100.0, &[(-10.0, 1.0)]), |_| (c, Some(Part::Detector))).0;
         assert!((20.0 * rms(&heard[24_000..]).log10() + 53.0).abs() < 1.0, "a 100 Hz tone 40 dB down");
+    }
+
+    #[test]
+    fn the_drawn_side_chain_is_what_it_hears() {
+        let c = Comp { sc_lo_hz: 200.0, sc_hi_hz: 6000.0, sc_bell_hz: 1500.0, sc_bell_db: 9.0, sc_bell_q: 2.0, ..plain(CompStyle::Clean) };
+        let hz = [100.0, 200.0, 1000.0, 1500.0, 6000.0, 12_000.0];
+        for (hz, drawn) in hz.into_iter().zip(comp_hears_db(&c, &hz)) {
+            let x = sine(hz, &[(-20.0, 1.0)]);
+            let heard = run(&x, |_| (c, Some(Part::Detector))).0;
+            let is = 20.0 * (rms(&heard[24_000..]) / rms(&x[24_000..])).log10();
+            assert!((is - drawn).abs() < 0.1, "{hz} Hz: {is} dB, drawn {drawn}");
+        }
     }
 
     #[test]
