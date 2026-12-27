@@ -172,6 +172,8 @@ pub(crate) struct EchoRemover {
     gain_change_hangover: i32,
     refined_filter_output_last_selected: bool,
     work: Work,
+    /// MicClean patch: the last block went out at full gain in every band.
+    pub(crate) open: bool,
 }
 
 impl EchoRemover {
@@ -206,6 +208,7 @@ impl EchoRemover {
             gain_change_hangover: 0,
             refined_filter_output_last_selected: true,
             work: Work::default(),
+            open: false,
         }
     }
 
@@ -216,6 +219,16 @@ impl EchoRemover {
             echo_return_loss: -10.0 * (self.aec_state.erl_time_domain() as f64).log10(),
             echo_return_loss_enhancement: log2_to_db(self.aec_state.fullband_erle_log2()) as f64,
         }
+    }
+
+    /// MicClean patch: what `process_capture` puts out when `open` and nothing plays: the same
+    /// signal, one block later. Everything learned about the echo stays as it is.
+    pub(crate) fn pass_through(&mut self, capture: &mut Block) {
+        for ch in 0..self.num_capture_channels {
+            self.e_old[ch].copy_from_slice(capture.view(0, ch));
+        }
+        self.suppression_filter.pass_through(&self.y_old, capture);
+        self.y_old.copy_from_slice(&self.e_old);
     }
 
     /// Removes echo from a block of capture samples. The render signal in the
@@ -446,7 +459,9 @@ impl EchoRemover {
                 y_fft_for_suppression,
                 capture,
             );
+            self.open = high_bands_gain == 1.0 && g.iter().all(|&g| g == 1.0);
         } else {
+            self.open = false;
             let nearend_spectrum: &[[f32; FFT_LENGTH_BY_2_PLUS_1]] =
                 if self.aec_state.usable_linear_estimate() {
                     e2

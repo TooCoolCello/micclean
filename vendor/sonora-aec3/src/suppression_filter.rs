@@ -170,6 +170,27 @@ impl SuppressionFilter {
         }
     }
 
+    /// MicClean patch: `apply_gain` at full gain in every band, without the FFTs. The output is
+    /// the previous block (`old`, per channel, band 0) and the overlap is left as they would.
+    pub(crate) fn pass_through(&mut self, old: &[[f32; FFT_LENGTH_BY_2]], capture: &mut Block) {
+        for (ch, old) in old.iter().enumerate() {
+            let x = capture.view_mut(0, ch);
+            for i in 0..FFT_LENGTH_BY_2 {
+                self.e_output_old[0][ch][i] =
+                    x[i] * K_SQRT_HANNING[FFT_LENGTH_BY_2 + i] * FFT_LENGTH_BY_2 as f32;
+            }
+            x.copy_from_slice(old);
+            for b in 1..capture.num_bands() {
+                capture.view_mut(b, ch).swap_with_slice(&mut self.e_output_old[b][ch]);
+            }
+            for b in 0..capture.num_bands() {
+                for sample in capture.view_mut(b, ch) {
+                    *sample = sample.clamp(-32768.0, 32767.0);
+                }
+            }
+        }
+    }
+
     /// Applies the suppression gain and comfort noise to the error signal.
     pub(crate) fn apply_gain(
         &mut self,

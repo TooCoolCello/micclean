@@ -861,6 +861,55 @@ mod tests {
         assert!(removed > 15.0, "only {removed:.0} dB of speaker echo removed");
     }
 
+    #[test]
+    fn the_echo_canceller_rests_while_nothing_plays() {
+        // Speakers: music for 8 s, nothing for 4 (you talk), music again. The far end comes in the
+        // bursts a loopback delivers: nothing, then two frames at once.
+        let sec = SR as usize;
+        let pink = read_wav("tests/fixtures/pink.wav");
+        let take = |from: usize| pink.iter().cycle().skip(from).take(14 * sec).copied().collect::<Vec<f32>>();
+        let gap = 8 * sec..12 * sec;
+        let only = |x: Vec<f32>, silent: bool| -> Vec<f32> { x.into_iter().enumerate().map(|(i, s)| if gap.contains(&i) == silent { 0.0 } else { s }).collect() };
+        let music = only(at_db(&take(0), -20.0), true);
+        let voice = only(at_db(&take(3 * sec), -46.0), false);
+        let echo = at_db(&room(&music), -50.0);
+        let mic: Vec<f32> = voice.iter().zip(&echo).map(|(a, b)| a + b).collect();
+        let run = |far: &[f32]| {
+            let cfg = StreamConfig::new(SR as u32, 1);
+            let mut apm = new_apm(SR as u32, Some(SR as u32));
+            let (mut out, mut scratch, mut us) = (vec![0.0f32; far.len()], [0.0f32; FRAME], Vec::new());
+            for k in 0..far.len() / FRAME {
+                let at = |k: usize| k * FRAME..(k + 1) * FRAME;
+                let t = Instant::now();
+                for f in if k % 2 == 1 { k - 1..k + 1 } else { 0..0 } {
+                    apm.process_render_f32_with_config(&[&far[at(f)]], &cfg, &cfg, &mut [&mut scratch]).unwrap();
+                }
+                capture(&mut apm, &mut mic[at(k)].to_vec(), db2lin(20.0), &cfg, &cfg, &mut out[at(k)]);
+                us.push(t.elapsed().as_secs_f32() * 1e6);
+            }
+            (out, us)
+        };
+        let (out, us) = run(&music);
+        // From half a second into the gap (rest starts at 1 s) to its end: the voice as it is
+        // with nothing played at all, so no click, no other delay.
+        let (alone, _) = run(&vec![0.0; music.len()]);
+        let talk = gap.start + sec / 2..gap.end;
+        let off = alone[talk.clone()].iter().zip(&out[talk]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off < 1e-6, "the voice changes by {off} while nothing plays");
+        // The echo is held down as well as before, from the first moment the voice is out of the way.
+        let left = |r: std::ops::Range<usize>| level_db(&out[r]) - level_db(&echo);
+        let (before, after) = (left(5 * sec..8 * sec), left(gap.end + sec / 10..gap.end + sec));
+        assert!(before < -15.0 && after < before + 3.0, "echo left: {before:.1} dB, after the gap {after:.1} dB");
+        let median = |r: std::ops::Range<usize>| {
+            let mut v: Vec<f32> = us[r].chunks(2).map(|two| two.iter().sum()).collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let (busy, rest) = (median(300..800), median(920..1200));
+        assert!(rest < busy / 2.0, "{rest} us at rest, {busy} us with music");
+        println!("off {off:e}, echo left {before:.1} / {after:.1} dB, {busy:.1} us busy, {rest:.1} us at rest per two frames");
+    }
+
     /// Mono 48 kHz WAV samples (16-bit or float).
     fn read_wav(path: &str) -> Vec<f32> {
         let b = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));

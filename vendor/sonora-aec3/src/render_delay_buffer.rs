@@ -159,7 +159,14 @@ impl RenderDelayBuffer {
     }
 
     /// Inserts a block into the buffer.
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, block: &Block) -> BufferingEvent {
+        self.insert_or_skip(block, false)
+    }
+
+    /// MicClean patch: `silent` when this block and all the buffer holds are silence. The buffer
+    /// then only moves on and keeps the silence it has.
+    pub(crate) fn insert_or_skip(&mut self, block: &Block, silent: bool) -> BufferingEvent {
         self.render_call_counter += 1;
         if self.delay.is_some() {
             if !self.last_call_was_render {
@@ -194,7 +201,9 @@ impl RenderDelayBuffer {
         }
 
         // Insert the new render block into the specified position.
-        self.insert_block(block, previous_write);
+        if !silent {
+            self.insert_block(block, previous_write);
+        }
 
         if event != BufferingEvent::None {
             self.reset();

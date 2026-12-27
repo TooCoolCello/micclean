@@ -16,6 +16,13 @@ use crate::render_delay_buffer::{BufferingEvent, RenderDelayBuffer};
 use crate::render_delay_controller::RenderDelayController;
 use sonora_simd::SimdBackend;
 
+/// MicClean patch: render samples up to this (FloatS16) count as silence. The noise gate of
+/// AEC3's own echo estimate is a little higher: `noise_gate_power` is a sine of 2.6.
+const SILENCE: f32 = 2.0;
+/// MicClean patch: so many silent render blocks (1 s) before the canceller rests. The render
+/// buffer (167 blocks) then holds nothing else and the tails of its filters are gone.
+const REST_AFTER: usize = 250;
+
 /// Block-level echo cancellation processor.
 #[derive(Debug)]
 pub struct BlockProcessor {
@@ -30,6 +37,8 @@ pub struct BlockProcessor {
     render_event: BufferingEvent,
     capture_call_counter: usize,
     estimated_delay: Option<DelayEstimate>,
+    /// MicClean patch: silent render blocks in a row.
+    silent_blocks: usize,
 }
 
 /// Metrics output from the block processor.
@@ -102,6 +111,7 @@ impl BlockProcessor {
             render_event: BufferingEvent::None,
             capture_call_counter: 0,
             estimated_delay: None,
+            silent_blocks: 0,
         }
     }
 
@@ -169,6 +179,17 @@ impl BlockProcessor {
             dc.reset(false);
         }
 
+        // MicClean patch: nothing has played for a while and nothing is being held down, so there
+        // is no echo to find or remove. The first block with sound in it ends this at once.
+        if self.silent_blocks >= REST_AFTER
+            && self.echo_remover.open
+            && !echo_path_variability.audio_path_changed()
+            && linear_output.is_none()
+        {
+            self.echo_remover.pass_through(capture_block);
+            return;
+        }
+
         let has_delay_estimator = !self.config.delay.use_external_delay_estimator;
         if has_delay_estimator {
             let dc = self
@@ -215,7 +236,14 @@ impl BlockProcessor {
     pub fn buffer_render(&mut self, block: &Block) {
         debug_assert_eq!(num_bands_for_rate(self.sample_rate_hz), block.num_bands());
 
-        self.render_event = self.render_buffer.insert(block);
+        let sound = (0..block.num_bands()).any(|band| {
+            (0..block.num_channels())
+                .any(|ch| block.view(band, ch).iter().fold(0.0f32, |peak, x| peak.max(x.abs())) > SILENCE)
+        });
+        self.silent_blocks = if sound { 0 } else { self.silent_blocks + 1 };
+        self.render_event = self
+            .render_buffer
+            .insert_or_skip(block, self.silent_blocks >= REST_AFTER);
 
         self.metrics
             .update_render(self.render_event != BufferingEvent::None);
