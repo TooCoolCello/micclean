@@ -19,6 +19,8 @@ const WARM: u32 = 10;
 /// Frames without a voice or a note until DeepFilterNet may leave out work on what it takes for noise:
 /// any sooner and soft notes start late.
 const IDLE: u32 = 100;
+/// How far down an empty room goes at least, dB.
+const EMPTY_DB: f32 = 30.0;
 
 pub struct Noise {
     rnn: Rnn,
@@ -214,8 +216,10 @@ struct Guard {
     age: u32,
     /// How loud each harmonic of it came out last.
     was: [f32; HARMONICS],
-    /// For how many frames nobody has said or sung anything.
+    /// For how many frames nobody has said or sung anything, and how much this is only the room,
+    /// 0 to 1.
     idle: u32,
+    empty: f32,
     /// The voice detector's last peak, falling: a whisper keeps it jumping, clicks and hum don't.
     hint: f32,
     /// How much of the noise removal each bin gets, and the settings it was worked out from.
@@ -238,6 +242,7 @@ impl Default for Guard {
             age: 99,
             was: [0.0; HARMONICS],
             idle: 0,
+            empty: 0.0,
             hint: 0.0,
             amount: [1.0; BINS],
             amount_for: [1.0; 6],
@@ -329,6 +334,28 @@ impl Guard {
         self.age = if held && f0.is_some() { 0 } else { self.age.saturating_add(1) };
         self.f0 = f0.filter(|_| held).unwrap_or(0.0);
         self.idle = if vad < 0.3 && self.miss > 5 { self.idle.saturating_add(1) } else { 0 };
+        let empty = if self.idle > IDLE { 1.0 - self.stands_out(now.pitch) } else { 0.0 };
+        self.empty = (self.empty + 0.1).min(empty).max(0.0);
+    }
+
+    /// How far something stands out of the room's noise: 0 not at all, 1 clearly.
+    fn stands_out(&self, pitch: &Pitch) -> f32 {
+        // the pitch of a soft note shows before the note does
+        if pitch.costs[YIN_TMIN..=YIN_TMAX].iter().any(|c| *c < 0.5) {
+            return 1.0;
+        }
+        let (now, room) = (&self.power, &self.room);
+        let mut most = 0.0f32;
+        let mut from = 3;
+        for to in PARTS {
+            let over: f32 = now[from..to].iter().zip(&room[from..to]).map(|(p, r)| p / (r + 1e-18)).sum();
+            most = most.max(over / (to - from) as f32 / 1.6);
+            from = to;
+        }
+        for (p, r) in now[3..TOP].windows(3).zip(room[3..TOP].windows(3)) {
+            most = most.max((p[0] + p[1] + p[2]) / (r[0] + r[1] + r[2] + 1e-18) / 5.0);
+        }
+        (most - 1.0).clamp(0.0, 1.0)
     }
 
     /// What a Wiener filter would leave of a bin.
@@ -411,6 +438,13 @@ impl Guard {
             for (y, x) in y.iter_mut().zip(&self.power) {
                 let left = (y.norm_sqr() / (x + 1e-18) + 1e-12).min(1.0);
                 *y *= exp2(0.5 * strict * log2(left));
+            }
+        }
+        // an engine now and then takes a swelling fan for something
+        if self.empty > 0.0 {
+            let most = db2lin(-2.0 * EMPTY_DB * self.empty);
+            for (y, x) in y.iter_mut().zip(&self.power) {
+                *y *= (most * x / (y.norm_sqr() + 1e-18)).min(1.0).sqrt();
             }
         }
         let limit = if p.denoise_limit_db < 60.0 { db2lin(-p.denoise_limit_db) } else { 0.0 };

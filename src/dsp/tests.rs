@@ -150,6 +150,13 @@ fn bench_stages() {
         let mut chain = Chain::default();
         bench(&format!("chain + {name}"), &mut |x| chain.process(&p, &prof, x));
     }
+    for denoiser in [Denoiser::RNNoise, Denoiser::DeepFilterNet] {
+        for (name, denoise_guard, viz) in [("", 1.0, false), (", no guard", 0.0, false), (", window up", 1.0, true)] {
+            let p = Params { denoise: true, denoiser, denoise_guard, ..off.clone() };
+            let mut chain = Chain { viz, ..Chain::default() };
+            bench(&format!("chain + {denoiser:?}{name}"), &mut |x| chain.process(&p, &prof, x));
+        }
+    }
     let mut p = Params::default();
     p.rack.iter_mut().flatten().for_each(|s| s.on = true);
     let mut chain = Chain::default();
@@ -677,6 +684,17 @@ fn the_guard_keeps_a_soft_note_and_only_that() {
         assert!(chain.meters.holding && kept > -3.0, "{denoiser:?} left {kept} dB of the note");
         assert!(denoiser == Denoiser::RNNoise || lost < -10.0, "nothing to guard: {lost} dB");
         assert!(hiss < -30.0, "{denoiser:?} left {hiss} dB of the hiss");
+    }
+}
+
+#[test]
+fn an_empty_room_goes_quiet_whatever_the_engine_thinks() {
+    // a very quiet room, which DeepFilterNet alone mostly leaves as it is
+    let x = noise(FRAME * 500, 0.0002, &mut 7);
+    for denoiser in [Denoiser::RNNoise, Denoiser::DeepFilterNet] {
+        let (y, _) = run(&Params { denoise: true, denoiser, ..only("none") }, &Profiles::default(), &x);
+        let left = rms_db(&y[FRAME * 300..]) - rms_db(&x[FRAME * 300..]);
+        assert!(left < -28.0, "{denoiser:?} left {left} dB of the room");
     }
 }
 
