@@ -17,7 +17,9 @@ mod sat;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Scope, Side};
+#[cfg(test)]
+pub use analysis::Profile;
+pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profiles, Scope, Side};
 pub use comp::{comp_curve_db, comp_hears_db, comp_knee_db, comp_out_db};
 pub use deess::deess_response_db;
 pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, heard_response, match_bands};

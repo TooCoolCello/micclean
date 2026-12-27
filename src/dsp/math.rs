@@ -15,6 +15,7 @@ pub fn peak_db(x: &[f32]) -> f32 {
     20.0 * x.iter().fold(1e-6f32, |m, s| m.max(s.abs())).log10()
 }
 
+#[cfg(test)]
 pub fn rms_db(x: &[f32]) -> f32 {
     let ms = x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32;
     10.0 * (ms + 1e-12).log10()

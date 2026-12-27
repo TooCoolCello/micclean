@@ -329,6 +329,7 @@ impl Rnn {
     }
 
     /// Forgets everything it heard.
+    #[cfg(test)]
     pub fn reset(&mut self) {
         *self.st = State::new();
     }
