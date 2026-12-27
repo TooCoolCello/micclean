@@ -1,13 +1,14 @@
 //! Tone's controls: the graph and the picked band's knobs.
 
+use super::spectrum::{self, Spectrum};
 use super::Cx;
-use crate::dsp::{self, BANDS, Band, BandKind, Bands, SPEC_BINS, SPEC_LO, SPEC_SPAN, Spec, Tone};
+use crate::dsp::{self, BANDS, Band, BandKind, Bands, Tone};
 use crate::graphs::band_fill;
 use crate::ui;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
-const F_LO: f32 = 20.0;
-const F_HI: f32 = 20_000.0;
+const F_LO: f32 = spectrum::LO;
+const F_HI: f32 = spectrum::HI;
 /// The EQ graph spans +-18 dB.
 const RANGE: f32 = 18.0;
 /// EQ curve resolution, log-spaced over F_LO..F_HI.
@@ -33,7 +34,8 @@ pub fn show(ui: &mut egui::Ui, editor: &mut EqEditor, t: &mut Tone, cx: &mut Cx)
     let p = ui::pal(ui);
     ui.label(RichText::new("Parametric EQ over your live output spectrum. Drag dots directly or turn the band knobs.").color(p.text_mu));
     ui.add_space(4.0);
-    editor.show(ui, &mut t.bands, &cx.m.spec_out);
+    editor.spectrum.update(cx.scope, cx.id, ui.input(|i| i.stable_dt));
+    editor.show(ui, &mut t.bands);
 }
 
 /// Selection, drag and menu state of the EQ editor, plus its cached curves.
@@ -48,6 +50,7 @@ pub struct EqEditor {
     cache_key: Option<Bands>,
     curves: [Vec<f32>; BANDS],
     sum: Vec<f32>,
+    spectrum: Spectrum,
 }
 
 impl EqEditor {
@@ -68,7 +71,7 @@ impl EqEditor {
 
     /// Right-click empty space: add a bell. Right-click a band: its menu. Drag: frequency and
     /// gain. Scroll on a band: Q. The selected band's controls sit under the graph.
-    pub fn show(&mut self, ui: &mut egui::Ui, bands: &mut Bands, spec: &Spec) {
+    pub fn show(&mut self, ui: &mut egui::Ui, bands: &mut Bands) {
         let pal = ui::pal(ui);
         let live = ui.is_enabled();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 230.0), Sense::click_and_drag());
@@ -172,13 +175,16 @@ impl EqEditor {
             painter.text(Pos2::new(rect.right() - 4.0, y - 1.0), Align2::RIGHT_BOTTOM, t, FontId::proportional(10.0), pal.text2);
         }
 
-        // Output spectrum behind the curve, on its own -90..0 dBFS scale.
+        // The sound behind the curve, on its own -90..0 dBFS scale: filled what comes out, a thin
+        // line what goes in.
         let y_spec = |db: f32| rect.bottom() - rect.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0);
-        let spec_pts: Vec<Pos2> = (0..SPEC_BINS)
-            .map(|i| Pos2::new(x_of(SPEC_LO * SPEC_SPAN.powf((i as f32 + 0.5) / SPEC_BINS as f32)), y_spec(spec.0[i])))
-            .collect();
-        painter.add(band_fill(spec_pts.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.seg.gamma_multiply(0.75)));
-        painter.add(Shape::line(spec_pts, Stroke::new(1.0, pal.accent.gamma_multiply(0.45))));
+        let line = |v: &[f32]| -> Vec<Pos2> {
+            v.iter().enumerate().map(|(i, &db)| Pos2::new(rect.left() + rect.width() * i as f32 / (v.len() - 1) as f32, y_spec(db))).collect()
+        };
+        let (before, after) = (line(&self.spectrum.before), line(&self.spectrum.after));
+        painter.add(band_fill(after.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.seg.gamma_multiply(0.75)));
+        painter.add(Shape::line(before, Stroke::new(1.0, pal.text2.gamma_multiply(0.4))));
+        painter.add(Shape::line(after, Stroke::new(1.0, pal.accent.gamma_multiply(0.45))));
 
         let x_at = |k: usize| rect.left() + rect.width() * k as f32 / (POINTS - 1) as f32;
         if let Some(i) = self.selected.filter(|&i| bands[i].is_some()) {

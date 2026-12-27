@@ -149,7 +149,9 @@ impl Shot {
         app.inputs = vec!["Microphone".into()];
         app.outputs = vec!["CABLE Input".into(), "Headphones".into()];
         let canvas = Canvas { size, scale: 1.0, textures: HashMap::new(), pixels: Vec::new() };
-        Self { app, ctx, canvas, chain: Default::default(), clip, frame: 0, start: Instant::now(), prims: Vec::new() }
+        let mut chain = dsp::Chain::default();
+        chain.scope = Some(app.shared.lock().unwrap().scope.clone());
+        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), prims: Vec::new() }
     }
 
     /// `secs` of the recording and the frames painted meanwhile, the first with `events`.

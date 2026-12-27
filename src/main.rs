@@ -657,6 +657,8 @@ struct App {
     eq_ui: panels::EqEditor,
     /// The open step's moving graph.
     trace: panels::Trace,
+    /// Shared::scope.
+    scope: Arc<dsp::Scope>,
     learn_msg: String,
     meters: Meters,
     last_frames: u64,
@@ -865,6 +867,7 @@ impl App {
         let installed = updater.installed();
         let mut app = Self {
             saved,
+            scope: shared.scope.clone(),
             shared: Arc::new(Mutex::new(shared)),
             engine: None,
             engine_devices: Devices::default(),
@@ -3153,6 +3156,7 @@ impl App {
             id: 0,
             on: true,
             trace: &self.trace,
+            scope: &self.scope,
             can_hear: self.saved.devices.monitor.is_some(),
             heard: self.listen_shown,
             listen: &mut self.listen_hold,
@@ -3512,6 +3516,7 @@ impl App {
             id,
             on,
             trace: &self.trace,
+            scope: &self.scope,
             can_hear: self.saved.devices.monitor.is_some(),
             heard: self.listen_shown,
             listen: &mut self.listen_hold,

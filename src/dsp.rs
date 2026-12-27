@@ -16,14 +16,14 @@ mod sat;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use analysis::{Kind, Learner, NoiseProfile, Profile, Profiles};
+pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Scope, Side};
 pub use comp::comp_curve_db;
 pub use eq::{BANDS, Band, BandKind, Bands, band_response, eq_curve};
 pub use math::db2lin;
 pub use params::*;
 pub use sat::AIR_MAX_DB;
 
-use analysis::{Analyzer, Match, Pitch};
+use analysis::{Match, Pitch};
 use math::peak_db;
 use nnnoiseless::DenoiseState;
 use std::sync::{Arc, Mutex};
@@ -191,8 +191,10 @@ pub struct Chain {
     pub plugins: crate::plugins::Procs,
     lim: level::LimitState,
     pub listen: Listen,
-    /// Slot::id of the EQ whose band movements go to the meters.
+    /// Slot::id of the effect whose panel is open: what goes in and out goes to `scope`, and an
+    /// EQ's band movements to the meters.
     pub watch: u32,
+    pub scope: Option<Arc<Scope>>,
     pub meters: Meters,
 }
 
@@ -221,6 +223,7 @@ impl Default for Chain {
             lim: Default::default(),
             listen: Listen::Off,
             watch: 0,
+            scope: None,
             meters: Meters::default(),
         }
     }
@@ -406,6 +409,8 @@ impl Chain {
                 Listen::Fx(id, part) if id == slot.id => Some(part),
                 _ => None,
             };
+            let scope = self.scope.as_ref().filter(|_| self.viz && self.watch == slot.id);
+            let before = scope.map(|_| <[f32; FRAME]>::try_from(&*x).unwrap());
             match &slot.fx {
                 Fx::Eq(t) => {
                     st.eq.run(t, listen, x, m);
@@ -426,6 +431,9 @@ impl Chain {
                     let e_out = x.iter().map(|s| s * s).sum::<f32>();
                     m.change_db = if e_in > 1e-9 { 10.0 * (e_out.max(1e-12) / e_in).log10() } else { 0.0 };
                 }
+            }
+            if let (Some(s), Some(b)) = (scope, before) {
+                s.push(&b, x);
             }
             if listen.is_some() {
                 break;

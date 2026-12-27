@@ -61,6 +61,8 @@ pub struct Shared {
     /// One part of the chain to play by itself, and the effect whose panel is open.
     pub listen: crate::dsp::Listen,
     pub watch: u32,
+    /// The sound around that effect, for its spectrum.
+    pub scope: Arc<crate::dsp::Scope>,
     pub latency: Arc<Latency>,
     pub meters: Meters,
     /// Peak (linear) of each input channel since the GUI last looked, before one is picked,
@@ -333,6 +335,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
         // ponytail: with Auto level off the meter reads 0, so it starts there; it climbs back
         // within a few seconds once turned on.
         chain.set_agc(sh.meters.agc_db);
+        chain.scope = Some(sh.scope.clone());
         sh.new_profiles = Some(sh.profiles.clone());
     }
     let frame_in = rate as usize / 100;

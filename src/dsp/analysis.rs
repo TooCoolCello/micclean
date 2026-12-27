@@ -7,6 +7,7 @@ use realfft::{RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Kind {
@@ -227,7 +228,8 @@ fn yin_any(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
 
 const NFFT: usize = 2048;
 
-/// Rolling 2048-point (43 ms) Hann FFT. Bin powers are scaled so a full-scale sine reads 0 dB.
+/// Rolling Hann FFT, 2048 points (43 ms) in the chain. Bin powers are scaled so a full-scale
+/// sine reads 0 dB.
 pub struct Analyzer {
     fft: Arc<dyn RealToComplex<f32>>,
     hist: Vec<f32>,
@@ -242,15 +244,21 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn new() -> Self {
-        let fft = RealFftPlanner::new().plan_fft_forward(NFFT);
-        let win = (0..NFFT)
-            .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / NFFT as f32).cos())
+        Self::sized(NFFT)
+    }
+
+    /// Over the last `n` samples: more of them tell closer frequencies apart, but follow the
+    /// sound more slowly.
+    pub fn sized(n: usize) -> Self {
+        let fft = RealFftPlanner::new().plan_fft_forward(n);
+        let win = (0..n)
+            .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos())
             .collect();
         let spec = fft.make_output_vec();
         let bins = |lo: f32, hi: f32| {
-            let df = SR / NFFT as f32;
-            let a = ((lo / df) as usize).min(NFFT / 2);
-            a..((hi / df).ceil() as usize).clamp(a + 1, NFFT / 2 + 1)
+            let df = SR / n as f32;
+            let a = ((lo / df) as usize).min(n / 2);
+            a..((hi / df).ceil() as usize).clamp(a + 1, n / 2 + 1)
         };
         let bar = |i: usize| SPEC_LO * SPEC_SPAN.powf(i as f32 / SPEC_BINS as f32);
         Self {
@@ -258,7 +266,7 @@ impl Analyzer {
             spec,
             buf: fft.make_input_vec(),
             fft,
-            hist: vec![0.0; NFFT],
+            hist: vec![0.0; n],
             win,
             bands: (0..NB).map(|i| bins(band_edge(i), band_edge(i + 1))).collect(),
             bars: (0..SPEC_BINS).map(|i| bins(bar(i), bar(i + 1))).collect(),
@@ -268,19 +276,40 @@ impl Analyzer {
     /// Keeps the sound for the next `run`, which may be frames away.
     pub fn push(&mut self, x: &[f32]) {
         self.hist.copy_within(x.len().., 0);
-        self.hist[NFFT - x.len()..].copy_from_slice(x);
+        let old = self.hist.len() - x.len();
+        self.hist[old..].copy_from_slice(x);
     }
 
-    /// The spectrum of the last 43 ms, for `features` and `display`.
+    /// Takes the last samples from a scope instead.
+    pub fn load(&mut self, scope: &Scope, side: Side) {
+        scope.read(side, &mut self.hist);
+    }
+
+    /// The spectrum of the samples it has, for `features`, `display` and `level`.
     pub fn run(&mut self) {
         for ((b, h), w) in self.buf.iter_mut().zip(&self.hist).zip(&self.win) {
             *b = h * w;
         }
         self.fft.process(&mut self.buf, &mut self.spec).expect("fft sizes are fixed");
-        const NORM: f32 = 16.0 / (NFFT * NFFT) as f32;
+        let norm = 16.0 / (self.hist.len() * self.hist.len()) as f32;
         for (p, c) in self.power.iter_mut().zip(&self.spec) {
-            *p = c.norm_sqr() * NORM;
+            *p = c.norm_sqr() * norm;
         }
+    }
+
+    /// The loudest level from `lo` to `hi` Hz, in dB. A smooth curve runs between the bins, so a
+    /// picture that zooms in closer than they are apart shows no steps.
+    pub fn level(&self, lo: f32, hi: f32) -> f32 {
+        let last = self.power.len() - 1;
+        let db = |i: isize| 3.0103 * log2(self.power[i.unsigned_abs().min(last)] + 1e-12);
+        let between = |x: f32| {
+            let (i, t) = (x as isize, x.fract());
+            let [a, b, c, d] = [db(i - 1), db(i), db(i + 1), db(i + 2)];
+            b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+        };
+        let bin = |f: f32| (f * self.hist.len() as f32 / SR).clamp(0.0, last as f32);
+        let (a, b) = (bin(lo), bin(hi));
+        (a.ceil() as isize..=b as isize).fold(between(a).max(between(b)), |m, i| m.max(db(i)))
     }
 
     /// Classifier features: mean log power in 16 log-spaced bands, 100 Hz..12 kHz.
@@ -296,6 +325,52 @@ impl Analyzer {
         for (v, bins) in spec.0.iter_mut().zip(&self.bars) {
             let peak = self.power[bins.clone()].iter().fold(0.0f32, |m, &p| m.max(p));
             *v = (3.0103 * log2(peak + 1e-12)).max(*v - 0.6);
+        }
+    }
+}
+
+/// Before or after the effect.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+    In,
+    Out,
+}
+
+/// The last third of a second going into and coming out of the effect whose panel is open. The
+/// audio thread only writes the samples down; the window works out the spectrum it draws from
+/// them, as fine as it likes. No lock: a reader takes the newest samples, far from where the
+/// next ones land.
+pub struct Scope {
+    /// Samples written so far, on both sides.
+    pos: AtomicUsize,
+    ring: [Box<[AtomicU32]>; 2],
+}
+
+/// Twice the longest spectrum, so the writer has 170 ms to go before it reaches a reader.
+const RING: usize = 16_384;
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self { pos: AtomicUsize::new(0), ring: std::array::from_fn(|_| (0..RING).map(|_| AtomicU32::new(0)).collect()) }
+    }
+}
+
+impl Scope {
+    pub fn push(&self, before: &[f32], after: &[f32]) {
+        let pos = self.pos.load(Ordering::Relaxed);
+        for (ring, x) in self.ring.iter().zip([before, after]) {
+            for (i, s) in x.iter().enumerate() {
+                ring[(pos + i) % RING].store(s.to_bits(), Ordering::Relaxed);
+            }
+        }
+        self.pos.store(pos + before.len(), Ordering::Release);
+    }
+
+    /// The newest samples, oldest first; at most 8192.
+    pub fn read(&self, side: Side, out: &mut [f32]) {
+        let from = self.pos.load(Ordering::Acquire) + RING - out.len();
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = f32::from_bits(self.ring[side as usize][(from + i) % RING].load(Ordering::Relaxed));
         }
     }
 }
@@ -404,5 +479,26 @@ mod tests {
         }
         assert!((1000..3000).contains(&voiced), "{voiced} voiced: the cases don't cover both");
         assert_eq!(yin(&[0.0; YIN_N], 16_000.0), None);
+    }
+
+    #[test]
+    fn a_scope_tells_low_notes_apart_and_reads_true_levels() {
+        let scope = Scope::default();
+        let tone = |f: f32, db: f32, n: usize| (std::f32::consts::TAU * f * n as f32 / SR).sin() * 10f32.powf(db / 20.0);
+        for k in 0..60 {
+            let before: [f32; FRAME] = std::array::from_fn(|i| tone(60.0, -20.0, k * FRAME + i) + tone(90.0, -20.0, k * FRAME + i));
+            scope.push(&before, &before.map(|s| s * 0.5));
+        }
+        let mut an = Analyzer::sized(8192);
+        let mut at = |side, f: f32| {
+            an.load(&scope, side);
+            an.run();
+            an.level(f, f)
+        };
+        let (a, gap, b) = (at(Side::In, 60.0), at(Side::In, 75.0), at(Side::In, 90.0));
+        assert!((a + 20.0).abs() < 1.5 && (b + 20.0).abs() < 1.5, "60 Hz {a:.1} dB, 90 Hz {b:.1} dB");
+        assert!(gap < a - 10.0, "75 Hz {gap:.1} dB");
+        assert!((at(Side::Out, 60.0) - a + 6.02).abs() < 0.05);
+        assert!(at(Side::In, 5000.0) < -90.0);
     }
 }

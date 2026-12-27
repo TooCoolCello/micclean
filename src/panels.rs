@@ -8,6 +8,7 @@ mod gate;
 mod level;
 mod limiter;
 mod noise;
+mod spectrum;
 mod warmth;
 
 pub use eq::EqEditor;
@@ -16,7 +17,7 @@ pub use level::show as level;
 pub use limiter::show as limiter;
 pub use noise::show as noise;
 
-use crate::dsp::{Fx, FxMeter, Listen, Meters, Part};
+use crate::dsp::{Fx, FxMeter, Listen, Meters, Part, Scope};
 use crate::ui;
 use eframe::egui::{self, Align2, FontId, Pos2, RichText, Sense, Shape, Stroke, Vec2};
 use std::collections::VecDeque;
@@ -29,6 +30,8 @@ pub struct Cx<'a> {
     pub id: u32,
     pub on: bool,
     pub trace: &'a Trace,
+    /// The sound around the open rack effect.
+    pub scope: &'a Scope,
     /// "Hear myself" is on, so there's something to listen on.
     pub can_hear: bool,
     /// What's being listened to, and what a held button asks for this frame.
