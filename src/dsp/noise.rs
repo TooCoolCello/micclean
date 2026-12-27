@@ -19,12 +19,15 @@ const WARM: u32 = 10;
 /// Frames without a voice or a note until DeepFilterNet may leave out work on what it takes for noise:
 /// any sooner and soft notes start late.
 const IDLE: u32 = 100;
+/// Frames in which nothing stood out until it doesn't run at all. Any sooner and it hears more of the
+/// odd louder frame than of the room, and is slow to know a voice after that.
+const STILL: u32 = 10;
 /// How far down an empty room goes at least, dB.
 const EMPTY_DB: f32 = 30.0;
 
 pub struct Noise {
     rnn: Rnn,
-    dfn: Dfn,
+    pub(super) dfn: Dfn,
     /// The raw frame, late by the one frame the engines are.
     dry: [f32; FRAME],
     /// Whether the cleaned sound is in, and whether that is DeepFilterNet's: 0 or 1, and it fades
@@ -92,15 +95,29 @@ impl Noise {
         let now = Now { p, pitch: &self.pitch, keep: class == Some(Match::Keep), viz };
 
         let mut wet = [0.0; FRAME];
-        let vad = if light { self.rnn.process(&input, |x, y, vad| guard.run(&now, true, vad, x, y, meters), &mut wet) } else { self.rnn.voice(&input) };
+        let vad = if light {
+            let shape = |x: &Bins, y: &mut Bins, vad| {
+                guard.hear(&now, vad, x);
+                guard.run(&now, x, y, meters);
+            };
+            self.rnn.process(&input, shape, &mut wet)
+        } else {
+            self.rnn.voice(&input)
+        };
 
         if heard && (deep || self.deep_mix > 0.0) {
             self.dfn.level = gain;
+            let x = self.dfn.take(&input);
+            if !light {
+                guard.hear(&now, vad, x);
+            }
+            let vad = guard.vad;
             self.dfn.hold = guard.age <= 5;
             self.dfn.skip = guard.idle > IDLE && vad < 0.3 && f0.is_none();
+            self.dfn.rest = guard.still > STILL && !light;
             let used = self.deep_mix.max(deep_to) > 0.0;
             let mut full = [0.0; FRAME];
-            self.dfn.process(&input, |x, y, _| if used { guard.run(&now, !light, vad, x, y, meters) }, &mut full);
+            self.dfn.put(|x, y, _| if used { guard.run(&now, x, y, meters) }, &mut full);
             for (i, (w, f)) in wet.iter_mut().zip(&full).enumerate() {
                 let m = self.deep_mix + (deep_to - self.deep_mix) * i as f32 / FRAME as f32;
                 *w = *w * (1.0 - m) + f * m;
@@ -109,6 +126,7 @@ impl Noise {
         } else {
             self.deep_run = 0;
         }
+        let vad = if heard { guard.vad } else { vad };
         self.level.learn(vad >= 0.6 || guard.f0 > 0.0, &input);
 
         // Pitch decides before the denoised frame comes out, so this is a free 10 ms lookahead.
@@ -216,10 +234,17 @@ struct Guard {
     age: u32,
     /// How loud each harmonic of it came out last.
     was: [f32; HARMONICS],
-    /// For how many frames nobody has said or sung anything, and how much this is only the room,
-    /// 0 to 1.
+    /// For how many frames nobody has said or sung anything, how much this is only the room (0 to 1),
+    /// and for how many frames next to nothing has stood out of it.
     idle: u32,
     empty: f32,
+    still: u32,
+    /// What each of the `PARTS` averages (dB), and for how many frames all of them have stayed near
+    /// that without a pitch. The voice detector takes some steady hiss for a voice for good, so then
+    /// it isn't believed: `vad` is what's left of it.
+    even: [f32; PARTS.len()],
+    steady: u32,
+    vad: f32,
     /// The voice detector's last peak, falling: a whisper keeps it jumping, clicks and hum don't.
     hint: f32,
     /// How much of the noise removal each bin gets, and the settings it was worked out from.
@@ -243,6 +268,10 @@ impl Default for Guard {
             was: [0.0; HARMONICS],
             idle: 0,
             empty: 0.0,
+            still: 0,
+            even: [-60.0; PARTS.len()],
+            steady: 0,
+            vad: 0.0,
             hint: 0.0,
             amount: [1.0; BINS],
             amount_for: [1.0; 6],
@@ -306,6 +335,16 @@ impl Guard {
             self.room = self.power;
         }
         let f0 = self.follow(now.pitch);
+        let (mut near, mut from) = (f0.is_none(), 3);
+        for (even, to) in self.even.iter_mut().zip(PARTS) {
+            let off = 10.0 * (self.power[from..to].iter().sum::<f32>() / (to - from) as f32 + 1e-18).log10() - *even;
+            *even += 0.05 * off;
+            near &= off.abs() < 5.0;
+            from = to;
+        }
+        self.steady = if near { (self.steady + 1).min(100) } else { self.steady.saturating_sub(20) };
+        self.vad = if self.steady < 50 { vad } else { 0.0 };
+        let vad = self.vad;
         if let Some(f0) = f0 {
             let (mut loud, mut room) = (0.0, 0.0);
             for h in 1..=(5000.0 / f0) as usize + 1 {
@@ -334,8 +373,9 @@ impl Guard {
         self.age = if held && f0.is_some() { 0 } else { self.age.saturating_add(1) };
         self.f0 = f0.filter(|_| held).unwrap_or(0.0);
         self.idle = if vad < 0.3 && self.miss > 5 { self.idle.saturating_add(1) } else { 0 };
-        let empty = if self.idle > IDLE { 1.0 - self.stands_out(now.pitch) } else { 0.0 };
-        self.empty = (self.empty + 0.1).min(empty).max(0.0);
+        let out = if self.idle > IDLE { self.stands_out(now.pitch) } else { 1.0 };
+        self.empty = (self.empty + 0.1).min(1.0 - out);
+        self.still = if out < 0.4 { self.still.saturating_add(1) } else { 0 };
     }
 
     /// How far something stands out of the room's noise: 0 not at all, 1 clearly.
@@ -425,13 +465,10 @@ impl Guard {
         }
     }
 
-    /// `x` is the frame's spectrum, `y` the engine's version of it. `fresh`: its first time here (it
-    /// comes twice while one engine takes over from the other).
-    fn run(&mut self, now: &Now, fresh: bool, vad: f32, x: &Bins, y: &mut Bins, meters: &mut Meters) {
+    /// `x` is the frame's spectrum, `y` the engine's version of it. After `hear`, and twice while one
+    /// engine takes over from the other.
+    fn run(&mut self, now: &Now, x: &Bins, y: &mut Bins, meters: &mut Meters) {
         let p = now.p;
-        if fresh {
-            self.hear(now, vad, x);
-        }
         // between words, what the engine turned down goes down as many times over again
         let strict = p.denoise_strict * (self.idle as f32 / 10.0).min(1.0);
         if strict > 0.0 {
