@@ -7,8 +7,8 @@ The Mac version is new and untested so far; it has everything except plugins.
   You set the most it takes away, how much of it works in each of five ranges, how much more goes
   between words, and how firmly it keeps held notes and whispers
 - Light: about 1% of one CPU core in the tray with RNNoise, 2% with DeepFilterNet; with the window
-  open about 5% and 14% (a fast desktop PC, all of the usual effects on). DeepFilterNet rests while
-  the room is silent
+  open about 4 to 7% and 8 to 14% (a fast desktop PC, the usual effects on). DeepFilterNet rests
+  while the room is silent
 - Echo cancellation (WebRTC AEC3, for speakers or open-back headphones). It can listen to everything
   you hear except MicClean, so hearing yourself doesn't cancel your own voice
 - Hidden from screen shares: MicClean takes VB-Cable for itself (exclusive mode), so a Discord
