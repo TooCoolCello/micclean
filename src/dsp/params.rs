@@ -537,11 +537,12 @@ impl Fx {
         }
     }
 
-    /// The delay its lookahead adds.
+    /// The delay its lookahead (or Warmth's `smooth`) adds.
     pub fn latency_ms(&self) -> f32 {
         match self {
             Fx::Deess(d) => d.lookahead_ms,
             Fx::Comp(c) => c.lookahead_ms,
+            Fx::Warmth(w) if w.smooth => super::sat::SMOOTH_DELAY_MS,
             _ => 0.0,
         }
     }
