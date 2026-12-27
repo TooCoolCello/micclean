@@ -19,7 +19,7 @@ pub(crate) mod tests;
 pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Scope, Side};
 pub use comp::{comp_curve_db, comp_hears_db, comp_knee_db, comp_out_db};
 pub use deess::{deess_cut_db, deess_response_db};
-pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, match_bands};
+pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, heard_response, match_bands};
 pub use gate::{NOT_VOICE_DB, gate_curve_db};
 pub use level::limit_curve_db;
 pub use math::db2lin;
@@ -112,6 +112,8 @@ pub struct Meters {
     pub bands_db: [f32; NB],
     /// How far each band of the EQ in `Chain::watch` has moved its gain.
     pub eq_moved_db: [f32; BANDS],
+    /// How loud the sound is that moves it, and what it starts to move at, where it moves as a whole.
+    pub eq_level_db: [Option<(f32, f32)>; BANDS],
 }
 
 /// A rack effect's meters. `change_db`: what it does to the level (Soften S sounds and Tame
@@ -448,7 +450,7 @@ impl Chain {
             let watched = self.watch == slot.id;
             if now == 0 && was < HEARD {
                 if watched {
-                    self.meters.eq_moved_db = [0.0; BANDS];
+                    (self.meters.eq_moved_db, self.meters.eq_level_db) = Default::default();
                 }
                 continue;
             }
@@ -463,7 +465,7 @@ impl Chain {
                 Fx::Eq(t) => {
                     st.eq.run(t, listen, x, m);
                     if watched {
-                        self.meters.eq_moved_db = st.eq.moved_db();
+                        (self.meters.eq_moved_db, self.meters.eq_level_db) = (st.eq.moved_db(), st.eq.level_db());
                     }
                 }
                 Fx::Deess(d) => st.deess.run(d, listen, x, m),

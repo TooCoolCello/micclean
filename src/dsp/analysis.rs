@@ -312,6 +312,20 @@ impl Analyzer {
         (a.ceil() as isize..=b as isize).fold(between(a).max(between(b)), |m, i| m.max(db(i)))
     }
 
+    /// All the sound from `lo` to `hi` Hz together, in dB.
+    pub fn total(&self, lo: f32, hi: f32) -> f32 {
+        let edge = |f: f32| (f * self.hist.len() as f32 / SR + 0.5).clamp(0.0, self.power.len() as f32);
+        let (a, b) = (edge(lo), edge(hi));
+        let inside = |(i, p): (usize, &f32)| p * (b.min(i as f32 + 1.0) - a.max(i as f32)).max(0.0);
+        let from = a as usize;
+        10.0 * (self.power.iter().enumerate().take(b.ceil() as usize).skip(from).map(inside).sum::<f32>() + 1e-12).log10()
+    }
+
+    /// How many samples it looks at.
+    pub fn size(&self) -> usize {
+        self.hist.len()
+    }
+
     /// Classifier features: mean log power in 16 log-spaced bands, 100 Hz..12 kHz.
     pub fn features(&self) -> [f32; NB] {
         std::array::from_fn(|i| {
@@ -364,6 +378,11 @@ impl Scope {
             }
         }
         self.pos.store(pos + before.len(), Ordering::Release);
+    }
+
+    /// How many samples have gone by.
+    pub fn heard(&self) -> usize {
+        self.pos.load(Ordering::Acquire)
     }
 
     /// The newest samples, oldest first; at most 8192.

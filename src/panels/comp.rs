@@ -596,8 +596,9 @@ fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
     }
     if live(cx) {
         st.spectrum.update(cx.scope, cx.id, ui.input(|i| i.stable_dt));
+        let before = st.spectrum.before().unwrap_or_default();
         let points = |extra: &dyn Fn(usize) -> f32| {
-            let level = |i: usize| r.bottom() - r.height() * ((st.spectrum.before[i] + extra(i) + 90.0) / 90.0).clamp(0.0, 1.0);
+            let level = |i: usize| r.bottom() - r.height() * ((before[i] + extra(i) + 90.0) / 90.0).clamp(0.0, 1.0);
             (0..spectrum::POINTS).step_by(2).map(|i| (Pos2::new(x(spectrum::freq(i)), level(i)), Pos2::new(x(spectrum::freq(i)), r.bottom()))).collect::<Vec<_>>()
         };
         painter.add(band_fill(points(&|_| 0.0).into_iter(), p.seg.gamma_multiply(0.6)));

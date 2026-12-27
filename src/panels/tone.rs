@@ -113,7 +113,7 @@ impl Freq {
             let y = |db: f32| rect.bottom() - rect.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0);
             v[FIRST..].iter().enumerate().map(|(i, &db)| Pos2::new(rect.left() + i as f32 * step, y(db))).collect()
         };
-        let (before, after) = (line(&s.before), line(&s.after));
+        let (before, after) = (line(&s.before().unwrap_or_default()), line(&s.after().unwrap_or_default()));
         g.painter.add(band_fill(after.iter().map(|&p| (p, Pos2::new(p.x, rect.bottom()))), pal.seg.gamma_multiply(0.75)));
         g.painter.add(Shape::line(before, Stroke::new(1.0, pal.text2.gamma_multiply(0.6))));
         g.painter.add(Shape::line(after, Stroke::new(1.0, pal.accent.gamma_multiply(0.6))));
