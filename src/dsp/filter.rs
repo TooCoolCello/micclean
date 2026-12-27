@@ -264,14 +264,14 @@ impl Svf {
             [k0, (k1 - 2.0 * k0) * x0, (k0 - k1 + k2) * x0 * x0]
         };
         let (pn, pd) = (poly(prior.n), poly([1.0, prior.k, 1.0]));
-        // What the numerator may be: a cut keeps its zeros at 0 Hz, a notch its hole at f0, a band
-        // pass its zero at 0 Hz, and the rest their gain at 0 Hz.
+        // What the numerator may be: a low cut keeps its zeros at 0 Hz, a notch its hole at f0, and
+        // all their gain at 0 Hz (a band pass's is zero).
         let zeros = |c: f64| c.abs() < 1e-12;
-        let (cols, t0): (&[[f64; 3]], f64) = match a.n {
-            [n0, n1, _] if zeros(n0) && zeros(n1) => (&[[0.0, 0.0, 1.0]], 0.0),
-            [n0, _, _] if zeros(n0) => (&[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0),
-            [_, n1, n2] if zeros(n1) && n2 > 0.0 => (&[[1.0, -2.0, 1.0]], 0.0),
-            _ => (&[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], a.power(0.0)),
+        let t0 = a.power(0.0);
+        let (cols, fixed): (&[[f64; 3]], [f64; 3]) = match a.n {
+            [n0, n1, _] if zeros(n0) && zeros(n1) => (&[[0.0, 0.0, 1.0]], [0.0; 3]),
+            [_, n1, n2] if zeros(n1) && n2 > 0.0 => (&[], [t0, -2.0 * t0, t0]),
+            _ => (&[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [t0, 0.0, 0.0]),
         };
         let m = cols.len();
         let mut start = [0.0; 4];
@@ -289,7 +289,7 @@ impl Svf {
             }
             (row[m], row[m + 1]) = (-w * t * x, -w * t * x * x);
             for j in 0..m + 2 {
-                b[j] += row[j] * w * (t - t0);
+                b[j] += row[j] * w * (t - fixed[0] - (fixed[1] + fixed[2] * x) * x);
                 for k in 0..=j {
                     at[j][k] += row[j] * row[k];
                 }
@@ -311,7 +311,7 @@ impl Svf {
             b[j] += r * start[j];
         }
         let v = solve(at, b, m + 2);
-        let mut n = [t0, 0.0, 0.0];
+        let mut n = fixed;
         for (c, v) in cols.iter().zip(v) {
             (0..3).for_each(|i| n[i] += c[i] * v);
         }

@@ -857,6 +857,12 @@ fn slide(a: &Coefs, b: &Coefs, t: f32) -> Coefs {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
+/// Whether its states die away by themselves (Jury's test, written so that nothing cancels at low
+/// frequencies).
+fn settles([a1, c2, c3, ..]: &Coefs) -> bool {
+    a1 * (1.0 - c3) + c2 * c2 < 1.0 && c3 * (1.0 - a1) + c2 * c2 > 0.0 && (1.0 + a1) * (2.0 - c3) + c2 * c2 > 0.0
+}
+
 /// What a band works on, as a pair of filters: what a dynamic one listens to (`free`: in the
 /// range it was given), and what's heard when it's listened to by itself.
 fn region(b: &Band, free: bool) -> [Coefs; 2] {
@@ -981,9 +987,9 @@ impl Runner {
             }
         }
         self.n = self.n.max(design.n);
-        if moved * self.range < 0.0 || moved == 0.0 {
-            self.path = [0.0; BLOCKS + 1];
-        }
+        // It can't have moved further than the new range goes, or the other way.
+        let reach = if moved * self.range < 0.0 { 0.0 } else { moved.abs() };
+        self.path = self.path.map(|p| p.min(reach));
         self.range = moved;
         self.moves = match (band, grid) {
             (Some(b), Some(grid)) => match self.moves {
@@ -1030,7 +1036,7 @@ impl Runner {
             self.level = l;
             self.lately += if l > self.lately {
                 (l - self.lately) * 0.02 // 33 ms
-            } else if l > self.lately - 30.0 {
+            } else if l > (self.lately - 30.0).min(QUIET) {
                 -0.0013 // 2 dB a second, while there's something to hear
             } else {
                 0.0
@@ -1060,13 +1066,17 @@ impl Runner {
     fn at(&self, i: usize, b: usize) -> Coefs {
         let to = match &self.moves {
             Moves::Whole(table) => {
-                // A cubic through the four gains around it: within a few hundredths of a dB.
                 let p = (self.path[b] / self.range.abs()).min(1.0) * (KNOTS - 1) as f32;
                 let k = (p as usize).saturating_sub(1).min(KNOTS - 4);
                 let [a, b, c, d] = [0.0, 1.0, 2.0, 3.0].map(|i| p - k as f32 - i);
                 let w = [-b * c * d / 6.0, a * c * d / 2.0, -a * b * d / 2.0, a * b * c / 6.0];
                 let t = &table[i][k..k + 4];
-                std::array::from_fn(|n| w[0] * t[0][n] + w[1] * t[1][n] + w[2] * t[2][n] + w[3] * t[3][n])
+                // A cubic through the four gains around it: within a few hundredths of a dB, but where
+                // the fit found another kind of answer for the next gain it can miss both and run away.
+                // Between two filters that settle there's always one that does.
+                let cubic = std::array::from_fn(|n| w[0] * t[0][n] + w[1] * t[1][n] + w[2] * t[2][n] + w[3] * t[3][n]);
+                let k = (p as usize).min(KNOTS - 2);
+                if settles(&cubic) { cubic } else { slide(&table[i][k], &table[i][k + 1], p - k as f32) }
             }
             _ => self.to[i],
         };
@@ -1755,6 +1765,16 @@ mod tests {
     }
 
     #[test]
+    fn far_below_a_band_nothing_changes() {
+        for (kind, slope) in [(BandKind::Notch, 12), (BandKind::Notch, 96), (BandKind::Bell, 96), (BandKind::HighCut, 96)] {
+            for freq in [5000.0, 16_000.0, 20_000.0] {
+                let g = band_response(&Band { slope, ..Band::new(kind, freq, 1.0, 12.0) }, &[30.0])[0];
+                assert!(g.abs() < 0.02, "{kind:?} at {freq}, {slope}: {g} dB at 30 Hz");
+            }
+        }
+    }
+
+    #[test]
     fn a_band_from_before_the_slopes_sounds_the_same() {
         use BandKind::*;
         for kind in [Bell, LowShelf, HighShelf, Tilt, LowCut, HighCut, Notch, BandPass, AllPass] {
@@ -1879,6 +1899,25 @@ mod tests {
         }
         // 2 dB a second under -9.1 (the loud part) - 9 dB.
         assert!((-26.0..-18.0).contains(&m.thresh_db), "{}", m.thresh_db);
+        // A bump of the mic doesn't switch it off for good.
+        for (level, frames) in [(0.01, 200), (0.9, 10), (0.01, 2500)] {
+            s.run(&p, None, &mut tone(1000.0, level, frames), &mut m);
+        }
+        assert!((s.moved_db()[0] + 9.0).abs() < 0.8, "{} dB, over {} dB", s.moved_db()[0], m.thresh_db);
+    }
+
+    #[test]
+    fn a_smaller_range_holds_at_once() {
+        let slow = Band { dyn_release_ms: 1000.0, ..dynamic(-30.0, -60.0) };
+        let mut s = EqState::default();
+        let mut after = |b: Band, frames: usize| {
+            s.run(&with(&[b]), None, &mut tone(1000.0, 0.5, frames), &mut FxMeter::default());
+            s.moved_db()[0]
+        };
+        assert!(after(slow, 200) < -29.9);
+        // Nothing is over 0 dB: it lets go of 3 dB within a second, not of the 30 from before.
+        let b = Band { dyn_db: -3.0, dyn_threshold_db: 0.0, ..slow };
+        assert!(after(b, 1) > -3.01 && after(b, 100) > -1.2);
     }
 
     #[test]
@@ -2082,5 +2121,26 @@ mod tests {
         assert_eq!(match_bands(&freqs, &[3.0; 200], 8), (vec![], 3.0));
         assert_eq!(match_bands(&[], &[], 8), (vec![], 0.0));
         assert_eq!(match_bands(&[100.0, 200.0], &[f32::NAN, 1.0], 8), (vec![], 0.0));
+    }
+
+    #[test]
+    fn a_moving_band_never_runs_away() {
+        use BandKind::*;
+        let mut seed = 3;
+        let mut r = |lo: f32, hi: f32| lo + (hi - lo) * (random(&mut seed) + 1.0) / 2.0;
+        for n in 0..4000 {
+            let kind = [Bell, LowShelf, HighShelf, Tilt, FlatTilt][n % 5];
+            let b = Band { freq: 50.0 * exp2(r(0.0, 8.0)), q: 0.4 * exp2(r(0.0, 4.0)), gain_db: r(-10.0, 10.0), slope: r(6.0, 60.0) as u8, dyn_db: r(-15.0, 15.0), ..Band::new(kind, 0.0, 0.0, 0.0) };
+            let mut s = Runner::default();
+            s.set(Some(b), 1.0, true);
+            for step in 0..40 {
+                s.path = [s.range.abs() * step as f32 / 39.0; BLOCKS + 1];
+                for i in 0..s.n {
+                    let [a1, c2, c3, ..] = s.at(i, 0).map(|c| c as f64);
+                    let (sum, product) = (a1 + 1.0 - c3, a1 * (1.0 - c3) + c2 * c2);
+                    assert!(product < 1.0 && sum.abs() < 1.0 + product, "section {i} at step {step} of {b:?}");
+                }
+            }
+        }
     }
 }
