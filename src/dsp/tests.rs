@@ -51,7 +51,7 @@ fn render_wav() {
 /// Every .f32 (48 kHz mono) in a folder through the chain, once each and cold, for judging noise
 /// removal on a set of clips: `MC_IN=folder MC_OUT=folder [MC_P='(denoiser:DeepFilterNet)']
 /// cargo test --release render_folder -- --ignored --nocapture`. MC_P is a `Params` as saved. The
-/// steps after noise removal are off unless MC_ALL is set.
+/// steps after noise removal are off unless MC_ALL is set. `MC_PACED=1` as in bench_stages.
 #[test]
 #[ignore]
 fn render_folder() {
@@ -61,6 +61,7 @@ fn render_folder() {
         (p.gate, p.agc, p.rack) = (false, false, [None; RACK]);
     }
     p.sanitize();
+    let paced = std::env::var_os("MC_PACED").is_some();
     std::fs::create_dir_all(env("MC_OUT")).unwrap();
     let files: Vec<_> = std::fs::read_dir(env("MC_IN")).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "f32")).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -70,6 +71,9 @@ fn render_folder() {
             let mut x: Vec<f32> = std::fs::read(f).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             let mut chain = Chain::default();
             for c in x.chunks_exact_mut(FRAME) {
+                if paced {
+                    std::thread::sleep(std::time::Duration::from_millis(9));
+                }
                 let t = std::time::Instant::now();
                 chain.process(&p, &Profiles::default(), c);
                 us.push(t.elapsed().as_secs_f32() * 1e6);
@@ -739,8 +743,9 @@ fn visual_meters_track_their_stages() {
     assert!(chain.meters.denoise_db > 6.0, "denoise {} dB", chain.meters.denoise_db);
     assert!(chain.meters.spec_clean.0.iter().any(|&d| d > -100.0), "clean spectrum not drawn");
     let off = |i: usize| chain.meters.room.0[i] - chain.meters.spec_in.0[i];
-    println!("room {:.2} dB over the mic, {:.1} dB cut", (0..SPEC_BINS).map(off).sum::<f32>() / SPEC_BINS as f32, chain.meters.cut.0[30]);
-    println!("{:?}", (0..SPEC_BINS).map(|i| off(i).round() as i32).collect::<Vec<_>>());
+    let over = (0..SPEC_BINS).map(off).sum::<f32>() / SPEC_BINS as f32;
+    assert!(over.abs() < 2.0, "the room it learned lies {over:.1} dB beside the hiss that is there");
+    assert!(chain.meters.cut.0[30] > 6.0, "cut {} dB", chain.meters.cut.0[30]);
 
     // +20 dB into the limiter: about 19 dB of limiting, nothing above the ceiling.
     let p = Params { output_gain_db: 20.0, ..only("none") };
