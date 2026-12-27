@@ -43,12 +43,19 @@ const K_WEIGHT: [Biquad; 2] = [
     Biquad { b: [1.0, -2.0, 1.0], a: [-1.990_047_5, 0.990_072_25], z: [0.0; 2] },
 ];
 
+fn lufs(mean_sq: f32) -> f32 {
+    -0.691 + 10.0 * mean_sq.log10()
+}
+
 /// Loudness is of the last 3 s ("short-term"). When the last quarter second is over 6 dB from the
 /// rest, you moved or a new phrase began: it goes by that alone and starts over, so it's steady in
 /// a phrase and still quick between them.
 const SHORT_TERM: usize = 300;
 const JUMP: usize = 25;
 const JUMP_RATIO: f32 = 4.0;
+/// Over the target by this much in the last three frames, it comes down this many times faster.
+const CATCH_DB: f32 = 6.0;
+const CATCH_FASTER: f32 = 5.0;
 
 /// Auto level: own leveler rather than sonora's AGC2, because that one sits before the
 /// denoiser and would pump the noise up.
@@ -82,12 +89,18 @@ impl Leveler {
         if self.gain == 0.0 {
             self.gain = if p.agc { db2lin(self.gain_db) } else { 1.0 };
         }
-        if p.agc && let Some(level) = if p.agc_loudness { self.loudness(voice.is_some(), x) } else { voice } {
+        let heard = if !p.agc { None } else if p.agc_loudness { self.loudness(voice.is_some(), x) } else { voice.map(|v| (v, v)) };
+        if let Some((level, now)) = heard {
             let err = p.agc_target_db - (level + self.gain_db);
             let err = err.signum() * (err.abs() - p.agc_tolerance_db).max(0.0);
             // Slower over the last 5 dB, so it settles instead of following every word.
             let most = p.agc_speed_db_s * FRAME as f32 / SR;
-            let step = (err * 0.2 * most).max(-most).min(most);
+            let mut step = (err * 0.2 * most).max(-most).min(most);
+            // A loud word right after quiet ones: down faster, before the loudness knows.
+            let over = now + self.gain_db - p.agc_target_db - p.agc_tolerance_db - CATCH_DB;
+            if p.agc_loudness && over > 0.0 {
+                step = step.min(-over.min(CATCH_FASTER * most));
+            }
             if step.is_finite() {
                 self.gain_db = (self.gain_db + step).max(-p.agc_max_cut_db).min(p.agc_max_gain_db);
             }
@@ -105,8 +118,8 @@ impl Leveler {
     }
 
     /// Short-term loudness (LUFS) as BS.1770 has it, but of the voice alone: over pauses it
-    /// stays where it was.
-    fn loudness(&mut self, voice: bool, x: &[f32; FRAME]) -> Option<f32> {
+    /// stays where it was. And that of the last three frames.
+    fn loudness(&mut self, voice: bool, x: &[f32; FRAME]) -> Option<(f32, f32)> {
         let mut k = *x;
         let [shelf, cut] = &mut self.k;
         k.iter_mut().for_each(|s| *s = cut.run(shelf.run(*s)));
@@ -132,8 +145,9 @@ impl Leveler {
                 (n, all) = (JUMP, new);
             }
         }
+        let now = sum(n.min(3)) / n.min(3) as f32;
         self.heard = n;
-        Some(-0.691 + 10.0 * (all / n as f32).log10())
+        Some((lufs(all / n as f32), lufs(now)))
     }
 }
 
@@ -710,7 +724,7 @@ pub mod tests {
         // BS.1770: a full-scale 997 Hz sine in one channel is -3.01 LUFS.
         let read = |hz| {
             let mut a = Leveler::default();
-            sine(hz, 48_000 * 3, 0.1).chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap()
+            sine(hz, 48_000 * 3, 0.1).chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap().0
         };
         assert!((read(997.0) + 23.01).abs() < 0.05, "{}", read(997.0));
         assert!(read(10_000.0) - read(997.0) > 3.0 && read(40.0) - read(997.0) < -4.0);
@@ -718,7 +732,7 @@ pub mod tests {
         let mut a = Leveler::default();
         let mut x = sine(997.0, 48_000 * 15, 0.1);
         x[48_100] = 1e15;
-        let last = x.chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap();
+        let last = x.chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap().0;
         assert!((last + 23.01).abs() < 1.0, "{last}");
         // Nor do NaN and infinity, and after silence its filters are at a true 0.
         a.loudness(true, &[f32::NAN; FRAME]);
@@ -729,7 +743,7 @@ pub mod tests {
         let mut a = Leveler::default();
         let mut x = sine(997.0, 48_000 * 10, 0.5);
         x[48_000 * 7..].iter_mut().for_each(|s| *s *= 0.02);
-        let last = x.chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap();
+        let last = x.chunks(FRAME).filter_map(|f| a.loudness(true, f.try_into().unwrap())).last().unwrap().0;
         assert!((last + 43.01).abs() < 0.2, "{last}");
     }
 
@@ -770,10 +784,13 @@ pub mod tests {
         };
         run(-20.0, 500);
         for db in [-32.0, -12.0, -26.0] {
-            let got = run(db, 75);
-            assert!((got - (-20.0 - db)).abs() < 1.0, "a phrase at {db} dB, 0.75 s in: {got}");
-            run(db, 125);
+            let got = run(db, 60);
+            assert!((got - (-20.0 - db)).abs() < 1.0, "a phrase at {db} dB, 0.6 s in: {got}");
+            run(db, 140);
         }
+        run(-40.0, 200);
+        let got = run(-12.0, 10);
+        assert!(got < 1.0, "a loud word after quiet ones, 0.1 s in: {got}");
         // Words 3 dB up and down around a level: it hardly stirs.
         run(-20.0, 500);
         let gains: Vec<f32> = (0..40).map(|i| run(if i % 2 == 0 { -18.5 } else { -21.5 }, 20)).collect();
