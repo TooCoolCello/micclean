@@ -1164,7 +1164,7 @@ impl App {
             sh.params = want;
             sh.params_ver += 1;
         }
-        sh.viz = self.viz;
+        sh.viz = self.viz || self.calib.is_some();
         sh.mute_sent = self.calib.is_some() || self.mute_output;
         self.latency_us = (sh.latency.capture_us.load(Ordering::Relaxed), sh.latency.output_us.load(Ordering::Relaxed));
         // Dropped here, on the GUI thread: the audio thread never frees anything.

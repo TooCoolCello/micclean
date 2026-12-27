@@ -1,9 +1,11 @@
 //! What the chain hears: spectra, pitch, and the sounds it has learned.
 
+use super::math::log2;
 use super::{FRAME, MATCH_BARS, Meters, NB, SPEC_BINS, SPEC_LO, SPEC_SPAN, SR, Spec, band_edge};
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -116,7 +118,7 @@ impl Profiles {
 
 /// YIN pitch detector on a 40 ms history decimated to 16 kHz, plus a note tracker.
 pub struct Pitch {
-    hist: Vec<f32>,
+    hist: [f32; YIN_N],
     last_f0: Option<f32>,
     streak: u32,
     miss: u32,
@@ -125,15 +127,16 @@ pub struct Pitch {
 
 impl Default for Pitch {
     fn default() -> Self {
-        Self { hist: vec![0.0; 640], last_f0: None, streak: 0, miss: 0, latched: false }
+        Self { hist: [0.0; YIN_N], last_f0: None, streak: 0, miss: 0, latched: false }
     }
 }
 
 impl Pitch {
     pub fn push(&mut self, x: &[f32]) -> Option<f32> {
         // ponytail: 3-sample boxcar decimation; its aliasing doesn't matter for picking a period.
-        self.hist.drain(..FRAME / 3);
-        self.hist.extend(x.chunks_exact(3).map(|c| (c[0] + c[1] + c[2]) / 3.0));
+        self.hist.copy_within(FRAME / 3.., 0);
+        let new = &mut self.hist[YIN_N - FRAME / 3..];
+        new.iter_mut().zip(x.as_chunks::<3>().0).for_each(|(h, c)| *h = (c[0] + c[1] + c[2]) / 3.0);
         yin(&self.hist, 16_000.0)
     }
 
@@ -176,27 +179,50 @@ impl Pitch {
     }
 }
 
+const YIN_W: usize = 320;
+const YIN_TMAX: usize = 228;
+const YIN_N: usize = YIN_W + YIN_TMAX;
+
 /// Returns the fundamental in Hz (70..1000) or None if the window isn't periodic.
-pub fn yin(x: &[f32], sr: f32) -> Option<f32> {
-    const W: usize = 320;
+pub fn yin(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: this CPU has AVX2, checked just above.
+        return unsafe { yin_avx2(x, sr) };
+    }
+    yin_any(x, sr)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn yin_avx2(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
+    yin_any(x, sr)
+}
+
+#[inline(always)]
+fn yin_any(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
     const TMIN: usize = 16;
-    const TMAX: usize = 228;
     const THRESH: f32 = 0.15;
-    let x = &x[x.len() - (W + TMAX)..];
-    let mut cmnd = [1.0f32; TMAX + 1];
-    let mut sum = 0.0;
-    for tau in 1..=TMAX {
-        let d: f32 = (0..W).map(|j| (x[j] - x[j + tau]).powi(2)).sum();
-        sum += d;
-        if sum > 0.0 {
-            cmnd[tau] = d * tau as f32 / sum;
+    // Period by period, only as far as the first dip under the threshold and down to its bottom.
+    let (mut sum, mut last, mut dip) = (0.0, 1.0, false);
+    for tau in 1..=YIN_TMAX {
+        // Sixteen sums side by side, so the compiler can use the widest registers there are.
+        let mut acc = [0.0f32; 16];
+        for (a, b) in x[..YIN_W].as_chunks::<16>().0.iter().zip(x[tau..tau + YIN_W].as_chunks::<16>().0) {
+            for i in 0..16 {
+                acc[i] += (a[i] - b[i]) * (a[i] - b[i]);
+            }
         }
+        let d = acc.iter().sum::<f32>();
+        sum += d;
+        let cmnd = if sum > 0.0 { d * tau as f32 / sum } else { 1.0 };
+        if dip && cmnd >= last {
+            return Some(sr / (tau - 1) as f32);
+        }
+        dip |= tau >= TMIN && cmnd < THRESH;
+        last = cmnd;
     }
-    let mut tau = (TMIN..=TMAX).find(|&t| cmnd[t] < THRESH)?;
-    while tau < TMAX && cmnd[tau + 1] < cmnd[tau] {
-        tau += 1;
-    }
-    Some(sr / tau as f32)
+    dip.then_some(sr / YIN_TMAX as f32)
 }
 
 const NFFT: usize = 2048;
@@ -209,6 +235,9 @@ pub struct Analyzer {
     buf: Vec<f32>,
     spec: Vec<Complex<f32>>,
     power: Vec<f32>,
+    /// The bins of the NB feature bands and of the SPEC_BINS display bins.
+    bands: Vec<Range<usize>>,
+    bars: Vec<Range<usize>>,
 }
 
 impl Analyzer {
@@ -218,47 +247,55 @@ impl Analyzer {
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / NFFT as f32).cos())
             .collect();
         let spec = fft.make_output_vec();
-        Self { power: vec![0.0; spec.len()], spec, buf: fft.make_input_vec(), fft, hist: vec![0.0; NFFT], win }
+        let bins = |lo: f32, hi: f32| {
+            let df = SR / NFFT as f32;
+            let a = ((lo / df) as usize).min(NFFT / 2);
+            a..((hi / df).ceil() as usize).clamp(a + 1, NFFT / 2 + 1)
+        };
+        let bar = |i: usize| SPEC_LO * SPEC_SPAN.powf(i as f32 / SPEC_BINS as f32);
+        Self {
+            power: vec![0.0; spec.len()],
+            spec,
+            buf: fft.make_input_vec(),
+            fft,
+            hist: vec![0.0; NFFT],
+            win,
+            bands: (0..NB).map(|i| bins(band_edge(i), band_edge(i + 1))).collect(),
+            bars: (0..SPEC_BINS).map(|i| bins(bar(i), bar(i + 1))).collect(),
+        }
     }
 
+    /// Keeps the sound for the next `run`, which may be frames away.
     pub fn push(&mut self, x: &[f32]) {
-        self.hist.drain(..x.len());
-        self.hist.extend_from_slice(x);
-        for i in 0..NFFT {
-            self.buf[i] = self.hist[i] * self.win[i];
+        self.hist.copy_within(x.len().., 0);
+        self.hist[NFFT - x.len()..].copy_from_slice(x);
+    }
+
+    /// The spectrum of the last 43 ms, for `features` and `display`.
+    pub fn run(&mut self) {
+        for ((b, h), w) in self.buf.iter_mut().zip(&self.hist).zip(&self.win) {
+            *b = h * w;
         }
         self.fft.process(&mut self.buf, &mut self.spec).expect("fft sizes are fixed");
-        let norm = (NFFT as f32 / 4.0).powi(2);
+        const NORM: f32 = 16.0 / (NFFT * NFFT) as f32;
         for (p, c) in self.power.iter_mut().zip(&self.spec) {
-            *p = c.norm_sqr() / norm;
+            *p = c.norm_sqr() * NORM;
         }
-    }
-
-    /// Mean (or peak) bin power between two frequencies, in dB.
-    fn band_db(&self, lo: f32, hi: f32, peak: bool) -> f32 {
-        let df = SR / NFFT as f32;
-        let a = ((lo / df) as usize).min(self.power.len() - 1);
-        let b = ((hi / df).ceil() as usize).clamp(a + 1, self.power.len());
-        let bins = &self.power[a..b];
-        let v = if peak {
-            bins.iter().fold(0.0f32, |m, &p| m.max(p))
-        } else {
-            bins.iter().sum::<f32>() / bins.len() as f32
-        };
-        10.0 * (v + 1e-12).log10()
     }
 
     /// Classifier features: mean log power in 16 log-spaced bands, 100 Hz..12 kHz.
     pub fn features(&self) -> [f32; NB] {
-        std::array::from_fn(|i| self.band_db(band_edge(i), band_edge(i + 1), false))
+        std::array::from_fn(|i| {
+            let bins = &self.power[self.bands[i].clone()];
+            10.0 * (bins.iter().sum::<f32>() / bins.len() as f32 + 1e-12).log10()
+        })
     }
 
     /// Updates a peak-hold display spectrum that falls at 60 dB/s.
     pub fn display(&self, spec: &mut Spec) {
-        for (i, v) in spec.0.iter_mut().enumerate() {
-            let lo = SPEC_LO * SPEC_SPAN.powf(i as f32 / SPEC_BINS as f32);
-            let hi = SPEC_LO * SPEC_SPAN.powf((i + 1) as f32 / SPEC_BINS as f32);
-            *v = self.band_db(lo, hi, true).max(*v - 0.6);
+        for (v, bins) in spec.0.iter_mut().zip(&self.bars) {
+            let peak = self.power[bins.clone()].iter().fold(0.0f32, |m, &p| m.max(p));
+            *v = (3.0103 * log2(peak + 1e-12)).max(*v - 0.6);
         }
     }
 }
@@ -324,5 +361,48 @@ impl Learner {
         // room it was left out of.
         let floor = (pct(kept.iter().map(|f| f.1).collect(), 0.1) - 6.0).max(cut);
         Ok(Profile { mean, var, floor_raw_db: Some(floor - self.gain_db), floor_db: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As the paper has it, every period worked out: what `yin` has to agree with.
+    fn plain(x: &[f32; YIN_N]) -> Option<usize> {
+        let (mut cmnd, mut sum) = ([1.0f32; YIN_TMAX + 1], 0.0);
+        for tau in 1..=YIN_TMAX {
+            let d: f32 = (0..YIN_W).map(|j| (x[j] - x[j + tau]).powi(2)).sum();
+            sum += d;
+            if sum > 0.0 {
+                cmnd[tau] = d * tau as f32 / sum;
+            }
+        }
+        let mut tau = (16..=YIN_TMAX).find(|&t| cmnd[t] < 0.15)?;
+        while tau < YIN_TMAX && cmnd[tau + 1] < cmnd[tau] {
+            tau += 1;
+        }
+        Some(tau)
+    }
+
+    #[test]
+    fn fast_yin_agrees_with_the_plain_one() {
+        let (mut seed, mut voiced) = (1u32, 0);
+        for n in 0..3000 {
+            let mut rnd = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32
+            };
+            let (f, noise, h2) = (60.0 * 20f32.powf(rnd()), rnd() * 0.4, rnd());
+            let x: [f32; YIN_N] = std::array::from_fn(|i| {
+                let t = std::f32::consts::TAU * f * i as f32 / 16_000.0;
+                t.sin() + h2 * (2.0 * t).sin() + noise * (rnd() - 0.5)
+            });
+            let want = plain(&x);
+            voiced += want.is_some() as u32;
+            assert_eq!(yin(&x, 16_000.0).map(|f| (16_000.0 / f).round() as usize), want, "case {n}: {f} Hz");
+        }
+        assert!((1000..3000).contains(&voiced), "{voiced} voiced: the cases don't cover both");
+        assert_eq!(yin(&[0.0; YIN_N], 16_000.0), None);
     }
 }

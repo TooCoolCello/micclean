@@ -529,6 +529,7 @@ mod tests {
         /// use, and shows each frame's meters from the second time.
         fn play(x: &[f32], p: &Params, mut each: impl FnMut(usize, &dsp::Meters)) {
             let (mut chain, prof) = (dsp::Chain::default(), dsp::Profiles::default());
+            chain.viz = true;
             for pass in 0..2 {
                 for (i, f) in x.to_vec().chunks_exact_mut(dsp::FRAME).enumerate() {
                     chain.process(p, &prof, f);

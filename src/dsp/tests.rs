@@ -93,6 +93,7 @@ fn bench_stages() {
     let (mut an, mut spec) = (Analyzer::new(), Spec::default());
     bench("analyzer: fft + 16 bands", &mut |x| {
         an.push(x);
+        an.run();
         std::hint::black_box(an.features());
     });
     bench("analyzer: display bins", &mut |_| an.display(&mut spec));

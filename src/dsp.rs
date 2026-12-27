@@ -115,6 +115,7 @@ pub struct Meters {
     /// those 10 ms, smoothed over about half a second. Written by audio.rs.
     pub dsp_load: f32,
     /// The input's mean power in the NB analysis bands (after input gain), for Smart setup.
+    /// Only updated while `Chain::viz` is set.
     pub bands_db: [f32; NB],
     /// How far each band of the EQ in `Chain::watch` has moved its gain.
     pub eq_moved_db: [f32; BANDS],
@@ -173,8 +174,8 @@ pub struct Chain {
     an_in: Analyzer,
     an_out: Analyzer,
     an_clean: Analyzer,
-    /// The window is on screen: compute the display-only spectra. Hidden in the tray, the
-    /// FFTs left are the input bands (Smart setup) and the cleaned ones (learned sounds).
+    /// The window is on screen or Smart setup is listening: compute the spectra they show and
+    /// `Meters::bands_db`. Off, the only FFT left is for telling learned sounds apart, if any.
     pub viz: bool,
     learner: Option<Learner>,
     /// Last frame's learned-sound match.
@@ -311,9 +312,10 @@ impl Chain {
 
         self.an_in.push(x);
         if self.viz {
+            self.an_in.run();
             self.an_in.display(&mut self.meters.spec_in);
+            self.meters.bands_db = self.an_in.features();
         }
-        self.meters.bands_db = self.an_in.features();
         let f0 = self.pitch.push(x);
         self.meters.pitch_hz = f0;
 
@@ -351,10 +353,15 @@ impl Chain {
         // Learned sounds are learned and told apart after noise removal: the room it takes out
         // is neither part of a sound nor mistaken for one.
         self.an_clean.push(x);
-        if self.viz && p.denoise {
-            self.an_clean.display(&mut self.meters.spec_clean);
+        let known = prof.keep.is_some() || prof.noises.iter().any(|n| n.enabled);
+        let mut clean = [f32::NEG_INFINITY; NB];
+        if self.viz || known || self.learner.is_some() {
+            self.an_clean.run();
+            clean = self.an_clean.features();
+            if self.viz && p.denoise {
+                self.an_clean.display(&mut self.meters.spec_clean);
+            }
         }
-        let clean = self.an_clean.features();
         self.learn_step(&clean);
 
         if p.bypass {
@@ -449,6 +456,7 @@ impl Chain {
         self.meters.out_db = peak_db(x);
         if self.viz {
             self.an_out.push(x);
+            self.an_out.run();
             self.an_out.display(&mut self.meters.spec_out);
         }
     }
