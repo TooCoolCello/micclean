@@ -1,6 +1,6 @@
 //! Auto level's controls.
 
-use super::gate::{db, pull};
+use super::gate::pull;
 use super::{Cx, bays, knobs, switch};
 use crate::dsp::Params;
 use crate::graphs::{self, History};
@@ -23,14 +23,17 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     });
     ui.add_space(6.0);
 
-    // Over pauses it shows the last it heard of you, as the engine keeps that too.
+    // Over pauses it shows the last it heard of you, as the engine keeps that too. In bypass its
+    // meters stay as they were, so there's nothing to show.
+    let idle = matches!(m.reason, "bypassed" | "no audio");
     let id = ui.scope_id().with("voice");
-    let voice = m.agc_voice_db.or_else(|| ui.data(|d| d.get_temp(id))).map(|v| ui::eased(ui, id, v, 0.2));
+    let voice = m.agc_voice_db.or_else(|| ui.data(|d| d.get_temp(id))).filter(|_| !idle).map(|v| ui::eased(ui, id, v, 0.2));
     let off = voice.map(|v| pr.agc_target_db - v - m.agc_db);
     let near = pr.agc_tolerance_db + 1.0;
     let state = match off {
-        _ if !pr.agc => "switched off",
-        _ if matches!(m.reason, "bypassed" | "no audio") => m.reason,
+        _ if m.reason == "no audio" => "not running",
+        _ if idle => "bypassed",
+        _ if !pr.agc => "off: your voice goes through as it is",
         None => "waiting for your voice",
         _ if !m.gate_open => "waiting for you to go on",
         Some(o) if o > near && m.agc_db > pr.agc_max_gain_db - 0.1 => "as far up as it may go",
@@ -40,35 +43,37 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
         _ => "on target",
     };
     ui.horizontal_wrapped(|ui| {
-        let now = if m.agc_db.abs() < 0.05 { "0.0 dB".into() } else { format!("{:+.1} dB", m.agc_db).replace('-', "−") };
-        ui.label(RichText::new(now).font(ui::semibold(20.0)).color(if pr.agc { p.accent } else { p.text2 }));
+        let now = if idle || m.agc_db.abs() < 0.05 { "0.0 dB".into() } else { format!("{:+.1} dB", m.agc_db).replace('-', "−") };
+        ui.label(RichText::new(now).font(ui::semibold(20.0)).color(if pr.agc && !idle { p.accent } else { p.text2 }));
         ui.label(RichText::new(state).small().color(p.text2));
     });
     scale(ui, pr, voice, m.agc_db);
     ui.add_space(4.0);
     let w = ui.available_width();
-    let graphs = |ui: &mut egui::Ui| {
-        cx.trace.graph(ui, 96.0, -60.0, pr.agc_max_gain_db.max(pr.agc_max_cut_db).max(6.0) * 1.1, Some(pr.agc_target_db));
+    let levels = |ui: &mut egui::Ui| {
+        cx.trace
+            .graph(ui, 96.0, -60.0, 0.0, Some(pr.agc_target_db))
+            .on_hover_text("Your voice, with pauses left out. Grey: as it comes in. Mint: after this. Dashed: the target.");
     };
     let history = |ui: &mut egui::Ui| {
         let (lo, hi) = (-pr.agc_max_cut_db.max(1.0), pr.agc_max_gain_db.max(1.0));
         graphs::history_graph(ui, gain, lo, hi, Some(0.0), p.accent, "gain, last 30 s");
     };
-    if w >= 560.0 {
+    if w >= 480.0 {
         ui.columns(2, |c| {
-            graphs(&mut c[0]);
+            levels(&mut c[0]);
             history(&mut c[1]);
         });
     } else {
-        graphs(ui);
+        levels(ui);
         history(ui);
     }
-    ui.add_space(8.0);
 
     let d = Params::default();
-    bays(ui, &[("Target", 228.0), ("How far and how fast", 332.0), ("What it measures", 196.0)], |ui, i| match i {
+    let unit = unit(pr.agc_loudness);
+    bays(ui, &[("Target", 230.0), ("How far and how fast", 336.0), ("What it measures", 188.0)], |ui, i| match i {
         0 => knobs(ui, |ui| {
-            Knob::new("Target", &mut pr.agc_target_db, -36.0, -10.0, 0.5, d.agc_target_db, "dB")
+            Knob::new("Target", &mut pr.agc_target_db, -36.0, -10.0, 0.5, d.agc_target_db, unit)
                 .size(KnobSize::Large)
                 .show(ui)
                 .on_hover_text("The level it brings your voice to. The effects after it work best when this stays put; use Loudness for how loud you are to others.");
@@ -101,6 +106,10 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     });
 }
 
+fn unit(loudness: bool) -> &'static str {
+    if loudness { "LUFS" } else { "dB" }
+}
+
 /// Your voice before and after on one scale, with the target to drag and how far from it a voice
 /// can be and still get there.
 fn scale(ui: &mut egui::Ui, pr: &mut Params, voice: Option<f32>, gain: f32) {
@@ -108,8 +117,8 @@ fn scale(ui: &mut egui::Ui, pr: &mut Params, voice: Option<f32>, gain: f32) {
     let p = ui::pal(ui);
     let (all, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 74.0), Sense::drag());
     let resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let painter = ui.painter_at(all);
-    let bar = Rect::from_min_max(all.min + Vec2::new(50.0, 18.0), all.max - Vec2::new(66.0, 16.0));
+    let painter = ui.painter_at(all.expand(1.0));
+    let bar = Rect::from_min_max(all.min + Vec2::new(50.0, 18.0), all.max - Vec2::new(80.0, 16.0));
     pull(ui, &resp, |v| v.x, -LO / bar.width(), &mut pr.agc_target_db, -36.0, -10.0);
     let x = |db: f32| bar.left() + bar.width() * ((db - LO) / -LO).clamp(0.0, 1.0);
     let span = |a: f32, b: f32, y: egui::Rangef| Rect::from_x_y_ranges(x(a)..=x(b), y);
@@ -127,32 +136,50 @@ fn scale(ui: &mut egui::Ui, pr: &mut Params, voice: Option<f32>, gain: f32) {
         painter.text(Pos2::new(x(tick), all.bottom()), Align2::CENTER_BOTTOM, format!("{tick:.0}").replace('-', "−"), FontId::proportional(10.0), p.text2);
         tick += 12.0;
     }
+    // Off, it reads the plain level: the loudness is only worked out when it's used.
     let rows = [("you", voice, p.stroke2), ("after", voice.map(|v| v + if pr.agc { gain } else { 0.0 }), p.accent)];
     for ((name, level, color), y) in rows.into_iter().zip(lanes) {
         painter.text(Pos2::new(all.left(), y.center()), Align2::LEFT_CENTER, name, font.clone(), p.text2);
         if let Some(l) = level {
             painter.rect_filled(span(LO, l, y).shrink2(Vec2::new(0.0, 3.0)), 3.0, color);
         }
-        let text = level.map_or("−".into(), db);
+        let text = level.map_or("−".into(), |l| format!("{l:.1} {}", unit(pr.agc && pr.agc_loudness)).replace('-', "−"));
         painter.text(Pos2::new(all.right(), y.center()), Align2::RIGHT_CENTER, text, font.clone(), p.text);
     }
     let hot = resp.hovered() || resp.dragged();
     painter.vline(x(t), egui::Rangef::new(bar.top() - 3.0, bar.bottom()), Stroke::new(if hot { 3.0 } else { 2.0 }, p.warn));
-    let unit = if pr.agc_loudness { "LUFS" } else { "dB" };
-    let name = format!("target {t:.1} {unit}").replace('-', "−");
+    let name = format!("target {t:.1} {}", unit(pr.agc_loudness)).replace('-', "−");
     painter.text(Pos2::new(x(t), all.top()), Align2::CENTER_TOP, name, font, p.warn);
-    resp.on_hover_text("Drag to move the target. The lighter stretch is how far from it you can be and still be brought there.");
+    resp.on_hover_text("Drag to move the target, Shift is finer. The lighter stretch is how far from it you can be and still be brought there.");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::gate::tests::{loaded, looking_changes_nothing, open};
+    use super::super::gate::tests::{all_in_reach, loaded, looking_changes_nothing, open};
     use super::*;
-    use crate::Tab;
+    use crate::{Tab, dsp};
 
     #[test]
     fn looking_at_auto_level_changes_nothing() {
         looking_changes_nothing(Tab::CleanUp, 3, loaded(), "target ");
+    }
+
+    #[test]
+    fn auto_level_fits_a_small_window() {
+        let texts = ["Strong", "target ", "you", "after", "gain, last 30 s", "TARGET", "TOLERANCE", "MAX BOOST", "MAX CUT", "SPEED", "Loudness (LUFS)"];
+        all_in_reach(Tab::CleanUp, 3, &texts);
+    }
+
+    #[test]
+    fn off_it_still_says_how_loud_you_are() {
+        let clip = dsp::tests::read_wav("tests/fixtures/pink.wav");
+        let pr = Params { agc: false, agc_loudness: true, gate_mode: dsp::GateMode::Level, ..Params::default() };
+        let mut s = open(Tab::CleanUp, 3, pr, clip, [1320, 820]);
+        s.run(2.0, vec![]);
+        assert!(s.find("off: your voice").is_some());
+        let (you, after) = (s.find("you").unwrap().center().y, s.find("after").unwrap().center().y);
+        let plain = |y: f32| s.texts().find(|t| (t.1.center().y - y).abs() < 3.0 && t.0.ends_with(" dB")).map(|t| t.0.clone());
+        assert!(plain(you).is_some() && plain(you) == plain(after), "in dB, with no gain on it: {:?} {:?}", plain(you), plain(after));
     }
 
     #[test]

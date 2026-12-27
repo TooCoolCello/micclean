@@ -2611,10 +2611,10 @@ impl App {
                 None => (0.15, "listening".into()),
             },
             Node::Noise => ((m.denoise_db / 24.0).clamp(0.0, 1.0), format!("−{:.1} dB", m.denoise_db)),
-            Node::Gate => (
-                if m.gate_open { 1.0 } else { 0.08 },
-                if m.gate_open { "Open".into() } else { "Muted".into() },
-            ),
+            Node::Gate if m.gate_open => (1.0, "Open".into()),
+            // An expander may only turn it down a little.
+            Node::Gate if m.gate_gain_db > -20.0 => (1.0 + m.gate_gain_db / 20.0 * 0.92, format!("{:.1} dB", m.gate_gain_db).replace('-', "−")),
+            Node::Gate => (0.08, "Muted".into()),
             Node::Level => (
                 (m.agc_db.abs() / 12.0).clamp(0.0, 1.0),
                 format!("{:+.1} dB", m.agc_db).replace('-', "−"),
@@ -3217,6 +3217,10 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Clip guard").font(ui::semibold(20.0)).color(p.accent));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (l, d) = (&mut self.saved.params.limiter, dsp::Limiter::default());
+                    if ui::icon_button(ui, *l != d, icon::REFRESH, "Reset").on_hover_text("Reset the clip guard's controls to defaults").clicked() {
+                        *l = d;
+                    }
                     if limiting {
                         ui::pill(ui, &format!("Limiting −{:.1} dB", m.lim_db), p.warn, p.on_warn);
                     } else {
@@ -3560,8 +3564,10 @@ impl App {
             _ => (0, true, FxMeter::default()),
         };
         match node {
+            // In bypass these two measure nothing: their meters stay as they were.
+            Node::Gate | Node::Level if m.reason == "bypassed" => self.trace.push(u32::MAX - u32::from(node == Node::Level), m.frames, -120.0, 0.0),
             Node::Gate => self.trace.push(u32::MAX, m.frames, m.gate_level_db, m.gate_gain_db),
-            Node::Level => self.trace.push(u32::MAX - 1, m.frames, m.gate_level_db + m.gate_gain_db, m.agc_db),
+            Node::Level => self.trace.push(u32::MAX - 1, m.frames, m.agc_voice_db.unwrap_or(-120.0), m.agc_db),
             Node::Fx(_) => self.trace.push(id, m.frames, fx.level_db, fx.change_db),
             _ => {}
         }

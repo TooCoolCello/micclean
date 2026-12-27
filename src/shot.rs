@@ -213,6 +213,11 @@ impl Shot {
         self.texts.iter().find(|t| t.0.starts_with(text) || t.0.ends_with(text)).map(|t| t.1)
     }
 
+    /// Every text in view and where.
+    pub fn texts(&self) -> impl Iterator<Item = &(String, Rect)> {
+        self.texts.iter()
+    }
+
     /// The mouse and keyboard script described at the top.
     pub fn act(&mut self, script: &str) {
         let at = |s: &str| {
