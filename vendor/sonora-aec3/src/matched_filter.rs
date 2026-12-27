@@ -277,6 +277,22 @@ pub(crate) fn max_square_peak_index(h: &[f32]) -> usize {
         return 0;
     }
 
+    // MicClean patch: the same answer from the largest square per lane, which the compiler
+    // vectorizes, then a search for where it is.
+    if h.len().is_multiple_of(16) {
+        let mut max = [0.0f32; 16];
+        for c in h.chunks_exact(16) {
+            for (m, &v) in max.iter_mut().zip(c) {
+                let v = v * v;
+                *m = if v > *m { v } else { *m };
+            }
+        }
+        let of = |parity: usize| max[parity..].iter().step_by(2).fold(0.0f32, |a, &b| a.max(b));
+        let (even, odd) = (of(0), of(1));
+        let (top, parity) = if odd > even { (odd, 1) } else { (even, 0) };
+        return (parity..h.len()).step_by(2).find(|&k| h[k] * h[k] == top).unwrap_or(0);
+    }
+
     let mut max_element1 = h[0] * h[0];
     let mut max_element2 = h[1] * h[1];
     let mut lag_estimate1: usize = 0;
@@ -628,6 +644,24 @@ mod tests {
                     "length={length}, peak_pos={peak_pos} (negative)"
                 );
             }
+        }
+    }
+
+    /// MicClean patch: the vectorized path picks what the plain one does, ties included.
+    #[test]
+    fn max_square_peak_index_lanes() {
+        let mut rng = TestRandom::new(7);
+        for _ in 0..2000 {
+            let h: Vec<f32> = (0..512).map(|_| (rng.next_u32() >> 8) as f32 % 40.0 - 20.0).collect();
+            let (mut even, mut odd) = (0, 1);
+            for k in 2..h.len() {
+                let best = if k % 2 == 0 { &mut even } else { &mut odd };
+                if h[k] * h[k] > h[*best] * h[*best] {
+                    *best = k;
+                }
+            }
+            let want = if h[odd] * h[odd] > h[even] * h[even] { odd } else { even };
+            assert_eq!(max_square_peak_index(&h), want);
         }
     }
 

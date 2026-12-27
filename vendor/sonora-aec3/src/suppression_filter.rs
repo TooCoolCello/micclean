@@ -240,8 +240,8 @@ impl SuppressionFilter {
                 }
             }
 
-            // Add comfort noise to band 1.
-            if e.num_bands() > 1 {
+            // Add comfort noise to band 1. MicClean patch: none at full gain, so no IFFT for it.
+            if e.num_bands() > 1 && high_bands_noise_scaling != 0.0 {
                 let mut cn_high = FftData::default();
                 cn_high.assign(&comfort_noise_high_band[ch]);
                 let mut time_domain_high_band_noise = [0.0f32; FFT_LENGTH];

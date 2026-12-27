@@ -38,27 +38,21 @@ const HIGH_PASS_FILTER: [BiQuadCoefficients; 1] = [BiQuadCoefficients {
 #[derive(Debug)]
 pub(crate) struct Decimator {
     down_sampling_factor: usize,
-    anti_aliasing_filter: CascadedBiQuadFilter,
-    noise_reduction_filter: CascadedBiQuadFilter,
+    filter: CascadedBiQuadFilter, // MicClean patch: both filters as one cascade
 }
 
 impl Decimator {
     pub(crate) fn new(down_sampling_factor: usize) -> Self {
         debug_assert!(down_sampling_factor == 4 || down_sampling_factor == 8);
-        let anti_aliasing_filter = if down_sampling_factor == 4 {
-            CascadedBiQuadFilter::new(&LOW_PASS_FILTER_DS4)
+        // Anti-aliasing, then noise reduction (the band pass does both).
+        let filter = if down_sampling_factor == 4 {
+            CascadedBiQuadFilter::new(&[&LOW_PASS_FILTER_DS4, &HIGH_PASS_FILTER])
         } else {
-            CascadedBiQuadFilter::new(&BAND_PASS_FILTER_DS8)
-        };
-        let noise_reduction_filter = if down_sampling_factor == 8 {
-            CascadedBiQuadFilter::new(&[]) // pass-through
-        } else {
-            CascadedBiQuadFilter::new(&HIGH_PASS_FILTER)
+            CascadedBiQuadFilter::new(&[&BAND_PASS_FILTER_DS8])
         };
         Self {
             down_sampling_factor,
-            anti_aliasing_filter,
-            noise_reduction_filter,
+            filter,
         }
     }
 
@@ -69,8 +63,7 @@ impl Decimator {
         debug_assert_eq!(BLOCK_SIZE / self.down_sampling_factor, output.len());
 
         let mut x = [0.0f32; BLOCK_SIZE];
-        self.anti_aliasing_filter.process(input, &mut x);
-        self.noise_reduction_filter.process_in_place(&mut x);
+        self.filter.process(input, &mut x);
 
         for (j, out) in output.iter_mut().enumerate() {
             *out = x[j * self.down_sampling_factor];
