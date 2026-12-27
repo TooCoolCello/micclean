@@ -724,3 +724,29 @@ fn effects_saved_before_their_new_settings_load() {
     assert_eq!(again, p);
     assert_eq!(db2lin(LIMIT_CEIL_DB), 0.97);
 }
+
+/// Tone's and Tame loud parts' Character reaches the sound: Warm adds a 2nd harmonic, Clean none.
+#[test]
+fn character_colours_the_eq_and_the_compressor() {
+    let quiet = Params { denoise: false, gate: false, agc: false, rack: Default::default(), ..Params::default() };
+    let x = sine(200.0, FRAME * 100, 0.15);
+    let second = |fx: Fx| {
+        let mut p = quiet.clone();
+        p.rack[0] = Some(Slot { id: 1, on: true, fx });
+        let y = run(&p, &Profiles::default(), &x).0;
+        // A whole number of turns of 400 Hz.
+        let part = &y[FRAME * 50..FRAME * 90];
+        let (s, c) = part.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, y)| {
+            let (sin, cos) = (TAU * 400.0 * i as f32 / SR).sin_cos();
+            (s + y * sin, c + y * cos)
+        });
+        20.0 * (s.hypot(c) * 2.0 / part.len() as f32).max(1e-9).log10()
+    };
+    for (name, fx) in [
+        ("EQ", (|character| Fx::Eq(Tone { character, ..Tone::default() })) as fn(Character) -> Fx),
+        ("compressor", |character| Fx::Comp(Comp { character, threshold_db: 0.0, ..Comp::default() })),
+    ] {
+        let (clean, warm) = (second(fx(Character::Clean)), second(fx(Character::Warm)));
+        assert!(clean < -90.0 && warm > -60.0, "{name}: 2nd harmonic {clean:.0} dB clean, {warm:.0} dB warm");
+    }
+}
