@@ -18,7 +18,7 @@ pub(crate) mod tests;
 
 pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Scope, Side};
 pub use comp::comp_curve_db;
-pub use eq::{BANDS, Band, BandKind, Bands, band_response, eq_curve};
+pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, match_bands};
 pub use math::db2lin;
 pub use params::*;
 pub use sat::AIR_MAX_DB;
@@ -170,8 +170,12 @@ pub struct Chain {
     learned: Option<Learner>,
     gate: gate::GateState,
     agc: level::Leveler,
-    /// The rack effects' running state, kept in rack order (see `arrange`).
-    fx: [FxState; RACK],
+    /// The rack effects' running state, kept in rack order (see `arrange`). On the heap: it's too big
+    /// for the stack a Chain is made on.
+    fx: Box<[FxState]>,
+    /// Which effect each one belongs to: Slot::id (0 = none) and kind. Not in there, so an empty rack
+    /// doesn't fetch a cache line from every one.
+    keys: [(u32, Option<FxKind>); RACK],
     /// The loaded plugins' audio halves, handed over by the GUI. Empty when rendering a clip:
     /// plugins pass the sound through there.
     pub plugins: crate::plugins::Procs,
@@ -203,7 +207,8 @@ impl Default for Chain {
             learned: None,
             gate: Default::default(),
             agc: Default::default(),
-            fx: std::array::from_fn(|_| FxState::default()),
+            fx: (0..RACK).map(|_| FxState::default()).collect(),
+            keys: [(0, None); RACK],
             plugins: Vec::new(),
             lim: Default::default(),
             listen: Listen::Off,
@@ -428,12 +433,15 @@ impl Chain {
         for (i, s) in rack.iter().enumerate() {
             // The kind too: a preset's rack can use an id for another kind of effect.
             let key = (s.as_ref().map_or(0, |s| s.id), s.as_ref().map(|s| s.fx.kind()));
-            if self.fx[i].key == key {
+            if self.keys[i] == key {
                 continue;
             }
-            match (i + 1..RACK).find(|&j| self.fx[j].key == key && key.0 != 0) {
-                Some(j) => self.fx.swap(i, j),
-                None => self.fx[i] = FxState { key, ..FxState::default() },
+            match (i + 1..RACK).find(|&j| self.keys[j] == key && key.0 != 0) {
+                Some(j) => {
+                    self.fx.swap(i, j);
+                    self.keys.swap(i, j);
+                }
+                None => (self.fx[i], self.keys[i]) = (FxState::default(), key),
             }
         }
     }
@@ -454,8 +462,6 @@ impl Chain {
 /// needs nothing allocated.
 #[derive(Default)]
 struct FxState {
-    /// The effect it belongs to: Slot::id (0 = none) and kind.
-    key: (u32, Option<FxKind>),
     eq: eq::EqState,
     deess: deess::DeessState,
     warmth: sat::WarmthState,

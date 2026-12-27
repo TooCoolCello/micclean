@@ -333,7 +333,7 @@ fn fit_eq(avg: &[f32; NB], low_cut: f32, notes_hz: Option<(f32, f32)>) -> Bands 
 fn eq_change(old: &Params, new: &Params, avg: &[f32; NB], bands: std::ops::RangeInclusive<usize>) -> f32 {
     let freqs: Vec<f32> = (0..NB).map(centre).collect();
     let curve = |p: &Params| match p.first(FxKind::Eq) {
-        Some(Slot { on: true, fx: Fx::Eq(t), .. }) => dsp::eq_curve(&t.bands, &freqs),
+        Some(Slot { on: true, fx: Fx::Eq(t), .. }) => dsp::eq_curve(t, &[0.0; dsp::BANDS], &freqs),
         _ => vec![0.0; NB],
     };
     let (a, b) = (curve(old), curve(new));

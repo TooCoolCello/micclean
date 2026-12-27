@@ -124,7 +124,7 @@ fn moving_an_effect_takes_its_state_along() {
     for _ in 0..20 {
         chain.process(&p, &Profiles::default(), &mut loud.clone());
     }
-    let at = |c: &Chain, id| c.fx.iter().position(|s| s.key.0 == id).unwrap();
+    let at = |c: &Chain, id| c.keys.iter().position(|k| k.0 == id).unwrap();
     let comp_id = p.first(FxKind::Comp).unwrap().id;
     let gr = chain.fx[at(&chain, comp_id)].comp.gr_db;
     assert!(gr > 3.0, "the compressor is working: {gr} dB");
@@ -508,12 +508,11 @@ fn flat_eq_is_transparent() {
 
 #[test]
 fn eq_curve_matches_settings() {
-    let mut p = Params::default();
-    let bands = p.bands_mut().unwrap();
-    bands[0] = Some(Band::new(BandKind::LowCut, 100.0, 0.707, 0.0));
-    bands[3] = Some(Band::new(BandKind::Bell, 2000.0, 1.0, 6.0));
+    let mut t = Tone::default();
+    t.bands[0] = Some(Band::new(BandKind::LowCut, 100.0, 0.707, 0.0));
+    t.bands[3] = Some(Band::new(BandKind::Bell, 2000.0, 1.0, 6.0));
     // 450 Hz sits between the low cut and the Q=1 bell's skirt.
-    let c = eq_curve(p.bands().unwrap(), &[100.0, 450.0, 2000.0]);
+    let c = eq_curve(&t, &[0.0; BANDS], &[100.0, 450.0, 2000.0]);
     assert!((c[0] + 3.0).abs() < 0.3, "low cut corner {}", c[0]);
     assert!(c[1].abs() < 0.5, "passband {}", c[1]);
     assert!((c[2] - 6.0).abs() < 0.2, "bell peak {}", c[2]);
