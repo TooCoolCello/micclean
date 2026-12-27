@@ -660,6 +660,8 @@ struct App {
     last_frames: u64,
     last_beat: Instant,
     next_check: Instant,
+    /// When to save again while nothing is drawn.
+    next_save: Instant,
     needs_restart: bool,
     noise_name: String,
     pending_noise_name: String,
@@ -884,6 +886,7 @@ impl App {
             last_frames: 0,
             last_beat: now,
             next_check: now,
+            next_save: now,
             needs_restart: false,
             noise_name: String::new(),
             pending_noise_name: String::new(),
@@ -1541,7 +1544,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
         let gap = now.duration_since(std::mem::replace(&mut self.last_tick, now));
         let fall = 15.0 * gap.as_secs_f32();
@@ -1699,6 +1702,14 @@ impl eframe::App for App {
         let unseen = self.hidden || minimized;
         if unseen {
             self.plugins.hide_all_docked_except(None);
+            // eframe saves every 30 s, but only when it draws.
+            if now >= self.next_save
+                && let Some(storage) = frame.storage_mut()
+            {
+                self.next_save = now + Duration::from_secs(30);
+                self.save(storage);
+                storage.flush();
+            }
         }
         // Something on screen or under way: 30 a second (eframe makes that 10 with no window up).
         // Otherwise a housekeeping pass a second, and the watchdog's on time; the tray, audio
@@ -1731,7 +1742,7 @@ impl eframe::App for App {
             self.select_tab(Tab::Settings);
         }
 
-        self.viz = true;
+        self.viz = !self.hidden;
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_ui_time).as_secs_f32();
         self.last_ui_time = now;
@@ -1970,6 +1981,11 @@ impl App {
             .with_visible(self.tray_popup_open)
             .with_inner_size([TRAY_POPUP_W, TRAY_POPUP_H])
             .with_position(self.tray_popup_anchor);
+        // Told once that it's hidden, or eframe would keep painting for its sake while the main
+        // window is hidden or minimised (vendor/egui-winit).
+        if ctx.cumulative_frame_nr() < 2 {
+            ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(false));
+        }
 
         let (mut open_main, mut quit_app, mut start_close) = (false, false, false);
         let mut loud_delta: f32 = 0.0;
