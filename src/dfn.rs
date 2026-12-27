@@ -73,17 +73,19 @@ struct Conv<const T: usize> {
 /// Per-channel scale and offset of a skip connection.
 struct Skip(&'static [f32; 64], &'static [f32; 64]);
 
-struct Gru<T: 'static> {
-    /// Rows, here and in the running sums: 512 each of the input's part of the new state, update
-    /// gate, reset gate, the old state's part of the new state.
-    bias: &'static [f32; 2048],
+struct Gru {
+    /// What the running sums start from, their bias. Rows: 512 each of the input's part of the new
+    /// state, update gate, reset gate, the old state's part of the new state.
+    start: &'static [i32; 2048],
     scale: &'static [f32; 2048],
     /// Whole-number steps per unit of input, for the input and the old state.
     steps: &'static [[f32; 512]; 2],
+    /// Inputs that moved by no more than this many steps wait: for the upper bits of the weights,
+    /// then for the lower ones, which change less and can wait longer.
+    wait: &'static [[[i16; 512]; 2]; 2],
     /// Columns for the input (first three row groups) and the old state (last three).
-    cols: &'static [[[T; ROWS]; 512]; 2],
-    /// Inputs that moved by no more than this many steps wait.
-    wait: i16,
+    upper: &'static [Cols<ROWS>; 2],
+    lower: &'static [Cols<{ ROWS / 2 }>; 2],
 }
 
 struct Net {
@@ -95,11 +97,11 @@ struct Net {
     c1: Conv<6>,
     c1_emb: &'static [Mat<192, 32>; 16],
     enc_in: &'static [Mat<32, 32>; 16],
-    enc: Gru<i16>,
+    enc: Gru,
     enc_out: &'static [Mat<32, 32>; 16],
     lsnr: (&'static [f32; 512], &'static f32),
     erb_in: &'static [Mat<32, 32>; 16],
-    erb: [Gru<i8>; 2],
+    erb: [Gru; 2],
     erb_out: &'static [Mat<32, 32>; 16],
     s3: Skip,
     d3: Conv<6>,
@@ -110,7 +112,7 @@ struct Net {
     s0: Skip,
     mask: (&'static Mat<6, 64>, &'static f32),
     df_in: &'static [Mat<64, 64>; 8],
-    df: [Gru<i8>; 3],
+    df: [Gru; 3],
     df_skip: &'static [Mat<32, 32>; 16],
     df_out: &'static [Mat<32, 64>; 16],
 }
@@ -120,8 +122,8 @@ impl Net {
         fn conv<const T: usize>(t: &mut Tables) -> Conv<T> {
             Conv { taps: t.next(), mix: t.next(), bias: t.next() }
         }
-        fn gru<T>(t: &mut Tables, wait: i16) -> Gru<T> {
-            Gru { bias: t.next(), scale: t.next(), steps: t.next(), cols: t.next(), wait }
+        fn gru(t: &mut Tables) -> Gru {
+            Gru { start: t.next(), scale: t.next(), steps: t.next(), wait: t.next(), upper: t.next(), lower: t.next() }
         }
         let t = &mut Tables(0);
         let net = Net {
@@ -133,12 +135,11 @@ impl Net {
             c1: conv(t),
             c1_emb: t.next(),
             enc_in: t.next(),
-            // the encoder decides which stages run, so it gets 13-bit weights and finer steps
-            enc: gru(t, 0),
+            enc: gru(t),
             enc_out: t.next(),
             lsnr: (t.next(), t.next()),
             erb_in: t.next(),
-            erb: [gru(t, 1), gru(t, 1)],
+            erb: [gru(t), gru(t)],
             erb_out: t.next(),
             s3: Skip(t.next(), t.next()),
             d3: conv(t),
@@ -149,7 +150,7 @@ impl Net {
             s0: Skip(t.next(), t.next()),
             mask: (t.next(), t.next()),
             df_in: t.next(),
-            df: [gru(t, 1), gru(t, 1), gru(t, 1)],
+            df: [gru(t), gru(t), gru(t)],
             df_skip: t.next(),
             df_out: t.next(),
         };
@@ -161,9 +162,9 @@ impl Net {
 #[repr(C, align(64))]
 struct GruState {
     h: [f32; 512],
-    /// The running matrix products, and the inputs they were made from, in steps.
+    /// The running matrix products, and the inputs they were made from, in steps (see `Gru::wait`).
     sums: [i32; 2048],
-    at: [[i16; 512]; 2],
+    at: [[[i16; 512]; 2]; 2],
 }
 
 /// This frame and the one before, for the convolutions that look back.
@@ -206,8 +207,8 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
-        let gru = || GruState { h: [0.0; 512], sums: [0; 2048], at: [[0; 512]; 2] };
+    fn new(net: &Net) -> Self {
+        let gru = |g: &Gru| GruState { h: [0.0; 512], sums: *g.start, at: [[[0; 512]; 2]; 2] };
         let line = |a: f32, b: f32, i: usize, n: usize| a + (b - a) * i as f32 / (n - 1) as f32;
         State {
             mean_erb: std::array::from_fn(|i| line(-60.0, -90.0, i, BANDS)),
@@ -220,9 +221,9 @@ impl State {
             c0: Two::new(),
             d3: Two::new(),
             d0: Two::new(),
-            enc: gru(),
-            erb_gru: std::array::from_fn(|_| gru()),
-            df_gru: std::array::from_fn(|_| gru()),
+            enc: gru(&net.enc),
+            erb_gru: net.erb.each_ref().map(gru),
+            df_gru: net.df.each_ref().map(gru),
             mask: [0.0; BANDS],
             taps: [[0.0; 10]; DF],
         }
@@ -298,9 +299,10 @@ impl Dfn {
         let (fft, ifft) = (p.plan_fft_forward(2 * HOP), p.plan_fft_inverse(2 * HOP));
         let zero = Complex::default();
         use std::f64::consts::FRAC_PI_2;
+        let net = Net::new();
         Dfn {
-            net: Net::new(),
-            st: Box::new(State::new()),
+            st: Box::new(State::new(&net)),
+            net,
             set,
             scratch: vec![zero; fft.get_scratch_len().max(ifft.get_scratch_len())],
             fft,
@@ -315,13 +317,6 @@ impl Dfn {
             time: [0.0; 2 * HOP],
             spec: [zero; BINS],
         }
-    }
-
-    pub fn nth(i: usize) -> Self {
-        Self::with(Set::all()[i])
-    }
-    pub fn sets() -> Vec<String> {
-        Set::all().iter().map(|s| format!("{s:?}")).collect()
     }
 
     /// Back to how `new` left it. Allocates: not for the audio thread.
@@ -497,7 +492,7 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
         *x += e;
     }
     groups::<S, 16, 32, 32>(&x.0, net.enc_in, Act::Relu, &mut emb.0);
-    gru::<S, i16>(&net.enc, &mut st.enc, &emb.0);
+    gru::<S>(&net.enc, &mut st.enc, &emb.0);
     groups::<S, 16, 32, 32>(&st.enc.h, net.enc_out, Act::Relu, &mut emb.0);
     let mut sum = S::splat(0.0);
     for i in (0..512).step_by(S::N) {
@@ -516,8 +511,8 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     groups::<S, 16, 32, 32>(&emb.0, net.erb_in, Act::Relu, &mut x.0);
     {
         let [a, b] = &mut st.erb_gru;
-        gru::<S, i8>(&net.erb[0], a, &x.0);
-        gru::<S, i8>(&net.erb[1], b, &a.h);
+        gru::<S>(&net.erb[0], a, &x.0);
+        gru::<S>(&net.erb[1], b, &a.h);
     }
     let mut d = Al([ZERO; 8]);
     groups::<S, 16, 32, 32>(&st.erb_gru[1].h, net.erb_out, Act::Relu, d.0.as_flattened_mut());
@@ -550,9 +545,9 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     if stage == Stage::Filter {
         groups::<S, 8, 64, 64>(&emb.0, net.df_in, Act::Relu, &mut x.0);
         let [a, b, c] = &mut st.df_gru;
-        gru::<S, i8>(&net.df[0], a, &x.0);
-        gru::<S, i8>(&net.df[1], b, &a.h);
-        gru::<S, i8>(&net.df[2], c, &b.h);
+        gru::<S>(&net.df[0], a, &x.0);
+        gru::<S>(&net.df[1], b, &a.h);
+        gru::<S>(&net.df[2], c, &b.h);
         groups::<S, 16, 32, 32>(&emb.0, net.df_skip, Act::None, &mut x.0);
         for (x, h) in x.0.iter_mut().zip(&c.h) {
             *x += h;
@@ -706,43 +701,17 @@ fn sigmoid<S: Simd>(x: S::V) -> S::V {
     S::fma(tanh::<S>(S::mul(x, half)), half, half)
 }
 
-/// How a GRU's columns get added.
-trait Weight: Sized {
-    /// The largest number one list entry can carry.
-    const MOST: i16;
-    /// `up` holds what to add and `down` what to take away.
-    fn add<S: Simd>(w: &[[Self; ROWS]; 512], sums: &mut [i32; ROWS], up: &[Entry], down: &[Entry]);
-}
-
-impl Weight for i8 {
-    const MOST: i16 = 255;
-    #[inline(always)]
-    fn add<S: Simd>(w: &[[i8; ROWS]; 512], sums: &mut [i32; ROWS], up: &[Entry], down: &[Entry]) {
-        S::add_i8::<false>(w, sums, up);
-        S::add_i8::<true>(w, sums, down);
-    }
-}
-
-impl Weight for i16 {
-    const MOST: i16 = i16::MAX;
-    #[inline(always)]
-    fn add<S: Simd>(w: &[[i16; ROWS]; 512], sums: &mut [i32; ROWS], up: &[Entry], down: &[Entry]) {
-        S::add_i16::<false>(w, sums, up);
-        S::add_i16::<true>(w, sums, down);
-    }
-}
-
 /// Brings `sums` up to date with `x`, in steps: only what moved gets added.
 #[inline(always)]
-fn moved<S: Simd, T: Weight>(cols: &[[T; ROWS]; 512], steps: &[f32; 512], wait: i16, x: &[f32; 512], at: &mut [i16; 512], sums: &mut [i32; ROWS]) {
+fn moved<S: Simd, const B: usize>(cols: &Cols<B>, steps: &[f32; 512], wait: &[i16; 512], x: &[f32; 512], at: &mut [i16; 512], sums: &mut [i32; ROWS]) {
     loop {
         let (mut by, mut more) = (Al([0i16; 512]), 0);
         for i in 0..512 {
             // adding 1.5 * 2^23 leaves the nearest whole number in the low bits
             let v = (x[i] * steps[i]).max(-16383.0).min(16383.0) + 12_582_912.0;
             let d = (v.to_bits() as i32 - 0x4B40_0000) as i16 - at[i];
-            let go = if d > wait || d < -wait { d } else { 0 };
-            by.0[i] = go.max(-T::MOST).min(T::MOST);
+            let go = if d > wait[i] || d < -wait[i] { d } else { 0 };
+            by.0[i] = go.max(-255).min(255);
             more |= by.0[i] ^ go;
             at[i] += by.0[i];
         }
@@ -753,7 +722,8 @@ fn moved<S: Simd, T: Weight>(cols: &[[T; ROWS]; 512], steps: &[f32; 512], wait: 
             down[d % 512] = (i as u16, -by);
             d += (by < 0) as usize;
         }
-        T::add::<S>(cols, sums, &up[..u], &down[..d]);
+        S::columns::<B, false>(cols, sums, &up[..u]);
+        S::columns::<B, true>(cols, sums, &down[..d]);
         if more == 0 {
             break;
         }
@@ -761,18 +731,18 @@ fn moved<S: Simd, T: Weight>(cols: &[[T; ROWS]; 512], steps: &[f32; 512], wait: 
 }
 
 #[inline(always)]
-fn gru<S: Simd, T: Weight>(g: &Gru<T>, st: &mut GruState, x: &[f32; 512]) {
-    moved::<S, T>(&g.cols[0], &g.steps[0], g.wait, x, &mut st.at[0], st.sums.first_chunk_mut().unwrap());
-    moved::<S, T>(&g.cols[1], &g.steps[1], g.wait, &st.h, &mut st.at[1], st.sums.last_chunk_mut().unwrap());
+fn gru<S: Simd>(g: &Gru, st: &mut GruState, x: &[f32; 512]) {
+    let old = st.h;
+    for (i, x) in [x, &old].into_iter().enumerate() {
+        let sums = st.sums[i * 512..].first_chunk_mut().unwrap();
+        moved::<S, ROWS>(&g.upper[i], &g.steps[i], &g.wait[0][i], x, &mut st.at[0][i], sums);
+        moved::<S, { ROWS / 2 }>(&g.lower[i], &g.steps[i], &g.wait[1][i], x, &mut st.at[1][i], sums);
+    }
     for i in (0..512).step_by(S::N) {
-        let row = |part: usize| {
-            let r = part * 512 + i;
-            S::fma(S::load_i32(&st.sums[r..]), S::load(&g.scale[r..]), S::load(&g.bias[r..]))
-        };
+        let row = |part: usize| S::mul(S::load_i32(&st.sums[part * 512 + i..]), S::load(&g.scale[part * 512 + i..]));
         let (update, reset) = (sigmoid::<S>(row(1)), sigmoid::<S>(row(2)));
         let new = tanh::<S>(S::fma(reset, row(3), row(0)));
         // (1 - update) * new + update * old
-        let old = S::load(&st.h[i..]);
-        S::store(S::fma(update, S::add(old, S::mul(new, S::splat(-1.0))), new), &mut st.h[i..]);
+        S::store(S::fma(update, S::add(S::load(&old[i..]), S::mul(new, S::splat(-1.0))), new), &mut st.h[i..]);
     }
 }
