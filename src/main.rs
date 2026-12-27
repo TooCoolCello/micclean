@@ -811,10 +811,6 @@ struct App {
     tray_popup_had_focus: bool,
     /// The settings as last written to the safe copy (backup::keep).
     kept: String,
-    /// DeepFilterNet: loading, loaded (handed to the audio), or why it couldn't load.
-    deep_load: Option<std::thread::JoinHandle<Result<dsp::Deep, String>>>,
-    deep_ready: bool,
-    deep_error: Option<String>,
     /// The recording being cleaned up for "Cleaned", off the GUI thread.
     rendering: Option<std::thread::JoinHandle<Vec<f32>>>,
 }
@@ -998,9 +994,6 @@ impl App {
             tray_popup_dark: None,
             tray_popup_had_focus: false,
             kept: String::new(),
-            deep_load: None,
-            deep_ready: false,
-            deep_error: None,
             rendering: None,
         };
         if app.installed {
@@ -1137,32 +1130,6 @@ impl App {
 
     /// Loads and unloads plugins as the rack changes, hands the list to the audio thread and
     /// runs their GUI-thread chores. A finished plugin search comes in here too.
-    /// Loads DeepFilterNet the first time it's picked, off the GUI thread, and hands it to the
-    /// audio. ponytail: it stays loaded until MicClean quits, even after switching back.
-    fn deep_tick(&mut self) {
-        if let Some(h) = self.deep_load.take_if(|h| h.is_finished()) {
-            match h.join().unwrap_or_else(|_| Err("it crashed while loading".into())) {
-                Ok(d) => {
-                    self.shared.lock().unwrap().deep = Some(d);
-                    self.deep_ready = true;
-                }
-                Err(e) => {
-                    logfile::line(&format!("DeepFilterNet didn't load: {e}"));
-                    self.deep_error = Some(e);
-                }
-            }
-        }
-        let wanted = self.saved.params.denoiser == Denoiser::DeepFilterNet;
-        if wanted && !self.deep_ready && self.deep_load.is_none() && self.deep_error.is_none() {
-            self.deep_load = Some(std::thread::spawn(dsp::load_deep));
-        }
-        if let Some(h) = self.rendering.take_if(|h| h.is_finished())
-            && let Ok(clip) = h.join()
-        {
-            self.start_playback(clip);
-        }
-    }
-
     fn plugin_tick(&mut self) {
         let wanted: Vec<u32> = self.saved.params.plugins().collect();
         if let Some(list) = self.plugins.sync(&wanted, &mut self.saved.plugins) {
@@ -1188,8 +1155,20 @@ impl App {
         }
     }
 
+    /// Plays the cleaned recording once it's done.
+    fn rendered_tick(&mut self) {
+        if let Some(h) = self.rendering.take_if(|h| h.is_finished())
+            && let Ok(clip) = h.join()
+        {
+            self.start_playback(clip);
+        }
+    }
+
     /// `fall`: how far the peak holds drop since the last pass (dB).
     fn sync(&mut self, fall: f32) {
+        if self.saved.params.denoiser == Denoiser::DeepFilterNet {
+            dfn::preload();
+        }
         let mut sh = self.shared.lock().unwrap();
         let mut want = self.saved.params.clone();
         want.bypass |= self.bypass_hold;
@@ -1278,7 +1257,7 @@ impl App {
         let Some(raw) = &self.clip else { return };
         if processed {
             // What friends get with cleaning on, whatever Bypass is set to right now. On its
-            // own thread: with DeepFilterNet that takes a couple of seconds.
+            // own thread: a long recording takes a while.
             let (raw, prof) = (raw.clone(), self.saved.profiles.clone());
             let p = Params { bypass: false, ..self.saved.params.clone() };
             self.rendering = Some(std::thread::spawn(move || dsp::render(&raw, &p, &prof)));
@@ -1575,7 +1554,7 @@ impl eframe::App for App {
         let gap = now.duration_since(std::mem::replace(&mut self.last_tick, now));
         let fall = 15.0 * gap.as_secs_f32();
         self.plugin_tick();
-        self.deep_tick();
+        self.rendered_tick();
         self.sync(fall);
         self.viz = false; // set again by ui() if the window still draws
         self.watchdog();
@@ -1748,7 +1727,6 @@ impl eframe::App for App {
             || self.meters.learning.is_some()
             || self.playback.is_some()
             || self.rendering.is_some()
-            || self.deep_load.is_some()
             || self.search.is_some()
             || self.plugins.settling()
             || self.meters.gate_open != self.tray_open && self.tray.is_some();
@@ -3626,8 +3604,7 @@ impl App {
             }
 
             Node::Noise => {
-                let deep = (self.deep_ready, self.deep_error.as_deref());
-                panels::noise(ui, pr, deep, &mut cx);
+                panels::noise(ui, pr, &mut cx);
             }
             Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
             Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),

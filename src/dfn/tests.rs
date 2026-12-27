@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
-const WET: [f32; BINS] = [1.0; BINS];
+type Bins = [Complex<f32>; BINS];
+/// Leaves the model's sound as it is.
+fn keep(_: &Bins, _: &mut Bins, _: &Info) {}
 
 /// White noise.
 struct Noise(u32);
@@ -77,7 +79,7 @@ fn libdf(x: &[f32], skip: bool) -> (Vec<f32>, Vec<f32>) {
 fn ours(d: &mut Dfn, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let (mut o, mut all) = ([0.0; HOP], vec![]);
     let lsnr = x.as_chunks::<HOP>().0.iter().map(|h| {
-        let l = d.process(h, &WET, &mut o).lsnr_db;
+        let l = d.process(h, keep, &mut o).lsnr_db;
         all.extend(o);
         l
     }).collect();
@@ -166,22 +168,22 @@ fn dry_is_the_input_480_samples_later() {
     let x = &signals(60)[0].1;
     let (mut d, mut o, mut y) = (Dfn::new(), [0.0; HOP], vec![]);
     for h in x.as_chunks::<HOP>().0 {
-        d.process(h, &[0.0; BINS], &mut o);
+        d.process(h, |x, y, _| *y = *x, &mut o);
         y.extend(o);
     }
     let db = residual(&y[HOP..], &x[..x.len() - HOP]);
     assert!(db < -120.0, "{db} dB");
 }
 
-/// Flipping `wet` for all bins every few frames never jumps: a tone the model mutes comes and goes
+/// Switching between the noisy sound and the model's every few frames never jumps: a tone the model mutes comes and goes
 /// over a frame each time.
 #[test]
-fn wet_changes_without_a_click() {
+fn shapes_change_without_a_click() {
     let x: Vec<f32> = (0..400 * HOP).map(|i| (TAU * 300.0 / 48000.0 * i as f32).sin() * 0.3).collect();
     let (mut d, mut o, mut y) = (Dfn::new(), [0.0; HOP], vec![]);
     let (mut quiet, mut loud) = (f32::MAX, 0.0f32);
     for (i, h) in x.as_chunks::<HOP>().0.iter().enumerate() {
-        d.process(h, &[(i / 3 % 2) as f32; BINS], &mut o);
+        d.process(h, |x, y, _| if i / 3 % 2 == 0 { *y = *x }, &mut o);
         if i >= 300 {
             let peak = o.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             (quiet, loud) = (quiet.min(peak), loud.max(peak));
@@ -223,7 +225,7 @@ fn never_allocates() {
         for (_, x) in &signals {
             for skip in [true, false] {
                 d.skip = skip;
-                x.as_chunks::<HOP>().0.iter().for_each(|h| _ = d.process(h, &WET, &mut o));
+                x.as_chunks::<HOP>().0.iter().for_each(|h| _ = d.process(h, keep, &mut o));
             }
         }
         d.reset();
@@ -251,7 +253,7 @@ fn survives_any_input() {
             let (mut d, mut o) = (Dfn { skip, ..Dfn::with(set) }, [0.0; HOP]);
             let mut run = |x: [f32; HOP], n| {
                 for _ in 0..n {
-                    let i = d.process(&x, &WET, &mut o);
+                    let i = d.process(&x, keep, &mut o);
                     assert!(o.iter().chain(&i.gain).chain([&i.lsnr_db]).all(|v| v.is_finite()), "{set:?}");
                 }
                 o
@@ -329,7 +331,7 @@ fn speed() {
                         std::thread::sleep(Duration::from_millis(9));
                     }
                     let t = Instant::now();
-                    d.process(h, &WET, &mut o);
+                    d.process(h, keep, &mut o);
                     t.elapsed().as_secs_f32() * 1e6
                 }).skip(50).collect();
                 us.sort_by(f32::total_cmp);
