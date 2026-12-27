@@ -256,7 +256,7 @@ impl Chain {
         assert_eq!(x.len(), FRAME);
         self.meters.frames += 1;
         let g = db2lin(p.input_gain_db);
-        x.iter_mut().for_each(|s| *s *= g);
+        x.iter_mut().for_each(|s| *s = if s.is_finite() { *s * g } else { 0.0 });
         self.meters.in_db = peak_db(x);
 
         self.an_in.push(x);

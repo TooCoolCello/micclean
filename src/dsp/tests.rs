@@ -3,6 +3,7 @@ use super::eq::EqState;
 use super::math::rms_db;
 use super::*;
 use crate::dfn::Dfn;
+use crate::dfn::tests::ALLOCATED;
 use crate::rnn::Rnn;
 use std::f32::consts::TAU;
 
@@ -684,6 +685,22 @@ fn the_guard_keeps_a_soft_note_and_only_that() {
         assert!(chain.meters.holding && kept > -3.0, "{denoiser:?} left {kept} dB of the note");
         assert!(denoiser == Denoiser::RNNoise || lost < -10.0, "nothing to guard: {lost} dB");
         assert!(hiss < -30.0, "{denoiser:?} left {hiss} dB of the hiss");
+    }
+}
+
+/// One bad sample from a driver must not stay in a filter for good, and nothing here may allocate.
+#[test]
+fn a_bad_sample_passes_and_nothing_allocates() {
+    let mut x = soft_note(500);
+    (x[FRAME * 200], x[FRAME * 210]) = (f32::NAN, f32::INFINITY);
+    for denoiser in [Denoiser::RNNoise, Denoiser::DeepFilterNet] {
+        let p = Params { denoise: true, denoiser, ..only("none") };
+        let (mut chain, mut y) = (Chain { viz: true, ..Chain::default() }, x.clone());
+        let before = ALLOCATED.get();
+        y.chunks_mut(FRAME).for_each(|f| chain.process(&p, &Profiles::default(), f));
+        assert_eq!(ALLOCATED.get(), before, "{denoiser:?} allocates");
+        assert!(y.iter().all(|s| s.is_finite()), "{denoiser:?} lets it out");
+        assert!(chain.meters.holding, "{denoiser:?} never got over it");
     }
 }
 
