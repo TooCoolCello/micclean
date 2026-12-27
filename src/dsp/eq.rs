@@ -677,14 +677,14 @@ struct Bank {
     grid: Grid,
     /// Wrong pieces for what the band is set to by now: fades out, then starts over.
     leaving: bool,
-    /// Decisions made since it started, up to WARM: the levels have to settle first.
-    age: u8,
     range: f32,
     manual: Option<f32>,
     /// How much of the way it goes in one HOP.
     attack: f32,
     release: f32,
     c: [[f32; PIECES]; 3],
+    /// Half of 1 / Q.
+    k: [f32; PIECES],
     s: [[f32; PIECES]; 2],
     /// Level (as power), how much of it stays per HOP, and the gain in dB and as what's added.
     e: [f32; PIECES],
@@ -694,17 +694,9 @@ struct Bank {
 }
 
 impl Bank {
-    const WARM: u8 = 25;
-
     fn new(grid: Grid) -> Self {
         let zero = [0.0; PIECES];
-        Self { grid, leaving: false, age: 0, range: 0.0, manual: None, attack: 0.0, release: 0.0, c: [zero; 3], s: [zero; 2], e: zero, keep: zero, g: zero, m: zero }
-    }
-
-    /// 1 / Q of the pieces: neighbours cross 4.8 dB down.
-    fn damping(&self) -> f32 {
-        let half = exp2(0.5 / self.grid.per_oct);
-        (half * half - 1.0 / (half * half)) / std::f32::consts::SQRT_2
+        Self { grid, leaving: false, range: 0.0, manual: None, attack: 0.0, release: 0.0, c: [zero; 3], k: zero, s: [zero; 2], e: zero, keep: zero, g: zero, m: zero }
     }
 
     /// Takes on a band's settings. False if its pieces can't become the new ones without a jump.
@@ -721,12 +713,17 @@ impl Bank {
         self.grid = *grid;
         (self.range, self.manual) = (moved, (!b.dyn_auto).then_some(b.dyn_threshold_db));
         (self.attack, self.release) = (1.0 - per(HOP, b.dyn_attack_ms), 1.0 - per(HOP, b.dyn_release_ms));
-        let k = self.damping();
         self.c = [[0.0; PIECES]; 3];
         for i in 0..grid.n {
             let f = grid.hz(i);
-            let c = Svf { g: (std::f64::consts::PI * f as f64 / SR as f64).tan(), k: k as f64, n: [0.0; 3] }.coefs();
+            // Each is 4.8 dB down at its neighbours' frequencies, up to the top: a digital filter gets
+            // narrower towards 24 kHz, so `k` has to grow.
+            let g = |f: f32| (std::f64::consts::PI * f as f64 / SR as f64).tan();
+            let (lo, at, hi) = (g(f / exp2(1.0 / grid.per_oct)), g(f), g(f * exp2(1.0 / grid.per_oct)));
+            let k = ((hi / at - at / hi + at / lo - lo / at) / 8f64.sqrt()) as f32;
+            let c = Svf { g: at, k: k as f64, n: [0.0; 3] }.coefs();
             (0..3).for_each(|j| self.c[j][i] = c[j]);
+            self.k[i] = k / 2.0;
             self.keep[i] = per(HOP, (1500.0 / (std::f32::consts::PI * f * k)).max(5.0));
         }
         true
@@ -740,7 +737,6 @@ impl Bank {
     #[inline(always)]
     fn run<const F: bool>(&mut self, x: &mut [f32]) {
         // The band pass is k (s1 + n1) / 2; the k / 2 goes into the gains and the level.
-        let k = self.damping() / 2.0;
         let len = x.len();
         for (h, x) in x.chunks_mut(HOP).enumerate() {
             let to = if self.leaving { self.m.map(|m| m * (1.0 - ((h + 1) * HOP) as f32 / len as f32).max(0.0)) } else { self.decide() };
@@ -749,9 +745,9 @@ impl Bank {
             for i in (0..self.grid.n).step_by(ROW) {
                 let row = |v: &[f32; PIECES]| Lanes::<ROW>(std::array::from_fn(|j| v[i + j]));
                 let (c, mut s) = (self.c.each_ref().map(row), self.s.each_ref().map(row));
-                let (mut m, end) = (row(&self.m), row(&to));
-                let dm = Lanes::<ROW>(std::array::from_fn(|j| (end.0[j] - m.0[j]) * k / x.len() as f32));
-                m.0 = m.0.map(|m| m * k);
+                let (mut m, end, k) = (row(&self.m), row(&to), row(&self.k));
+                let dm = Lanes::<ROW>(std::array::from_fn(|j| (end.0[j] - m.0[j]) * k.0[j] / x.len() as f32));
+                (0..ROW).for_each(|j| m.0[j] *= k.0[j]);
                 let mut e = Lanes([0.0; ROW]);
                 for (x, add) in x.iter().zip(&mut add) {
                     let mut y = [0.0; ROW];
@@ -771,7 +767,7 @@ impl Bank {
                 }
                 for j in 0..ROW {
                     let keep = self.keep[i + j];
-                    self.e[i + j] = settle(keep * self.e[i + j] + (1.0 - keep) * e.0[j] * k * k / x.len() as f32);
+                    self.e[i + j] = settle(keep * self.e[i + j] + (1.0 - keep) * e.0[j] * k.0[j] * k.0[j] / x.len() as f32);
                     (0..2).for_each(|n| self.s[n][i + j] = settle(s[n].0[j]));
                 }
             }
@@ -790,7 +786,6 @@ impl Bank {
         const BEND: f32 = 6.0;
         /// The gain that makes the pieces and their neighbours' skirts add up to what was asked.
         const APART: [f32; 7] = [-0.014, 0.0123, -0.377, 1.2508, -0.377, 0.0123, -0.014];
-        self.age = (self.age + 1).min(Self::WARM);
         let n = self.grid.n;
         let mut level = [NONE; PIECES + 2 * REACH];
         for i in 0..N {
@@ -811,8 +806,7 @@ impl Bank {
                 above.0.0[i] = if u > above.0.0[i] { u } else { above.0.0[i] };
             }
         }
-        let range = if self.age < Self::WARM { 0.0 } else { self.range.abs() };
-        let sign = self.range.signum();
+        let (range, sign) = (self.range.abs(), self.range.signum());
         let (auto, manual) = (self.manual.is_none(), self.manual.unwrap_or(0.0));
         let mut gain = [0.0; N];
         for i in 0..N {
@@ -1065,8 +1059,8 @@ impl Runner {
                 let [a, b, c, d] = [0.0, 1.0, 2.0, 3.0].map(|i| p - k as f32 - i);
                 let w = [-b * c * d / 6.0, a * c * d / 2.0, -a * b * d / 2.0, a * b * c / 6.0];
                 let t = &table[i][k..k + 4];
-                // A cubic through the four gains around it: within a few hundredths of a dB, but where
-                // the fit found another kind of answer for the next gain it can miss both and run away.
+                // A cubic through the four gains around it: nearly always within 0.1 dB, but where the
+                // fit found another kind of answer for the next gain it can miss both and run away.
                 // Between two filters that settle there's always one that does.
                 let cubic = std::array::from_fn(|n| w[0] * t[0][n] + w[1] * t[1][n] + w[2] * t[2][n] + w[3] * t[3][n]);
                 let k = (p as usize).min(KNOTS - 2);
@@ -1759,6 +1753,7 @@ mod tests {
         };
         kinds().iter().for_each(|b| check(with(&[*b])));
         check(Tone { scale: 1.4, ..with(&kinds()[..4]) });
+        check(with(&[Band { on: false, ..kinds()[0] }]));
     }
 
     /// What the band's analogue filters do at `f`, dB.
@@ -1921,12 +1916,20 @@ mod tests {
             assert!((s.moved_db()[0] - want).abs() < 0.8, "{} dB at {level}", s.moved_db()[0]);
         }
         // 2 dB a second under -9.1 (the loud part) - 9 dB.
-        assert!((-26.0..-18.0).contains(&m.thresh_db), "{}", m.thresh_db);
+        let before = m.thresh_db;
+        assert!((-26.0..-18.0).contains(&before), "{before}");
+        // A pause leaves it where it is.
+        s.run(&p, None, &mut vec![0.0; 3000 * FRAME], &mut m);
+        assert!((m.thresh_db - before).abs() < 0.5, "{} dB after a pause, {before} before", m.thresh_db);
         // A bump of the mic doesn't switch it off for good.
         for (level, frames) in [(0.01, 200), (0.9, 10), (0.01, 2500)] {
             s.run(&p, None, &mut tone(1000.0, level, frames), &mut m);
         }
         assert!((s.moved_db()[0] + 9.0).abs() < 0.8, "{} dB, over {} dB", s.moved_db()[0], m.thresh_db);
+        // Noise by itself never gets it to move.
+        let mut s = EqState::default();
+        s.run(&p, None, &mut tone(1000.0, 0.0005, 4000), &mut m);
+        assert_eq!((s.moved_db()[0], m.thresh_db), (0.0, QUIET - 9.0));
     }
 
     #[test]
@@ -1957,10 +1960,96 @@ mod tests {
         }
         // The same noise with a ring at 3.2 kHz.
         let ring = run(&with(&[Band::new(BandKind::Bell, 3200.0, 12.0, 18.0)]), &x);
-        let y = run(&with(&[b]), &ring);
-        assert!(change(&y, &ring, 3200.0) < -5.0, "the ring: {} dB", change(&y, &ring, 3200.0));
+        let (mut s, mut y) = (EqState::default(), ring.clone());
+        s.run(&with(&[b]), None, &mut y, &mut FxMeter::default());
+        assert!(change(&y, &ring, 3200.0) < -5.0 && s.moved_db()[0] < -5.0, "the ring: {} dB, says {}", change(&y, &ring, 3200.0), s.moved_db()[0]);
         for f in [1500.0, 2000.0, 5000.0, 7000.0] {
             assert!(change(&y, &ring, f).abs() < 0.8, "away from it, {f}: {} dB", change(&y, &ring, f));
+        }
+    }
+
+    #[test]
+    fn a_spectral_band_with_everything_over_moves_its_whole_shape() {
+        use BandKind::*;
+        let x = noise(0.3, 300);
+        let level = |x: &[f32], f: f32| energy(&run(&with(&[Band { slope: 24, ..Band::new(BandPass, f, 6.0, 0.0) }]), &x[100 * FRAME..]));
+        for (kind, freqs) in [(Bell, [100.0, 2000.0]), (LowShelf, [100.0, 9000.0]), (HighShelf, [100.0, 9000.0]), (Tilt, [100.0, 9000.0]), (FlatTilt, [100.0, 9000.0])] {
+            for range in [-12.0, 9.0] {
+                let b = Band { kind, freq: if kind == Bell { 2000.0 } else { 1000.0 }, spectral: true, ..dynamic(range, -80.0) };
+                let y = run(&with(&[b]), &x);
+                for (f, want) in freqs.iter().zip(band_response(&Band { gain_db: range, ..b }, &freqs)) {
+                    let got = 10.0 * (level(&y, *f) / level(&x, *f)).log10();
+                    assert!((got - want).abs() < 2.0, "{b:?} at {f}: {got} dB, not {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn density_aims_better() {
+        // A narrow ring in noise: denser pieces take more of it, and no more of what's beside it.
+        let x = noise(0.3, 300);
+        let ring = run(&with(&[Band::new(BandKind::Bell, 3200.0, 40.0, 20.0)]), &x);
+        let level = |x: &[f32], f: f32| energy(&run(&with(&[Band { slope: 24, ..Band::new(BandKind::BandPass, f, 12.0, 0.0) }]), &x[100 * FRAME..]));
+        let taken = |density: f32| {
+            let b = Band { spectral: true, dyn_auto: true, freq: 3200.0, q: 3.0, density, ..dynamic(-12.0, 0.0) };
+            let y = run(&with(&[b]), &ring);
+            [3200.0, 2700.0].map(|f| 10.0 * (level(&ring, f) / level(&y, f)).log10())
+        };
+        let ([coarse, beside], [fine, beside_fine]) = (taken(0.0), taken(1.0));
+        assert!(fine > coarse + 2.0 && beside_fine < beside + 0.2, "{coarse} dB and {beside} beside it, {fine} and {beside_fine}");
+    }
+
+    #[test]
+    fn scale_and_the_limits_are_on_every_gain() {
+        let x = noise(0.3, 60);
+        let p = |scale: f32, bands: &[(f32, f32)]| Tone { scale, ..with(&bands.iter().map(|(gain_db, range)| Band { gain_db: *gain_db, ..dynamic(*range, -40.0) }).collect::<Vec<_>>()) };
+        for (a, b) in [(p(0.5, &[(8.0, -12.0), (-6.0, 3.0)]), p(1.0, &[(4.0, -6.0), (-3.0, 1.5)])), (p(1.0, &[(20.0, 30.0)]), p(1.0, &[(20.0, 10.0)])), (p(2.0, &[(-20.0, 0.0)]), p(1.0, &[(-30.0, 0.0)]))] {
+            assert!(run(&a, &x) == run(&b, &x), "{:?}", a.bands[0]);
+        }
+        let out = |output_db: f32| run(&Tone { output_db, ..Tone::default() }, &x);
+        assert!(out(99.0) == out(24.0) && out(f32::NAN) == x);
+    }
+
+    #[test]
+    fn a_low_note_stays_clean() {
+        // The gain doesn't follow each swing of it.
+        let b = Band { kind: BandKind::LowShelf, freq: 150.0, dyn_attack_ms: 1.0, dyn_release_ms: 20.0, ..dynamic(-12.0, -30.0) };
+        let y = run(&with(&[b]), &tone(50.0, 0.1, 200));
+        let third = gain_at(150.0, &y[100 * FRAME..], &tone(150.0, 0.1, 100));
+        assert!(third < -40.0, "{third} dB");
+    }
+
+    #[test]
+    fn every_band_gets_its_turn() {
+        // More filters than a frame has time for, and the first ones never stop changing.
+        let all = [Band { slope: 96, ..dynamic(-6.0, -30.0) }; BANDS];
+        let mut s = EqState::default();
+        for frame in 0..100 {
+            s.run(&Tone { scale: 1.0 + 0.001 * frame as f32, ..with(&all) }, None, &mut [0.0; FRAME], &mut FxMeter::default());
+        }
+        assert!(s.scale.iter().all(|s| *s > 1.05), "{:?}", s.scale);
+    }
+
+    #[test]
+    fn broken_or_far_too_loud_sound_is_over_soon() {
+        let flat = with(&[]);
+        let x = tone(1000.0, 0.1, 1);
+        let mut s = EqState::default();
+        for broken in [f32::NAN, f32::INFINITY, 1e30] {
+            let mut y = x.clone();
+            y[100] = broken;
+            s.run(&flat, None, &mut y, &mut FxMeter::default());
+            assert!(y[..100] == x[..100] && y[100] == 0.0 && y[101..] == x[101..]);
+        }
+        // Bands stacked to 720 dB.
+        let bell = Band::new(BandKind::Bell, 1000.0, 1.0, 30.0);
+        s.run(&with(&[bell; BANDS]), None, &mut tone(1000.0, 0.1, 50), &mut FxMeter::default());
+        for (p, want) in [(with(&[bell]), 30.0), (flat, 0.0)] {
+            let (x, mut y) = (tone(1000.0, 0.01, 100), tone(1000.0, 0.01, 100));
+            s.run(&p, None, &mut y, &mut FxMeter::default());
+            let got = gain_at(1000.0, &y[50 * FRAME..], &x[50 * FRAME..]);
+            assert!((got - want).abs() < 0.05, "{got} dB, not {want}");
         }
     }
 
@@ -1984,6 +2073,10 @@ mod tests {
         // What the dynamic one listens to.
         let y = hear(&p, Part::Detector, &x);
         assert!(at(&y, 6700.0) > -2.5 && at(&y, 1000.0) < -20.0 && at(&y, 20_000.0) < -20.0, "{} {} {}", at(&y, 6700.0), at(&y, 1000.0), at(&y, 20_000.0));
+        for (kind, spectral, in_it, out_of_it) in [(BandKind::LowShelf, false, 200.0, 5000.0), (BandKind::HighShelf, false, 5000.0, 200.0), (BandKind::Bell, true, 1000.0, 50.0)] {
+            let y = hear(&with(&[Band { kind, spectral, ..dynamic(-12.0, -30.0) }]), Part::Detector, &x);
+            assert!(at(&y, in_it).abs() < 0.5 && at(&y, out_of_it) < -20.0, "{kind:?}: {} {}", at(&y, in_it), at(&y, out_of_it));
+        }
     }
 
     #[test]
@@ -2012,7 +2105,8 @@ mod tests {
             (pieces, Band { freq: 800.0, ..pieces }),
             (pieces, Band { density: 1.0, ..pieces }),
         ];
-        let x = tone(220.0, 0.25, 130);
+        // At its peak when the change comes.
+        let x = tone(220.25, 0.25, 130);
         let above = Band { slope: 48, ..Band::new(BandKind::LowCut, 10_000.0, 0.7, 0.0) }.design(0.0);
         let check = |a: Tone, b: Tone, parts: [Option<Part>; 2]| {
             let mut y = x.clone();
@@ -2102,17 +2196,20 @@ mod tests {
     #[test]
     fn a_change_is_never_louder_than_what_it_changes() {
         use BandKind::*;
-        let x = noise(0.3, 24);
         let band = |kind, freq, q, slope| Some(Band { slope, ..Band::new(kind, freq, q, 6.0) });
         let (notch, cut) = (band(Notch, 1700.0, 0.2, 96), band(HighCut, 230.0, 0.5, 72));
-        for (from, to) in [
+        for ((from, to), x) in [
             (None, notch),
             (notch, None),
             (band(LowShelf, 1700.0, 0.2, 96), notch),
             (notch, band(Notch, 1700.0, 3.0, 96)),
             (cut, band(HighCut, 230.0, 0.5, BRICKWALL)),
             (band(BandPass, 60.0, 5.0, 96), band(BandPass, 450.0, 5.0, 96)),
-        ] {
+            (band(HighShelf, 60.0, 0.3, 96), band(BandPass, 60.0, 0.3, 96)),
+        ]
+        .into_iter()
+        .flat_map(|c| [(c, noise(0.3, 24)), (c, tone(55.0, 0.3, 24))])
+        {
             let top = |x: &[f32]| x[12 * FRAME..].iter().fold(0.0f32, |t, x| t.max(x.abs()));
             let set = |b: Option<Band>| with(b.as_slice());
             let (mut s, mut y) = (EqState::default(), x.clone());
@@ -2136,7 +2233,7 @@ mod tests {
         }
         let above = Band { slope: 48, ..Band::new(BandKind::LowCut, 5000.0, 0.7, 0.0) }.design(0.0);
         let buzz = plain(&above, &y)[40 * FRAME..].iter().fold(0.0f32, |p, y| p.max(y.abs()));
-        assert!(buzz < db2lin(-100.0), "{} dB", lin2db(buzz));
+        assert!(buzz < db2lin(-106.0), "{} dB", lin2db(buzz));
     }
 
     #[test]
@@ -2160,6 +2257,10 @@ mod tests {
         let mut m = FxMeter::default();
         EqState::default().run(&p, None, &mut noise(0.1, 2), &mut m);
         assert!((m.gain_db - auto_gain_db(&p)).abs() < 1e-3 && (-9.0..-4.0).contains(&m.gain_db), "{} {}", m.gain_db, auto_gain_db(&p));
+        // And the sound gets it.
+        let (x, plain) = (noise(0.1, 20), Tone { auto_gain: false, ..p });
+        let louder = 10.0 * (energy(&run(&p, &x)) / energy(&run(&plain, &x))).log10();
+        assert!((louder - m.gain_db).abs() < 0.01, "{louder} dB, says {}", m.gain_db);
         // The same all over is taken back whole.
         let shelf = |f: f32| Tone { auto_gain: true, ..with(&[Band::new(BandKind::HighShelf, f, 0.7, 8.0)]) };
         assert!((auto_gain_db(&shelf(20.0)) + 8.0).abs() < 0.1 && auto_gain_db(&shelf(16_000.0)).abs() < 0.1);
