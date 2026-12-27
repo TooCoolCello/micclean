@@ -451,6 +451,59 @@ fn bypass_keeps_the_clip_guard_and_switching_never_replays_old_sound() {
     assert!(back_on < 1e-3, "an old frame came back at {:.1} dB", 20.0 * back_on.log10());
 }
 
+/// Everything that can be switched, over a held note: no click, and nothing left over from before.
+#[test]
+fn switching_effects_bypass_and_listening_never_clicks_or_replays() {
+    let fx = [
+        Fx::Eq(Tone { output_db: 6.0, ..Tone::default() }),
+        Fx::Deess(Deess { lookahead_ms: 10.0, mode: DeessMode::Wide, threshold_db: -60.0, lo_hz: 1000.0, ..Deess::default() }),
+        Fx::Air(Air { amount: 1.0, ..Air::default() }),
+        Fx::Warmth(Warmth { amount: 1.0, smooth: true, keep_level: true, ..Warmth::default() }),
+        Fx::Comp(Comp { lookahead_ms: 10.0, makeup_db: 6.0, ..Comp::default() }),
+    ];
+    let quiet = Params { denoise: false, gate: false, agc: false, output_gain_db: -12.0, rack: Default::default(), ..Params::default() };
+    let rack = |on: &dyn Fn(usize) -> bool| Params { rack: std::array::from_fn(|i| fx.get(i).map(|fx| Slot { id: i as u32 + 1, on: on(i), fx: *fx })), ..quiet.clone() };
+    let all = rack(&|_| true);
+    // What's switched, and to what.
+    let mut cases: Vec<(String, Params, Listen)> = (0..fx.len()).map(|k| (format!("effect {k} off"), rack(&|i| i != k), Listen::Off)).collect();
+    cases.push(("all off".into(), rack(&|_| false), Listen::Off));
+    cases.push(("bypass".into(), Params { bypass: true, output_gain_db: 0.0, ..all.clone() }, Listen::Off));
+    cases.push(("hearing noise removal".into(), all.clone(), Listen::Denoise));
+    cases.push(("hearing the gate".into(), all.clone(), Listen::Gate(Part::Detector)));
+    cases.extend((1..=fx.len() as u32).map(|id| (format!("hearing effect {id}"), all.clone(), Listen::Fx(id, Part::Removed))));
+    for (name, other, listen) in cases {
+        let mut chain = Chain::default();
+        let mut feed = |x: &[f32], p: &Params, l: Listen| {
+            let mut y = x.to_vec();
+            chain.listen = l;
+            y.chunks_mut(FRAME).for_each(|f| chain.process(p, &Profiles::default(), f));
+            y
+        };
+        // Its highs over 10 kHz: a click has them, the note doesn't.
+        let x = sine(300.0, FRAME * 300, 0.1);
+        let part = |k: usize| &x[k * FRAME * 100..][..FRAME * 100];
+        let y = [feed(part(0), &all, Listen::Off), feed(part(1), &other, listen), feed(part(2), &all, Listen::Off)].concat();
+        let highs = |from: usize| {
+            let mut hp = [0, 1].map(|_| filter::Biquad::new(BandKind::LowCut, 10_000.0, 0.707, 0.0));
+            let mut y = y[(from - 20) * FRAME..(from + 8) * FRAME].to_vec();
+            hp.iter_mut().for_each(|f| f.run_slice(&mut y));
+            rms_db(&y[19 * FRAME..])
+        };
+        for at in [100, 200] {
+            let (click, before) = (highs(at), highs(at - 30).max(highs(at + 60)));
+            assert!(click < before.max(-90.0) + 6.0, "{name}, frame {at}: {click:.1} dB over 10 kHz, {before:.1} dB around it");
+        }
+        // Loud, then off through a second of silence, then on again: still silent.
+        feed(&noise(FRAME * 20, 0.5, &mut 7), &all, Listen::Off);
+        feed(&vec![0.0; FRAME * 100], &other, listen);
+        // All but what settles under hearing (Warmth's 10 Hz cut).
+        let mut back = feed(&vec![0.0; FRAME * 20], &all, Listen::Off);
+        [0, 1].map(|_| filter::Biquad::new(BandKind::LowCut, 40.0, 0.707, 0.0)).iter_mut().for_each(|f| f.run_slice(&mut back));
+        let peak = back.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak < 1e-4, "{name}: old sound came back at {:.1} dB", 20.0 * peak.log10());
+    }
+}
+
 /// Learns your voice from a recording through the real chain (noise removal on): 2 s of a
 /// room, then the recording over it, the way people use "Learn your voice". Then counts
 /// how often the room alone and the talking match it:
@@ -545,7 +598,7 @@ fn gate_hysteresis_keeps_a_fading_note_open() {
 #[test]
 fn deesser_cuts_hiss_not_voice() {
     let mut p = only("deess");
-    *p.deess_threshold_mut().unwrap() = -30.0;
+    *p.deess_mut().unwrap() = Deess { threshold_db: -30.0, ..Deess::default() };
     let s = sine(8000.0, FRAME * 50, 0.5);
     let (y, _) = run(&p, &Profiles::default(), &s);
     let cut = rms_db(&s[FRAME * 20..]) - rms_db(&y[FRAME * 20..]);
@@ -622,7 +675,7 @@ fn visual_meters_track_their_stages() {
 
     // An "s" well over the de-esser threshold shows up on its detector.
     let mut p = only("deess");
-    *p.deess_threshold_mut().unwrap() = -30.0;
+    *p.deess_mut().unwrap() = Deess { threshold_db: -30.0, ..Deess::default() };
     let (_, chain) = run(&p, &Profiles::default(), &sine(8000.0, FRAME * 20, 0.5));
     assert!(chain.meters.fx[1].level_db > -30.0, "detector {} dB", chain.meters.fx[1].level_db);
 }

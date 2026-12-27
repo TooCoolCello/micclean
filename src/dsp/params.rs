@@ -293,6 +293,9 @@ pub struct Warmth {
     pub follow: bool,
     /// Runs the curve at a higher rate, so nothing folds back down as grit.
     pub smooth: bool,
+    /// Gives back the level the curve squashes out of the voice. Off in saves from before it, which
+    /// get up to 2.5 dB quieter with `amount`.
+    pub keep_level: bool,
 }
 
 impl Default for Warmth {
@@ -307,6 +310,7 @@ impl Default for Warmth {
             level_db: 0.0,
             follow: false,
             smooth: false,
+            keep_level: false,
         }
     }
 }
@@ -443,7 +447,7 @@ impl FxKind {
         }
     }
 
-    /// A new one with its default settings.
+    /// A new one. Where that's better, not with the `Default`s, which are what older saves sound like.
     pub fn new(self) -> Fx {
         match self {
             FxKind::Eq => {
@@ -452,8 +456,8 @@ impl FxKind {
                 Fx::Eq(Tone { bands, ..Tone::default() })
             }
             FxKind::Air => Fx::Air(Air::default()),
-            FxKind::Deess => Fx::Deess(Deess::default()),
-            FxKind::Warmth => Fx::Warmth(Warmth::default()),
+            FxKind::Deess => Fx::Deess(Deess { relative: true, ..Deess::default() }),
+            FxKind::Warmth => Fx::Warmth(Warmth { keep_level: true, ..Warmth::default() }),
             FxKind::Comp => Fx::Comp(Comp::default()),
             // Not added this way: "Add effect" makes the plugin's entry first.
             FxKind::Plugin => Fx::Plugin { key: 0 },
@@ -711,10 +715,9 @@ impl Params {
         }
     }
 
-    /// The first Soften S sounds' threshold.
-    pub fn deess_threshold_mut(&mut self) -> Option<&mut f32> {
+    pub fn deess_mut(&mut self) -> Option<&mut Deess> {
         match &mut self.first_mut(FxKind::Deess)?.fx {
-            Fx::Deess(d) => Some(&mut d.threshold_db),
+            Fx::Deess(d) => Some(d),
             _ => None,
         }
     }

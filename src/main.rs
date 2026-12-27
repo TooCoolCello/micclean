@@ -215,8 +215,9 @@ fn starter_presets(current: &Params) -> Vec<Preset> {
     if let Some(c) = singing.comp_mut() {
         c.ratio = 2.0;
     }
-    if let Some(t) = singing.deess_threshold_mut() {
-        *t += 4.0;
+    if let Some(d) = singing.deess_mut() {
+        d.threshold_db += 4.0;
+        d.relative_db += 4.0;
     }
     let gaming = Params { denoise_strength: 1.0, sing_protect: 0.1, gate_hold_ms: 250.0, vad_threshold: 0.6, ..talking.clone() };
     [("Talking", talking), ("Singing", singing), ("Gaming", gaming)]

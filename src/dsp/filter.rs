@@ -94,15 +94,7 @@ impl Default for Delay {
 impl Delay {
     const LEN: usize = 512;
 
-    /// `x` in, what went in `n` samples ago out (`n` under 512; 0 = `x` itself).
-    #[inline(always)]
-    pub fn run(&mut self, x: f32, n: usize) -> f32 {
-        self.pos = (self.pos + 1) % Self::LEN;
-        self.buf[self.pos] = x;
-        self.buf[(self.pos + Self::LEN - n % Self::LEN) % Self::LEN]
-    }
-
-    /// `run` for a whole frame (up to `LEN`). The delay fades from `from` to `to` samples over it, so changing it
+    /// `x` in, what went in up to `LEN` samples ago out, for a whole frame (up to `LEN`). The delay fades from `from` to `to` samples over it, so changing it
     /// doesn't click.
     pub fn frame(&mut self, x: &mut [f32], from: usize, to: usize) {
         // Everything in order: what's in the line, then the frame.
@@ -432,19 +424,11 @@ impl Moving {
         self.bq.set(self.kind, self.f, self.q, db);
     }
 
-    /// Over a frame, with the gain it should have at the end of every STEP samples. Glides there,
-    /// or with `stepped` jumps there, as 0.13 did.
-    pub fn run(&mut self, x: &mut [f32], db: &[f32], stepped: bool) {
+    /// Over a frame, with the gain it should glide to by the end of every STEP samples.
+    pub fn run(&mut self, x: &mut [f32], db: &[f32]) {
         let mut from = 0;
         for (k, &db) in db.iter().enumerate() {
-            if stepped {
-                if (db - self.db).abs() > 0.05 {
-                    let at = (k + 1) * STEP - 1;
-                    self.hold(&mut x[from..at]);
-                    self.set(db);
-                    from = at;
-                }
-            } else if (db - self.db).abs() > 0.02 || (db == 0.0 && self.db != 0.0) {
+            if (db - self.db).abs() > 0.02 || (db == 0.0 && self.db != 0.0) {
                 self.hold(&mut x[from..k * STEP]);
                 from = (k + 1) * STEP;
                 self.glide(&mut x[k * STEP..from], db);

@@ -206,8 +206,9 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
 
     // De-esser: only your strongest S sounds (top 10% of the 5 kHz+ level) get trimmed.
     let deess = (pct(&mut col(|t| t.deess), 0.9) + high - 3.0).clamp(-50.0, 0.0).round();
-    if let Some(t) = s.deess_threshold_mut() {
-        *t = deess;
+    // Goes unused while it judges them against your voice instead.
+    if let Some(d) = s.deess_mut() {
+        d.threshold_db = deess;
     }
 
     // Compressor: the threshold sits 6 dB under your typical peaks, so they lose about 4 dB
@@ -384,7 +385,7 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
     }
     // The rack's first of each kind, as Smart setup sets them.
     let deess = |p: &Params| match p.first(FxKind::Deess) {
-        Some(Slot { fx: Fx::Deess(d), .. }) => Some(d.threshold_db),
+        Some(Slot { fx: Fx::Deess(d), .. }) if !d.relative => Some(d.threshold_db),
         _ => None,
     };
     if let (Some(a), Some(b)) = (deess(old), deess(new)) {
@@ -553,7 +554,7 @@ mod tests {
         // As saved when a real Smart setup measured voice -45 dB RMS at +16 dB input gain.
         let mut quiet_input = Params { input_gain_db: 16.0, gate_threshold_db: -74.0, agc_target_db: -14.0, output_gain_db: 4.0, ..Params::default() }
             .with_bands(&[band(BandKind::LowCut, 170.0, 0.0, 0.707), None, None, band(BandKind::Bell, 3200.0, 1.0, 1.0)]);
-        *quiet_input.deess_threshold_mut().unwrap() = -23.0;
+        quiet_input.deess_mut().unwrap().threshold_db = -23.0;
         quiet_input.comp_mut().unwrap().threshold_db = -14.0;
         // Name, settings, voice and noise level (dB), rumble.
         let runs = [

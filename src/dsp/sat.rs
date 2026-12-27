@@ -67,18 +67,15 @@ pub fn air_response_db(p: &Air, lift_db: f32, hz: f32) -> f32 {
 impl AirState {
     pub fn run(&mut self, p: &Air, listen: Option<Part>, x: &mut [f32], m: &mut FxMeter) {
         scrub(x);
-        // 0.13's settings keep its sound, steps in the shelf's gain and all. Not while they change:
-        // that step would click.
-        let stepped = *p == Air { amount: p.amount, ..Air::default() };
         if self.p == Some(*p) {
-            *m = self.frame(listen, x, stepped);
+            *m = self.frame(listen, x);
         } else if self.p.is_none() {
             self.set(p);
-            *m = self.frame(listen, x, stepped);
+            *m = self.frame(listen, x);
         } else {
             let mut old = self.clone();
             self.set(p);
-            fade_over(x, |x| _ = old.frame(listen, x, false), |x| *m = self.frame(listen, x, false));
+            fade_over(x, |x| _ = old.frame(listen, x), |x| *m = self.frame(listen, x));
         }
         scrub(x);
     }
@@ -93,7 +90,7 @@ impl AirState {
         self.top.set(BandKind::LowCut, p.freq_hz / 1.5, 0.707, 0.0);
     }
 
-    fn frame(&mut self, listen: Option<Part>, x: &mut [f32], stepped: bool) -> FxMeter {
+    fn frame(&mut self, listen: Option<Part>, x: &mut [f32]) -> FxMeter {
         const N: usize = FRAME / 8;
         let p = self.p.unwrap_or_default();
         let (mut s, mut dry) = ([0.0; FRAME], [0.0; FRAME]);
@@ -132,7 +129,7 @@ impl AirState {
                 self.open = *to;
             }
         }
-        self.shelf.run(x, &lifts, stepped);
+        self.shelf.run(x, &lifts);
         if amount > 0.0 {
             x.iter_mut().zip(&h).for_each(|(x, h)| *x -= h);
         }
@@ -407,9 +404,8 @@ impl WarmthState {
 
         // A curve squashes peaks, so part of what it adds is the sound itself upside down, more
         // the harder it's driven. Taken out, the voice keeps its level and only harmonics join it.
-        // 0.13's settings keep its sound, so there it stays in.
         let mut given_back = 0.0;
-        if p != (Warmth { amount: p.amount, ..Warmth::default() }) {
+        if p.keep_level {
             self.sums = [settle(0.9 * self.sums[0] + dot(&h, &l)), settle(0.9 * self.sums[1] + dot(&l, &l))];
             let (was, to) = (self.share, self.sums[0] / self.sums[1].max(1e-9));
             for (i, (h, l)) in h.iter_mut().zip(&l).enumerate() {
@@ -497,8 +493,8 @@ mod tests {
                 shelf.run(*x) - out.run((src * 16.0).tanh() / 16.0 - src) * 2.0 * amount * open
             });
             let off = apart_db(&air(&Air { amount, ..Air::default() }, None, &x).0, &old.collect::<Vec<_>>());
-            // A few of the shelf's 0.05 dB steps land 0.7 ms sooner or later.
-            assert!(off < -85.0, "Air at {amount}: {off} dB apart");
+            // Not closer: the shelf glides where 0.13's jumped.
+            assert!(off < -45.0, "Air at {amount}: {off} dB apart");
         }
     }
 
@@ -525,7 +521,7 @@ mod tests {
         let at = |p: &Warmth, hz: f32, n: u32| harmonic(&warmth(p, None, &tones(&[(hz, 0.178)])), hz, n);
         let x = voice(4.0);
         for drive in DRIVES {
-            let p = Warmth { drive, amount: 0.8, even: 0.5, ..Warmth::default() };
+            let p = Warmth { drive, amount: 0.8, even: 0.5, keep_level: true, ..Warmth::default() };
             assert!(at(&Warmth { even: 0.0, ..p }, 200.0, 2) < -90.0, "{drive:?}: `even` 0 leaves only odd ones");
             assert!(at(&Warmth { even: 1.0, ..p }, 200.0, 2) > at(&p, 200.0, 2) + 3.0, "{drive:?}: `even` adds even ones");
             for (amount, follow) in [(0.3, false), (1.0, false), (1.0, true)] {
@@ -595,7 +591,7 @@ mod tests {
     #[test]
     fn the_low_cut_comes_down_without_a_thump() {
         let x = tones(&[(140.0, 0.3), (700.0, 0.1)]);
-        let p = |lo_hz| Warmth { lo_hz, amount: 0.6, ..Warmth::default() };
+        let p = |lo_hz| Warmth { lo_hz, amount: 0.6, keep_level: true, ..Warmth::default() };
         let there = warmth(&p(30.0), None, &x);
         for (from, at) in [(1000.0, 50), (20.0, 51), (400.0, 52), (2000.0, 53)] {
             let mut st = WarmthState::default();
@@ -644,6 +640,7 @@ mod tests {
                 level_db: d.roll(-24.0, 12.0),
                 follow: d.pick(&[false, true]),
                 smooth: d.pick(&[false, true]),
+                keep_level: d.roll(0.0, 1.0) < 0.5,
             }
         });
     }
@@ -706,7 +703,7 @@ mod tests {
 
     #[test]
     fn meters_tell_the_truth() {
-        let (p, x) = (Warmth { amount: 1.0, tone_db: 3.0, ..Warmth::default() }, tones(&[(200.0, 0.178)]));
+        let (p, x) = (Warmth { amount: 1.0, keep_level: true, ..Warmth::default() }, tones(&[(200.0, 0.178)]));
         let meter = |p: &Warmth| {
             let (mut st, mut m) = (WarmthState::default(), FxMeter::default());
             through(&x, |_, x| st.run(p, None, x, &mut m));
@@ -715,8 +712,8 @@ mod tests {
         let of = |y: Vec<f32>| rms_db(y.into_iter().skip(FRAME * 60));
         let added = of(warmth(&p, Some(Part::Removed), &x)) - of(warmth(&p, None, &x));
         assert!((meter(&p).level_db - added).abs() < 0.5, "{} dB of harmonics, really {added}", meter(&p).level_db);
-        // What the level matching gives back is what 0.13's settings lose.
-        let was = Warmth { tone_db: 0.0, ..p };
+        // What the level matching gives back is what's lost without it.
+        let was = Warmth { keep_level: false, ..p };
         let lost = level(&x, 200.0) - level(&warmth(&was, None, &x), 200.0);
         assert!(lost > 1.0 && (meter(&p).gain_db - lost).abs() < 0.2, "{} dB back, really {lost}", meter(&p).gain_db);
         assert_eq!(meter(&was).gain_db, 0.0);

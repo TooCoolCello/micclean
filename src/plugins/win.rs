@@ -2637,10 +2637,13 @@ mod tests {
         assert_eq!(health.late.load(Relaxed), 2);
 
         slow.store(false, Relaxed);
-        std::thread::sleep(Duration::from_millis(30));
-        let mut x = [0.4f32; FRAME];
-        p.process(&mut x);
-        assert_eq!(x[0], 0.2, "back in step");
+        let back = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            let mut x = [0.4f32; FRAME];
+            p.process(&mut x);
+            x[0] == 0.2
+        });
+        assert!(back, "back in step");
         assert_eq!(health.late.load(Relaxed), 0);
         assert!(!health.dead.load(Relaxed));
         quit.store(true, Relaxed);

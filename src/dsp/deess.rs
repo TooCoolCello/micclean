@@ -86,14 +86,11 @@ impl DeessState {
         if !ready {
             p.lookahead_ms = 0.0;
         }
-        // 0.13's settings keep its sound, steps in the gain and all. Not while they change: a
-        // new threshold moves the gain a long way at once.
-        let stepped = p == Deess { threshold_db: p.threshold_db, ..Deess::default() };
         if self.p == Some(p) {
-            *m = self.frame(listen, x, stepped);
+            *m = self.frame(listen, x);
         } else if self.p.is_none() {
             self.set(&p);
-            *m = self.frame(listen, x, stepped);
+            *m = self.frame(listen, x);
         } else {
             let mut old = self.clone();
             self.set(&p);
@@ -102,7 +99,7 @@ impl DeessState {
                 let mut lead = turned(x);
                 self.det.iter_mut().for_each(|f| f.run_slice(&mut lead));
             }
-            fade_over(x, |x| _ = old.frame(listen, x, false), |x| *m = self.frame(listen, x, false));
+            fade_over(x, |x| _ = old.frame(listen, x), |x| *m = self.frame(listen, x));
         }
         scrub(x);
     }
@@ -116,7 +113,7 @@ impl DeessState {
         }
     }
 
-    fn frame(&mut self, listen: Option<Part>, x: &mut [f32], stepped: bool) -> FxMeter {
+    fn frame(&mut self, listen: Option<Part>, x: &mut [f32]) -> FxMeter {
         let p = self.p.unwrap_or_default();
         let mut s = [0.0; FRAME];
         s.copy_from_slice(x);
@@ -180,7 +177,7 @@ impl DeessState {
                 self.gain = to;
             }
         } else {
-            self.cut.run(x, &cut, stepped);
+            self.cut.run(x, &cut);
         }
 
         match listen {
@@ -376,7 +373,8 @@ mod tests {
                 })
                 .collect();
             let off = apart_db(&run(&Deess { threshold_db, ..Deess::default() }, None, &x).0, &old);
-            assert!(off < -95.0, "{off} dB apart at {threshold_db}");
+            // Not closer: the gain glides where 0.13's jumped.
+            assert!(off < -50.0, "{off} dB apart at {threshold_db}");
         }
     }
 

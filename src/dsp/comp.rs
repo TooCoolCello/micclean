@@ -534,12 +534,12 @@ impl CompState {
     }
 }
 
-/// What `Comp::auto_gain` adds: a fixed gain, from what the curve takes off a voice at a usual level (-20 dBFS while it
-/// sounds), less for a slow attack. It isn't measured from the sound, which would undo the evening-out and pump. The
+/// What `Comp::auto_gain` adds: a fixed gain, from what the curve takes off a voice at auto level's usual level (-22 dBFS while
+/// it sounds), less for a slow attack. It isn't measured from the sound, which would undo the evening-out and pump. The
 /// numbers fit what recorded singing and speech lost over 480 random settings, to 1.6 dB rms.
 /// ponytail: a voice 10 dB off that level comes out up to 10 dB off too; measure the voice's long-term level if it matters.
 fn auto_gain_db(c: &Comp) -> f32 {
-    let (level, slow) = if c.style == CompStyle::Clean { (-13.0, 0.015) } else { (-11.0, 0.005) };
+    let (level, slow) = if c.style == CompStyle::Clean { (-15.0, 0.015) } else { (-13.0, 0.005) };
     let attack = if c.style == CompStyle::Vocal { 0.0 } else { c.attack_ms };
     Law::of(c).cut(level) / (1.0 + slow * attack)
 }
@@ -726,13 +726,13 @@ mod tests {
             10.0 * (e[e.len() / 2..].iter().sum::<f32>() / (e.len() - e.len() / 2) as f32).log10()
         };
         let mut x = voice(6.0);
-        let to = db2lin(-20.0 - loud(&x));
+        let to = db2lin(-22.0 - loud(&x));
         x.iter_mut().for_each(|s| *s *= to);
         for style in STYLES {
             for (threshold_db, ratio) in [(-24.0, 3.0), (-36.0, 4.0), (-30.0, 20.0)] {
                 let c = Comp { threshold_db, ratio, auto_gain: true, ..plain(style) };
                 let (y, m) = run(&x, |_| (c, None));
-                let (off, by) = (loud(&y) + 20.0, m[9].gain_db);
+                let (off, by) = (loud(&y) + 22.0, m[9].gain_db);
                 println!("{style:?} {threshold_db} {ratio}:1  {by:.1} dB back, {off:.1} dB off");
                 assert!(by > 5.0 && off.abs() < 5.0, "{style:?} {threshold_db}: {by} dB back, {off} dB off");
                 assert!(m.iter().all(|m| m.gain_db == by), "it must not pump");

@@ -181,11 +181,16 @@ pub struct Chain {
     /// Which effect each one belongs to: Slot::id (0 = none) and kind. Not in there, so an empty rack
     /// doesn't fetch a cache line from every one.
     keys: [(u32, Option<FxKind>); RACK],
+    /// Frames in a row each effect has run, up to `HEARD`.
+    runs: [u8; RACK],
     /// The loaded plugins' audio halves, handed over by the GUI. Empty when rendering a clip:
     /// plugins pass the sound through there.
     pub plugins: crate::plugins::Procs,
     lim: level::LimitState,
+    /// What to hear, and what's playing: the change fades out over a frame and in over the next.
     pub listen: Listen,
+    playing: Listen,
+    fresh: bool,
     /// Slot::id of the effect whose panel is open: what goes in and out goes to `scope`, and an
     /// EQ's band movements to the meters.
     pub watch: u32,
@@ -214,15 +219,22 @@ impl Default for Chain {
             agc: Default::default(),
             fx: (0..RACK).map(|_| FxState::default()).collect(),
             keys: [(0, None); RACK],
+            runs: [0; RACK],
             plugins: Vec::new(),
             lim: Default::default(),
             listen: Listen::Off,
+            playing: Listen::Off,
+            fresh: false,
             watch: 0,
             scope: None,
             meters: Meters::default(),
         }
     }
 }
+
+/// An effect that comes on is heard once it has run this many frames. Until then its filters and its
+/// lookahead still hold the sound from when it was last on.
+const HEARD: u8 = 4;
 
 /// Runs a recorded clip through the chain, for the record-and-compare player. It goes through
 /// twice and the second pass is kept: live, auto level and noise removal have long settled,
@@ -297,6 +309,18 @@ impl Chain {
     }
 
     pub fn process(&mut self, p: &Params, prof: &Profiles, x: &mut [f32]) {
+        self.frame(p, prof, x);
+        let (out, into) = (self.playing != self.listen, self.fresh);
+        (self.playing, self.fresh) = (self.listen, out);
+        if out || into {
+            for (i, s) in x.iter_mut().enumerate() {
+                let t = (i + 1) as f32 / FRAME as f32;
+                *s *= if out { 1.0 - t } else { 1.0 } * if into { t } else { 1.0 };
+            }
+        }
+    }
+
+    fn frame(&mut self, p: &Params, prof: &Profiles, x: &mut [f32]) {
         assert_eq!(x.len(), FRAME);
         self.meters.frames += 1;
         let g = db2lin(p.input_gain_db);
@@ -364,7 +388,7 @@ impl Chain {
             self.gate.bypass(x);
             self.agc.bypass(x);
             (self.meters.gate_open, self.meters.gate_gain_db, self.meters.reason) = (true, 0.0, "bypassed");
-            self.meters.fx = Default::default();
+            self.rack(p, x, false);
             self.limit(x, p);
             return;
         }
@@ -376,19 +400,21 @@ impl Chain {
             _ => None,
         };
 
-        if self.listen == Listen::Denoise {
+        if self.playing == Listen::Denoise {
             x.copy_from_slice(&wet);
+            self.rack(p, x, false);
             self.limit(x, p);
             return;
         }
 
-        self.gate.listen = match self.listen {
+        self.gate.listen = match self.playing {
             Listen::Gate(part) => Some(part),
             _ => None,
         };
         let voice = self.gate.run(p, class, vad, self.pitch.singing(), x, &mut self.meters);
         if self.gate.listen.is_some() {
             self.agc.bypass(x);
+            self.rack(p, x, false);
             self.limit(x, p);
             return;
         }
@@ -396,22 +422,40 @@ impl Chain {
         self.agc.run(p, voice, x);
         self.meters.agc_db = if p.agc { self.agc.gain_db } else { 0.0 };
 
-        // The rack, in order. Its effects' state follows them when they move.
+        self.rack(p, x, true);
+        self.limit(x, p);
+    }
+
+    /// The rack, in order. An effect that comes on or goes off fades over a frame; without `on` they
+    /// all go off.
+    /// ponytail: one that's deleted or moved is gone or elsewhere from one frame to the next, as in 0.13.
+    fn rack(&mut self, p: &Params, x: &mut [f32], mut on: bool) {
         self.arrange(&p.rack);
         for (i, (slot, st)) in p.rack.iter().zip(&mut self.fx).enumerate() {
             let m = &mut self.meters.fx[i];
             *m = FxMeter::default();
-            let Some(slot) = slot.as_ref().filter(|s| s.on) else { continue };
-            let listen = match self.listen {
+            let Some(slot) = slot else { continue };
+            let was = self.runs[i];
+            let now = if on && slot.on { (was + 1).min(HEARD) } else { 0 };
+            self.runs[i] = now;
+            let watched = self.watch == slot.id;
+            if now == 0 && was < HEARD {
+                if watched {
+                    self.meters.eq_moved_db = [0.0; BANDS];
+                }
+                continue;
+            }
+            let listen = match self.playing {
                 Listen::Fx(id, part) if id == slot.id => Some(part),
                 _ => None,
             };
-            let scope = self.scope.as_ref().filter(|_| self.viz && self.watch == slot.id);
-            let before = scope.map(|_| <[f32; FRAME]>::try_from(&*x).unwrap());
+            let scope = self.scope.as_ref().filter(|_| self.viz && watched);
+            let fading = was < HEARD || now < HEARD;
+            let before = (scope.is_some() || fading).then(|| <[f32; FRAME]>::try_from(&*x).unwrap());
             match &slot.fx {
                 Fx::Eq(t) => {
                     st.eq.run(t, listen, x, m);
-                    if self.watch == slot.id {
+                    if watched {
                         self.meters.eq_moved_db = st.eq.moved_db();
                     }
                 }
@@ -421,22 +465,26 @@ impl Chain {
                 Fx::Comp(c) => st.comp.run(c, listen, x, m),
                 Fx::Plugin { key } => {
                     // Skipped (dry) while the GUI holds it: loading settings, shutting it down.
-                    let Some((_, p)) = self.plugins.iter().find(|(k, _)| k == key) else { continue };
-                    let Ok(mut p) = p.try_lock() else { continue };
-                    let e_in = x.iter().map(|s| s * s).sum::<f32>();
-                    p.process(x);
-                    let e_out = x.iter().map(|s| s * s).sum::<f32>();
-                    m.change_db = if e_in > 1e-9 { 10.0 * (e_out.max(1e-12) / e_in).log10() } else { 0.0 };
+                    if let Some(mut p) = self.plugins.iter().find(|(k, _)| k == key).and_then(|(_, p)| p.try_lock().ok()) {
+                        let e_in = x.iter().map(|s| s * s).sum::<f32>();
+                        p.process(x);
+                        let e_out = x.iter().map(|s| s * s).sum::<f32>();
+                        m.change_db = if e_in > 1e-9 { 10.0 * (e_out.max(1e-12) / e_in).log10() } else { 0.0 };
+                    }
+                }
+            }
+            if let Some(dry) = before.filter(|_| fading) {
+                let [from, to] = [was, now].map(|n| (n == HEARD) as u8 as f32);
+                for (i, (s, dry)) in x.iter_mut().zip(dry).enumerate() {
+                    let t = (i + 1) as f32 / FRAME as f32;
+                    *s = dry + (*s - dry) * (from + (to - from) * t * t * (3.0 - 2.0 * t));
                 }
             }
             if let (Some(s), Some(b)) = (scope, before) {
                 s.push(&b, x);
             }
-            if listen.is_some() {
-                break;
-            }
+            on &= listen.is_none();
         }
-        self.limit(x, p);
     }
 
     /// Lines the effects' running state up with the rack: one that moved takes its state along,
@@ -452,8 +500,10 @@ impl Chain {
                 Some(j) => {
                     self.fx.swap(i, j);
                     self.keys.swap(i, j);
+                    self.runs.swap(i, j);
                 }
-                None => (self.fx[i], self.keys[i]) = (FxState::default(), key),
+                // The first frame's are heard at once: nothing came before them.
+                None => (self.fx[i], self.keys[i], self.runs[i]) = (FxState::default(), key, if self.meters.frames == 1 { HEARD } else { 0 }),
             }
         }
     }
