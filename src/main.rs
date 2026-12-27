@@ -372,6 +372,15 @@ fn load(storage: &dyn eframe::Storage) -> Saved {
 /// The next save writes the new forms, so each converts once.
 // ponytail: drop OldEq once nobody has a pre-parametric save left.
 fn parse_saved(text: Option<&str>) -> Result<Saved, ron::error::SpannedError> {
+    // On a thread of its own: reading the big rack takes ron half a megabyte of stack (over two
+    // in a debug build), and the window's thread has one in all on Windows.
+    std::thread::scope(|s| {
+        let big = std::thread::Builder::new().stack_size(16 << 20);
+        big.spawn_scoped(s, || read_saved(text)).expect("a thread to read the settings").join().unwrap()
+    })
+}
+
+fn read_saved(text: Option<&str>) -> Result<Saved, ron::error::SpannedError> {
     let mut saved: Saved = text.map(ron::from_str).transpose()?.unwrap_or_default();
     if let Some(old) = text.and_then(|t| ron::from_str::<OldRack>(t).ok()) {
         old.params.convert(&mut saved.params);

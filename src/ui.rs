@@ -1531,7 +1531,8 @@ mod tests {
         for i in 0..40 {
             let input = egui::RawInput { time: Some(i as f64 / 30.0), ..Default::default() };
             let (target, mut shown) = (if i < 10 { 0.0 } else { 1.0 }, 0.0);
-            let out = ctx.run_ui(input, |ui| shown = eased(ui, egui::Id::unique("level"), target, 0.25));
+            let mut out = ctx.run_ui(input, |ui| shown = eased(ui, egui::Id::unique("level"), target, 0.25));
+            out.textures_delta.clear(); // nothing paints here; dropped unread it panics in a debug build
             // A new context asks for a few frames by itself.
             if i >= 10 {
                 let wants_frame = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero();
