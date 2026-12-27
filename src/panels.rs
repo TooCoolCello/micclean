@@ -9,6 +9,7 @@ mod level;
 mod limiter;
 mod noise;
 mod spectrum;
+mod tone;
 mod warmth;
 
 pub use eq::EqEditor;

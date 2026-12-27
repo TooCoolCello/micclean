@@ -3465,8 +3465,12 @@ impl App {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(RichText::new(&title).font(ui::semibold(20.0)).color(p.accent));
             ui.label(RichText::new(&readout).font(ui::semibold(13.0)).color(p.text));
+            // The buttons go below where they don't fit beside the title.
+            if !is_plugin && ui.available_size_before_wrap().x < 490.0 {
+                ui.end_row();
+            }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                 // Plugin pane: Pop out button only (no Tacet controls, no Suggest icon).
                 if let Node::Fx(i) = n
                     && is_plugin

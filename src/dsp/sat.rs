@@ -3,6 +3,7 @@
 use super::eq::BandKind;
 use super::filter::{Biquad, Moving, STEP};
 use super::math::{Follower, db2lin, exp2, fade_over, lin2db, log2, scrub, settle, turned};
+use super::level::peak;
 use super::params::{Air, Drive, Warmth};
 use super::{FRAME, FxMeter, Part, SR};
 
@@ -257,6 +258,24 @@ pub fn warmth_curve(p: &Warmth, x: f32) -> f32 {
     x + h[0] * level
 }
 
+/// The 2nd to 7th harmonic Warmth adds to a steady 200 Hz note at -14 dBFS, in dB against the
+/// note. The effect itself, run on that note until it settles, so every setting is in it.
+pub fn warmth_harmonics(p: &Warmth) -> [f32; 6] {
+    // Two rounds of the note are a frame, so its harmonics fall on whole bins.
+    let turn = |k: usize, i: usize| std::f32::consts::TAU * (2 * k * i % FRAME) as f32 / FRAME as f32;
+    let note: [f32; FRAME] = std::array::from_fn(|i| 0.2 * turn(1, i).sin());
+    let (mut state, mut y) = (WarmthState::default(), note);
+    for _ in 0..60 {
+        y = note;
+        state.run(p, None, &mut y, &mut FxMeter::default());
+    }
+    let level = |k: usize| {
+        let (sin, cos) = y.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, v)| (s + v * turn(k, i).sin(), c + v * turn(k, i).cos()));
+        f32::hypot(sin, cos)
+    };
+    std::array::from_fn(|i| lin2db(level(i + 2) / level(1)))
+}
+
 /// Warmth: soft saturation run on part of the voice (under 6 kHz), added on top as just the
 /// harmonics it makes. The voice itself keeps its level and timing, and the harmonics that
 /// matter (up to the 3rd of 6 kHz) stay under the 24 kHz limit instead of folding back down as
@@ -374,6 +393,11 @@ impl WarmthState {
         if leans {
             self.lean[0].run_slice(&mut h);
         }
+        let mut on_curve = h;
+        if p.follow {
+            on_curve.iter_mut().zip(&drives).for_each(|(h, d)| *h *= d / drive);
+        }
+        let peak = peak(&on_curve);
         if p.smooth {
             // Up to twice the rate, through the curve and back down. The sound itself is taken off
             // up there, so what the filters leave of it doesn't count as harmonics.
@@ -429,7 +453,7 @@ impl WarmthState {
             Some(Part::Removed) => x.iter_mut().zip(&h).for_each(|(x, h)| *x = -h),
             _ => x.iter_mut().zip(&h).for_each(|(x, h)| *x += h),
         }
-        FxMeter { level_db, gain_db: given_back, ..FxMeter::default() }
+        FxMeter { level_db, gain_db: given_back, peak, ..FxMeter::default() }
     }
 }
 

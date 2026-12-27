@@ -24,7 +24,7 @@ pub use gate::{NOT_VOICE_DB, gate_curve_db};
 pub use level::limit_curve_db;
 pub use math::db2lin;
 pub use params::*;
-pub use sat::{AIR_MAX_DB, air_response_db, warmth_curve};
+pub use sat::{AIR_MAX_DB, air_response_db, warmth_curve, warmth_harmonics};
 
 use crate::dfn::Dfn;
 use analysis::{Match, Pitch};
@@ -122,6 +122,8 @@ pub struct FxMeter {
     pub gain_db: f32,
     /// The threshold it's using now, where it sets that itself. 0 = the one in its settings.
     pub thresh_db: f32,
+    /// How high the sound Warmth drives peaks on its curve: `warmth_curve`'s x.
+    pub peak: f32,
 }
 
 /// Learned sounds that get a live match bar. More can be learned; they just have no bar.
