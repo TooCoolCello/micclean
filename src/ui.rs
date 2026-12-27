@@ -1085,6 +1085,43 @@ impl<'a> Knob<'a> {
         *self.value = next;
     }
 
+    /// What someone typed, in this knob's unit: "-12", "1.2k", "35%", "4:1".
+    fn parse(&self, text: &str) -> Option<f32> {
+        let t = text.trim().to_lowercase().replace('−', "-").replace(',', ".");
+        let t = t.trim_start_matches('q').trim_start();
+        let end = t.find(|c: char| !(c.is_ascii_digit() || "+-.".contains(c))).unwrap_or(t.len());
+        let v: f32 = t[..end].parse().ok()?;
+        let k = if t[end..].trim_start().starts_with('k') { 1000.0 } else { 1.0 };
+        let v = if self.percent { v / 100.0 } else { v * k };
+        v.is_finite().then(|| v.clamp(self.min, self.max))
+    }
+
+    /// The text box in place of the value while one is typed. True while it's open.
+    fn typed(&mut self, ui: &mut Ui, id: egui::Id) -> bool {
+        let id = id.with("typing");
+        let Some(mut text) = ui.data(|d| d.get_temp::<String>(id)) else { return false };
+        let edit = egui::TextEdit::singleline(&mut text).id(id.with("box")).font(semibold(12.0)).horizontal_align(Align::Center);
+        let r = ui.add(edit.desired_width(self.size.col_width() - 16.0));
+        if !r.has_focus() && !r.lost_focus() {
+            r.request_focus();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), r.id);
+        }
+        if r.lost_focus() {
+            if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some(v) = self.parse(&text)
+            {
+                *self.value = v;
+            }
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, text));
+        }
+        true
+    }
+
     pub fn show(mut self, ui: &mut Ui) -> Response {
         let p = pal(ui);
         let d = self.size.px();
@@ -1241,8 +1278,12 @@ impl<'a> Knob<'a> {
                     focus_ring(ui, &resp, d * 0.5);
                 }
 
-                // Value badge underneath
-                egui::Frame::new()
+                // Value badge underneath: click it to type a value
+                if enabled && self.typed(ui, resp.id) {
+                    resp.mark_changed();
+                    return resp;
+                }
+                let badge = egui::Frame::new()
                     .fill(p.bg)
                     .stroke(Stroke::new(1.0, p.card_stroke))
                     .corner_radius(4)
@@ -1256,7 +1297,15 @@ impl<'a> Knob<'a> {
                                     .color(if enabled { p.accent } else { p.text2 }),
                             );
                         });
-                    });
+                    })
+                    .response;
+                if enabled {
+                    let badge = badge.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
+                    if badge.on_hover_text("Click to type a value").clicked() {
+                        let start = self.format(*self.value).replace('−', "-");
+                        ui.ctx().data_mut(|d| d.insert_temp(resp.id.with("typing"), start));
+                    }
+                }
 
                 resp
             })
@@ -1264,6 +1313,20 @@ impl<'a> Knob<'a> {
         })
         .inner
     }
+}
+
+#[test]
+fn a_typed_value_is_read_in_the_knobs_unit() {
+    let mut v = 0.0;
+    let mut read = |min, max, unit, text: &str| Knob::new("", &mut v, min, max, 1.0, 0.0, unit).parse(text);
+    assert_eq!(read(-60.0, 0.0, "dB", " −12.5 dB"), Some(-12.5));
+    assert_eq!(read(20.0, 20000.0, "Hz", "1,2k"), Some(1200.0));
+    assert_eq!(read(20.0, 20000.0, "Hz", "3.40 kHz"), Some(3400.0));
+    assert_eq!(read(1.0, 100.0, ":1", "4:1"), Some(4.0));
+    assert_eq!(read(0.1, 18.0, "Q", "Q 0.7"), Some(0.7));
+    assert_eq!(read(-60.0, 0.0, "dB", "99"), Some(0.0));
+    assert_eq!(read(-60.0, 0.0, "dB", "loud"), None);
+    assert_eq!(Knob::new("", &mut v, 0.0, 1.0, 0.05, 0.0, "%").percent().parse("35%"), Some(0.35));
 }
 
 /// Hardware faceplate bay inside an effect detail pane.
@@ -1295,8 +1358,8 @@ pub fn seg_choice<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T, 
         .corner_radius(6)
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(2.0);
                 for &(opt, label) in choices {
                     let sel = *val == opt;
                     let text = if sel {

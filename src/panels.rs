@@ -77,6 +77,65 @@ pub fn knobs<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     .inner
 }
 
+/// Bays side by side, as many in a row as fit at their least widths, stretched to fill it and
+/// equally tall. `add` gets the number of the bay to fill.
+pub fn bays(ui: &mut egui::Ui, of: &[(&str, f32)], mut add: impl FnMut(&mut egui::Ui, usize)) {
+    const GAP: f32 = 10.0;
+    let width = ui.available_width();
+    let mut i = 0;
+    while i < of.len() {
+        let (first, mut used) = (i, of[i].1);
+        i += 1;
+        while i < of.len() && used + GAP + of[i].1 <= width {
+            used += GAP + of[i].1;
+            i += 1;
+        }
+        let spare = (width - used).max(0.0) / (i - first) as f32;
+        // The tallest bay of the row a frame ago; the row settles on its second frame.
+        let id = ui.id().with((of[first].0, "row", first, i));
+        let tall = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+        let mut next = 0.0_f32;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (k, &(title, least)) in of.iter().enumerate().take(i).skip(first) {
+                let w = (least + spare).min(width);
+                ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.set_width(w);
+                    ui::faceplate_bay(ui, title, |ui| {
+                        let top = ui.cursor().top();
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        add(ui, k);
+                        next = next.max(ui.min_rect().bottom() - top);
+                        ui.add_space((tall - (ui.min_rect().bottom() - top)).max(0.0));
+                    });
+                });
+            }
+        });
+        if next != tall {
+            ui.data_mut(|d| d.insert_temp(id, next));
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(GAP);
+    }
+}
+
+/// Controls most people never need, behind a line that opens them; stays as left while the app
+/// runs. `changed`: something in there isn't at its default, said on the line while it's closed.
+pub fn fold(ui: &mut egui::Ui, label: &str, changed: bool, add: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.id().with(label);
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let arrow = if open { ui::icon::CHEVRON_DOWN } else { ui::icon::CHEVRON_RIGHT };
+    let note = if changed && !open { format!("{label} (in use)") } else { label.to_string() };
+    if ui::icon_button(ui, true, arrow, &note).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.add_space(8.0);
+        add(ui);
+    }
+}
+
 /// A labelled switch, small enough to sit among knobs.
 pub fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     ui.horizontal(|ui| {

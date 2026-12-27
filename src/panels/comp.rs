@@ -14,9 +14,8 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
         c.threshold_db = t.clamp(-50.0, 0.0);
     }
     ui.add_space(8.0);
-    ui::faceplate_bay(ui, "DYNAMICS", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(16.0, 10.0);
+    super::bays(ui, &[("Dynamics", 230.0), ("Envelope & output", 300.0)], |ui, i| if i == 0 {
+        super::knobs(ui, |ui| {
             ui::Knob::new("Threshold", &mut c.threshold_db, -50.0, 0.0, 1.0, -24.0, "dB")
                 .size(ui::KnobSize::Large)
                 .decimals(0)
@@ -26,11 +25,8 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
                 .log()
                 .show(ui);
         });
-    });
-    ui.add_space(8.0);
-    ui::faceplate_bay(ui, "ENVELOPE & OUTPUT", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(14.0, 10.0);
+    } else {
+        super::knobs(ui, |ui| {
             ui::Knob::new("Attack", &mut c.attack_ms, 0.5, 50.0, 0.5, 5.0, "ms")
                 .size(ui::KnobSize::Small)
                 .show(ui);
