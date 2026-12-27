@@ -1,6 +1,7 @@
 //! Every setting of the voice chain, as saved. A field missing from a save takes its
 //! `Default`, and those defaults are how the effect sounded before the field existed: an old
-//! save keeps its sound. Changing a field's TYPE makes RON reject the whole save, so add fields.
+//! save keeps its sound. Only noise removal gets better for everyone, so its defaults are the
+//! ones that measured best. Changing a field's TYPE makes RON reject the whole save, so add fields.
 
 use super::eq::{Band, BandKind, Bands};
 use serde::{Deserialize, Serialize};
@@ -18,16 +19,12 @@ pub struct Params {
     /// (Up to 0.13 there was `sing_protect`, which let all of the room back in on held notes. What it
     /// was set to says nothing about this one, so it isn't read.)
     pub denoise_guard: f32,
-    /// How long a sung note goes on before it counts as held.
-    pub denoise_note_ms: f32,
-    /// The most it takes away, so that some of the room stays. 60 = no limit.
+    /// The most it takes away, so that some of the room stays: also what helps when what's left of
+    /// the noise sounds watery. 60 = no limit.
     pub denoise_limit_db: f32,
     /// 0..1, how much of noise removal rumble, lows, mids, presence and hiss get
     /// (`noise::NOISE_BANDS`).
     pub denoise_bands: [f32; 5],
-    /// 0..1, lets what it takes away fade instead of flutter: less watery, but noise after a word
-    /// goes more slowly.
-    pub denoise_smooth: f32,
     /// 0..1, how much more is taken away while nobody talks or sings. At 1 twice as many dB.
     pub denoise_strict: f32,
     /// Finds out by itself how loud the engine should hear the voice; off, `denoise_level_db` more
@@ -592,10 +589,8 @@ impl Default for Params {
             denoise_strength: 1.0,
             denoiser: Denoiser::RNNoise,
             denoise_guard: 1.0,
-            denoise_note_ms: 120.0,
             denoise_limit_db: 60.0,
             denoise_bands: [1.0; 5],
-            denoise_smooth: 0.0,
             denoise_strict: 0.0,
             denoise_auto_level: true,
             denoise_level_db: 16.0,
@@ -637,10 +632,8 @@ impl Params {
         fix(&mut self.input_gain_db, -20.0, 30.0, d.input_gain_db);
         fix(&mut self.denoise_strength, 0.0, 1.0, d.denoise_strength);
         fix(&mut self.denoise_guard, 0.0, 1.0, d.denoise_guard);
-        fix(&mut self.denoise_note_ms, 30.0, 500.0, d.denoise_note_ms);
         fix(&mut self.denoise_limit_db, 6.0, 60.0, d.denoise_limit_db);
         self.denoise_bands.iter_mut().for_each(|b| fix(b, 0.0, 1.0, 1.0));
-        fix(&mut self.denoise_smooth, 0.0, 1.0, d.denoise_smooth);
         fix(&mut self.denoise_strict, 0.0, 1.0, d.denoise_strict);
         fix(&mut self.denoise_level_db, -10.0, 40.0, d.denoise_level_db);
         fix(&mut self.gate_threshold_db, -80.0, -10.0, d.gate_threshold_db);

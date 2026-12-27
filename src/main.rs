@@ -572,8 +572,7 @@ impl Node {
             Node::Echo => {}
             Node::Noise => {
                 (p.denoise_strength, p.denoise_limit_db, p.denoise_bands) = (d.denoise_strength, d.denoise_limit_db, d.denoise_bands);
-                (p.denoise_guard, p.denoise_note_ms) = (d.denoise_guard, d.denoise_note_ms);
-                (p.denoise_smooth, p.denoise_strict) = (d.denoise_smooth, d.denoise_strict);
+                (p.denoise_guard, p.denoise_strict) = (d.denoise_guard, d.denoise_strict);
                 (p.denoise_auto_level, p.denoise_level_db) = (d.denoise_auto_level, d.denoise_level_db);
             }
             Node::Gate => {
