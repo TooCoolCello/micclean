@@ -3,9 +3,12 @@
 //! step; the parts that differ:
 //! - The six GRUs hold 97% of the weights. Each keeps its matrix products running as whole
 //!   numbers and only adds the columns of inputs that moved since they were last added.
-//! - `df_convp` is left out: its ReLU never opens by more than 0.02 (under -90 dB in the output).
-//! - Quiet frames (under -70 dBFS) come out silent as in libDF, but the overlap-add keeps
-//!   running, so the frame before one fades out instead of being cut off.
+//! - `df_convp` is left out: its ReLU opened by 0.08 at most in anything tried, and adding it
+//!   back changed no difference to libDF by 0.1 dB.
+//! - Quiet frames (under -70 dBFS) come out silent as in libDF, but libDF stops its overlaps on
+//!   them too: it cuts the frame before off and glues the one after to old sound, a click that its
+//!   running means remember for seconds. Ours keep running. On sound that dips under -70 dBFS that
+//!   is most of the difference between the two.
 //!
 //! The weights are in assets/dfn3.bin, written by tools/dfn3.
 

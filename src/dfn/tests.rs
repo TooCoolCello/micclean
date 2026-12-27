@@ -113,6 +113,54 @@ fn sounds_like_the_original() {
     }
 }
 
+/// The whole-number kernels of every instruction set against sums done one by one, with weights and
+/// moves at the ends of their ranges, where a 16-bit sum would overflow first.
+#[test]
+fn kernels_add_up_exactly() {
+    fn all<S: Simd>(w: &Mat<32, 64>, x: &[[i16; 2]; 32], upper: &Cols<ROWS>, lower: &Cols<{ ROWS / 2 }>, by: &[i16; 512]) -> ([i32; 64], [[i32; ROWS]; 2]) {
+        let (mut pairs, mut sums, mut list) = ([0; 64], [[7; ROWS]; 2], List([0; 2050]));
+        S::pairs(&w.w, x, &mut pairs);
+        let (up, down) = S::list(by, &mut list);
+        S::columns::<ROWS, false>(upper, &mut sums[0], &list.0[..up]);
+        S::columns::<ROWS, true>(upper, &mut sums[0], &list.0[down..]);
+        S::columns::<{ ROWS / 2 }, false>(lower, &mut sums[1], &list.0[..up]);
+        S::columns::<{ ROWS / 2 }, true>(lower, &mut sums[1], &list.0[down..]);
+        (pairs, sums)
+    }
+    let mut noise = Noise(42);
+    let mut pick = |most: i32| (noise.next().unwrap() * (most as f32 + 0.5)) as i32;
+    let (mut upper, mut lower) = (Box::new([[0; ROWS]; 512]), Box::new([[0; ROWS / 2]; 512]));
+    for round in 0..16 {
+        let mut near = |most: i32| [most, -most, pick(1).signum() * most, pick(most)][round % 4];
+        upper.as_flattened_mut().iter_mut().for_each(|v| *v = near(127) as i8 as u8);
+        lower.as_flattened_mut().iter_mut().for_each(|v| *v = near(127) as i8 as u8);
+        let w = Mat { scale: [1.0; 64], w: std::array::from_fn(|_| std::array::from_fn(|_| [near(4095) as i16, near(4095) as i16])) };
+        let x = std::array::from_fn(|_| [near(8191) as i16, near(8191) as i16]);
+        let most = [MOST as i32, 300, 3, 0][round / 4];
+        let by: [i16; 512] = std::array::from_fn(|i| if i % 50 == 0 { near(MOST as i32) } else { near(most) } as i16);
+        let pairs: [i32; 64] = std::array::from_fn(|o| (0..32).flat_map(|h| [0, 1].map(|i| w.w[h][o][i] as i32 * x[h][i] as i32)).sum());
+        let mut sums = [[7; ROWS]; 2];
+        for (c, by) in by.iter().enumerate() {
+            for r in 0..ROWS {
+                sums[0][r] += upper[c][r] as i8 as i32 * 16 * *by as i32;
+                sums[1][r] += ((lower[c][r / 64 * 32 + r % 32] >> (r / 32 % 2 * 4) & 15) as i32 - 8) * *by as i32;
+            }
+        }
+        for set in Set::all() {
+            let got = match set {
+                #[cfg(target_arch = "x86_64")]
+                Set::Avx512 => all::<Avx512>(&w, &x, &upper, &lower, &by),
+                #[cfg(target_arch = "x86_64")]
+                Set::Avx2 => all::<Avx2>(&w, &x, &upper, &lower, &by),
+                #[cfg(target_arch = "aarch64")]
+                Set::Neon => all::<Neon>(&w, &x, &upper, &lower, &by),
+                Set::Plain => all::<Plain>(&w, &x, &upper, &lower, &by),
+            };
+            assert!(got == (pairs, sums), "{set:?}, round {round}");
+        }
+    }
+}
+
 #[test]
 fn dry_is_the_input_480_samples_later() {
     let x = &signals(60)[0].1;

@@ -32,7 +32,7 @@ pub trait Simd {
     fn min(a: Self::V, b: Self::V) -> Self::V;
     fn max(a: Self::V, b: Self::V) -> Self::V;
 
-    /// sums += x * w, two inputs at a time.
+    /// sums = x * w, two inputs at a time. They must start at 0: not every set adds to them.
     #[inline(always)]
     fn pairs<const H: usize, const O: usize>(w: &[[[i16; 2]; O]; H], x: &[[i16; 2]; H], sums: &mut [i32; O]) {
         for (w, x) in w.iter().zip(x) {
