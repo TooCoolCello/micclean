@@ -1440,7 +1440,7 @@ impl App {
             && open("shared_output")
         {
             let desc = format!("Tacet couldn't take {} for itself: {why}. A screen share may send your voice twice.", d.output);
-            return Some(("shared_output", "Not hidden from screen share".into(), desc, Some(Fix::SoundSettings)));
+            return Some(("shared_output", "Screen shares may repeat your voice".into(), desc, Some(Fix::SoundSettings)));
         }
         let names = [Some(&d.input), Some(&d.output), d.monitor.as_ref()];
         if let Some((name, r)) = names.iter().zip(self.rates).find_map(|(n, r)| Some((n.as_ref()?, r.filter(|&r| r != dsp::SR as u32)?)))
@@ -2043,7 +2043,7 @@ impl App {
         let dark = ctx.theme() == egui::Theme::Dark;
 
         ctx.show_viewport_immediate(id, builder, |ui, _class| {
-            // Apply DWM rounded corners + WDA_EXCLUDEFROMCAPTURE to the tray popup window too.
+            // The tray popup window gets the DWM rounded corners too.
             if self.tray_popup_hwnd.is_none() {
                 self.tray_popup_hwnd = ui::find_window_by_title(TRAY_POPUP_TITLE);
             }
@@ -2507,8 +2507,6 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Settings");
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Always hidden from screen capture. There is no switch for that.").color(p.text2));
                     if let Some(msg) = toast {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(msg).font(ui::semibold(13.0)).color(p.accent));
@@ -3360,7 +3358,7 @@ impl App {
                             Some(why) if self.saved.devices.exclusive_output => format!("Couldn't claim exclusive mode: {why}"),
                             _ => "Takes the virtual cable exclusively so screen shares don't send your voice twice.".into(),
                         };
-                        ui::row(ui, "Hide from screen share", |ui| {
+                        ui::row(ui, "Keep my voice out of screen shares", |ui| {
                             ui::toggle(ui, &mut self.saved.devices.exclusive_output);
                         });
                         ui.label(RichText::new(desc).small().color(p.text2));
@@ -3756,7 +3754,7 @@ impl App {
                                 }
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("A plugin has no Tacet knobs and no suggest button. ✕ on its row removes it.")
+                                    RichText::new("A plugin has no Tacet knobs and no suggest button. The x on its row removes it.")
                                         .small()
                                         .color(p.text2),
                                 );
@@ -3768,7 +3766,7 @@ impl App {
                                 });
                             }
                             (None, _) => {
-                                ui.label("This plugin isn't in your settings any more. Remove it with ✕, then add it again.");
+                                ui.label("This plugin isn't in your settings any more. Remove it with the x on its row, then add it again.");
                             }
                             _ if !plugins::SUPPORTED => {
                                 ui.label("Plugins run on Windows only for now, so it stays off here.");
@@ -4415,7 +4413,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.set_min_height(30.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let rm = egui::Button::new(RichText::new("✕").color(p.text2))
+                            let rm = egui::Button::new(RichText::new(icon::CLOSE).font(ui::icon_font(12.0)).color(p.text2))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(4);
@@ -4440,7 +4438,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.set_min_height(30.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let rm = egui::Button::new(RichText::new("✕").color(p.text2))
+                            let rm = egui::Button::new(RichText::new(icon::CLOSE).font(ui::icon_font(12.0)).color(p.text2))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(4);

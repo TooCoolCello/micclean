@@ -7,7 +7,7 @@ use crate::ui::{self, Knob, KnobSize};
 use eframe::egui::{self, CursorIcon, Pos2, Shape, Stroke};
 
 /// What a window has besides the picture: see `tone::height`.
-const REST: f32 = 593.0;
+const REST: f32 = 605.0;
 /// Why the rest is grey without any lift.
 const OFF: &str = "Does nothing while Air is at 0";
 

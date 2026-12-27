@@ -1,12 +1,13 @@
-//! Terminal-pane look for Tacet (Windows 11 / Windows Terminal idiom): Cascadia Mono typography,
+//! Terminal-pane look for Tacet (Windows 11 / Windows Terminal idiom): Segoe UI typography,
 //! dark and light palettes, mint accent, custom borderless chrome helpers, Logo A (rest-bar mark),
-//! Win11 pill switches, segmented level meters, screen-capture exclusion, and reduced-motion check.
+//! Win11 pill switches, segmented level meters, and reduced-motion check.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
     Layout, Margin, Pos2, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, TextStyle,
     Theme, Ui, Vec2, WidgetInfo,
 };
+use eframe::egui::epaint::text::{FontTweak, VariationCoords};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -235,7 +236,8 @@ pub fn pal_ctx(ctx: &egui::Context) -> Palette {
     Palette::of(ctx.theme() == egui::Theme::Dark)
 }
 
-/// Fonts (Cascadia Mono -> Cascadia Code -> Consolas) and Terminal-pane dark/light styles.
+/// Fonts (Segoe UI) and Terminal-pane dark/light styles. Regular and semibold must be the same
+/// typeface: a picked row turns semibold, and with two typefaces its text changes size.
 pub fn install(ctx: &egui::Context) {
     refresh_reduced_motion();
 
@@ -250,28 +252,26 @@ pub fn install(ctx: &egui::Context) {
     } else {
         vec![std::path::PathBuf::from("/System/Library/Fonts")]
     };
-    let mut add = |key: &str, files: &[&str]| -> Vec<String> {
+    let mut add = |key: &str, files: &[&str], weight: f32| -> Vec<String> {
         let found = files.iter().find_map(|f| {
             dirs.iter().find_map(|dir| std::fs::read(dir.join(f)).ok())
         });
         let mut list = fallback.clone();
         if let Some(bytes) = found {
-            fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
+            // Fonts without a weight axis ignore this.
+            let tweak = FontTweak { coords: VariationCoords::new([(b"wght", weight)]), ..Default::default() };
+            fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes).tweak(tweak)));
             list.insert(0, key.into());
         }
         list
     };
-    let body = add(
-        "mono",
-        &["CascadiaMono.ttf", "CascadiaCode.ttf", "consola.ttf", "SFNSMono.ttf", "Menlo.ttc"],
-    );
-    let bold = add(
-        "bold",
-        &["CascadiaMono-Bold.ttf", "consolab.ttf", "CascadiaMono.ttf", "CascadiaCode.ttf", "SFNSMono.ttf"],
-    );
-    let icons = add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
-    fonts.families.insert(FontFamily::Proportional, body.clone());
-    fonts.families.insert(FontFamily::Monospace, body);
+    // Windows 11's variable font holds every weight; Windows 10 has a file for each.
+    let body = add("body", &["SegUIVar.ttf", "segoeui.ttf", "SFNS.ttf"], 400.0);
+    let bold = add("bold", &["SegUIVar.ttf", "seguisb.ttf", "SFNS.ttf"], 600.0);
+    let mono = add("mono", &["CascadiaMono.ttf", "consola.ttf", "SFNSMono.ttf", "Menlo.ttc"], 400.0);
+    let icons = add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"], 400.0);
+    fonts.families.insert(FontFamily::Proportional, body);
+    fonts.families.insert(FontFamily::Monospace, mono);
     fonts.families.insert(FontFamily::Name("semibold".into()), bold);
     fonts.families.insert(FontFamily::Name("icons".into()), icons);
     ctx.set_fonts(fonts);
@@ -328,16 +328,12 @@ pub fn install(ctx: &egui::Context) {
     }
 }
 
-/// Applies Win11 dark/light caption attribute, rounded corners, and ALWAYS excludes the window
-/// from screen capture (WDA_EXCLUDEFROMCAPTURE). No setting toggles this off.
+/// Applies Win11 dark/light caption attribute and rounded corners.
 #[cfg(windows)]
 pub fn setup_window(hwnd: isize, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND, DwmSetWindowAttribute,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };
     let bar = Palette::of(dark).bar;
     let dark_i = dark as i32;
@@ -363,7 +359,6 @@ pub fn setup_window(hwnd: isize, dark: bool) {
             (&round as *const i32).cast(),
             4,
         );
-        let _ = SetWindowDisplayAffinity(hwnd as _, WDA_EXCLUDEFROMCAPTURE);
     }
 }
 
@@ -476,7 +471,7 @@ pub fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
     None
 }
 
-/// Looks up a top-level window by exact title (used to apply DWM + capture exclusion to the tray popup).
+/// Looks up a top-level window by exact title (used to apply the DWM attributes to the tray popup).
 #[cfg(windows)]
 pub fn find_window_by_title(title: &str) -> Option<isize> {
     use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
@@ -1547,7 +1542,7 @@ pub fn step_row(
             }
 
             if removable {
-                let xbtn = egui::Button::new(RichText::new("✕").color(p.text2))
+                let xbtn = egui::Button::new(RichText::new(icon::CLOSE).font(icon_font(12.0)).color(p.text2))
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
                     .corner_radius(4)
@@ -1605,6 +1600,20 @@ pub fn handle_window_resize(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Picking a row turns its name semibold: same height, never narrower.
+    #[test]
+    fn semibold_never_shrinks_text() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut sizes = Vec::new();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let size = |f: FontId| ui.painter().layout_no_wrap("Tame loud parts".into(), f, Color32::WHITE).size();
+            sizes = vec![size(FontId::proportional(13.0)), size(semibold(13.0))];
+        });
+        let [regular, bold] = sizes[..] else { panic!("not laid out") };
+        assert!(bold.x >= regular.x && bold.x < regular.x * 1.15 && bold.y == regular.y, "{regular} -> {bold}");
+    }
 
     /// A Mac has no Segoe: every icon there must come from egui's built-in fonts.
     #[test]

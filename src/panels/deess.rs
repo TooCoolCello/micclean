@@ -12,7 +12,7 @@ const DEPTH: f32 = 24.0;
 /// a line is 6 dB of cut.
 const LEVELS: f32 = -60.0;
 /// What a window has besides the pictures: see `tone::height`.
-const REST: f32 = 648.0;
+const REST: f32 = 668.0;
 
 pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     super::bays(ui, &[("What gets softened", 400.0), ("S sounds against the threshold", 250.0)], |ui, i| if i == 0 { range(ui, d, cx) } else { moving(ui, d, cx) });

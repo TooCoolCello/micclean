@@ -9,7 +9,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Painter, PointerButton, Pos2, 
 use std::sync::{Arc, Mutex};
 
 /// The least height of the pictures.
-pub const HEIGHT: f32 = 170.0;
+pub const HEIGHT: f32 = 150.0;
 
 /// How tall a page's pictures are: what a window this tall has left beside the `rest` of the
 /// page, so a bigger window shows more of them and nothing has to be scrolled to.

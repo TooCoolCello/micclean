@@ -6,7 +6,7 @@ use crate::ui::{self, Knob, KnobSize};
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
 /// What a window has besides the pictures: see `tone::height`.
-const REST: f32 = 618.0;
+const REST: f32 = 632.0;
 
 /// Why the rest is grey without any drive.
 const OFF: &str = "Does nothing while Drive is at 0";

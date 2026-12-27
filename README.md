@@ -11,8 +11,8 @@ The Mac version is new and untested so far; it has everything except plugins.
   while the room is silent
 - Echo cancellation (WebRTC AEC3, for speakers or open-back headphones). It can listen to everything
   you hear except MicClean, so hearing yourself doesn't cancel your own voice
-- Hidden from screen shares: MicClean takes VB-Cable for itself (exclusive mode), so a Discord
-  screen share with sound doesn't send your voice a second time
+- Keeps your voice out of screen shares: MicClean takes VB-Cable for itself (exclusive mode), so a
+  Discord screen share with sound doesn't send your voice a second time
 - A voice gate that knows the difference between singing and fan hum, so long held notes aren't cut
   off. Its Level mode opens for anything loud enough. Threshold, hysteresis, floor, ratio (from a
   gentle expander to a full gate), knee, timing and lookahead, and filters on what it listens to
