@@ -682,8 +682,8 @@ struct Bank {
     /// How much of the way it goes in one HOP.
     attack: f32,
     release: f32,
-    c: [[f32; PIECES]; 3],
-    /// Half of 1 / Q.
+    /// Frequency (tan) and half of 1 / Q.
+    at: [f32; PIECES],
     k: [f32; PIECES],
     s: [[f32; PIECES]; 2],
     /// Level (as power), how much of it stays per HOP, and the gain in dB and as what's added.
@@ -696,7 +696,7 @@ struct Bank {
 impl Bank {
     fn new(grid: Grid) -> Self {
         let zero = [0.0; PIECES];
-        Self { grid, leaving: false, range: 0.0, manual: None, attack: 0.0, release: 0.0, c: [zero; 3], k: zero, s: [zero; 2], e: zero, keep: zero, g: zero, m: zero }
+        Self { grid, leaving: false, range: 0.0, manual: None, attack: 0.0, release: 0.0, at: zero, k: zero, s: [zero; 2], e: zero, keep: zero, g: zero, m: zero }
     }
 
     /// Takes on a band's settings. False if its pieces can't become the new ones without a jump.
@@ -713,7 +713,7 @@ impl Bank {
         self.grid = *grid;
         (self.range, self.manual) = (moved, (!b.dyn_auto).then_some(b.dyn_threshold_db));
         (self.attack, self.release) = (1.0 - per(HOP, b.dyn_attack_ms), 1.0 - per(HOP, b.dyn_release_ms));
-        self.c = [[0.0; PIECES]; 3];
+        (self.at, self.k) = ([0.0; PIECES], [0.0; PIECES]);
         for i in 0..grid.n {
             let f = grid.hz(i);
             // Each is 4.8 dB down at its neighbours' frequencies, up to the top: a digital filter gets
@@ -721,9 +721,7 @@ impl Bank {
             let g = |f: f32| (std::f64::consts::PI * f as f64 / SR as f64).tan();
             let (lo, at, hi) = (g(f / exp2(1.0 / grid.per_oct)), g(f), g(f * exp2(1.0 / grid.per_oct)));
             let k = ((hi / at - at / hi + at / lo - lo / at) / 8f64.sqrt()) as f32;
-            let c = Svf { g: at, k: k as f64, n: [0.0; 3] }.coefs();
-            (0..3).for_each(|j| self.c[j][i] = c[j]);
-            self.k[i] = k / 2.0;
+            (self.at[i], self.k[i]) = (at as f32, k / 2.0);
             self.keep[i] = per(HOP, (1500.0 / (std::f32::consts::PI * f * k)).max(5.0));
         }
         true
@@ -744,8 +742,14 @@ impl Bank {
             let mut add = [Lanes([0.0; 8]); HOP];
             for i in (0..self.grid.n).step_by(ROW) {
                 let row = |v: &[f32; PIECES]| Lanes::<ROW>(std::array::from_fn(|j| v[i + j]));
-                let (c, mut s) = (self.c.each_ref().map(row), self.s.each_ref().map(row));
-                let (mut m, end, k) = (row(&self.m), row(&to), row(&self.k));
+                let (mut s, mut m, end) = (self.s.each_ref().map(row), row(&self.m), row(&to));
+                // What `Svf::coefs` starts with.
+                let (at, k) = (row(&self.at), row(&self.k));
+                let mut c = [Lanes([0.0; ROW]); 3];
+                for j in 0..ROW {
+                    let a = 2.0 / (1.0 + at.0[j] * (at.0[j] + 2.0 * k.0[j]));
+                    (c[0].0[j], c[1].0[j], c[2].0[j]) = (a - 1.0, at.0[j] * a, at.0[j] * at.0[j] * a);
+                }
                 let dm = Lanes::<ROW>(std::array::from_fn(|j| (end.0[j] - m.0[j]) * k.0[j] / x.len() as f32));
                 (0..ROW).for_each(|j| m.0[j] *= k.0[j]);
                 let mut e = Lanes([0.0; ROW]);
