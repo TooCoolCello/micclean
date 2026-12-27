@@ -334,7 +334,7 @@ impl CompState {
 
         let auto = if c.auto_gain { auto_gain_db(&c) } else { 0.0 };
         let least = if working || lifting { -most(&gain, |g| -g) } else { 1.0 };
-        *m = FxMeter { change_db: lin2db(1.0 - c.mix + c.mix * least), level_db: loudest, gain_db: auto, thresh_db: 0.0 };
+        *m = FxMeter { change_db: lin2db(1.0 - c.mix + c.mix * least), level_db: loudest, gain_db: auto, ..FxMeter::default() };
 
         let to = db2lin(c.makeup_db + auto);
         if fresh {

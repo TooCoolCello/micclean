@@ -978,6 +978,7 @@ pub struct Knob<'a> {
     pub default: f32,
     pub unit: &'a str,
     pub size: KnobSize,
+    pub beside: KnobSize,
     pub log: bool,
     pub bipolar: bool,
     pub percent: bool,
@@ -995,6 +996,7 @@ impl<'a> Knob<'a> {
             default,
             unit,
             size: KnobSize::Medium,
+            beside: KnobSize::Small,
             log: false,
             bipolar: min < 0.0 && max > 0.0,
             percent: false,
@@ -1004,6 +1006,12 @@ impl<'a> Knob<'a> {
 
     pub fn size(mut self, size: KnobSize) -> Self {
         self.size = size;
+        self
+    }
+
+    /// The biggest knob in its row, to line up with its dial and value.
+    pub fn beside(mut self, size: KnobSize) -> Self {
+        self.beside = size;
         self
     }
 
@@ -1111,7 +1119,9 @@ impl<'a> Knob<'a> {
             state.store(ui.ctx(), r.id);
         }
         if r.lost_focus() {
+            // Left as it was it stays exact: the text is rounded.
             if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && text != self.format(*self.value).replace('−', "-")
                 && let Some(v) = self.parse(&text)
             {
                 *self.value = v;
@@ -1149,6 +1159,8 @@ impl<'a> Knob<'a> {
                 );
 
                 // Rotary dial + segmented LED ring
+                let pad = ((self.beside.px() - d) / 2.0).max(0.0);
+                ui.add_space(pad);
                 let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(d), Sense::click_and_drag());
                 let drag_id = resp.id.with("knob_drag");
                 let mut changed = false;
@@ -1284,8 +1296,12 @@ impl<'a> Knob<'a> {
                 }
 
                 // Value badge underneath: click it to type a value
+                ui.add_space(pad);
+                let was = *self.value;
                 if enabled && self.typed(ui, resp.id) {
-                    resp.mark_changed();
+                    if *self.value != was {
+                        resp.mark_changed();
+                    }
                     return resp;
                 }
                 let badge = egui::Frame::new()

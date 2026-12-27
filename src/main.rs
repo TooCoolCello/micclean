@@ -2629,7 +2629,7 @@ impl App {
                     }
                     Some(Fx::Deess(_) | Fx::Comp(_)) => {
                         let cut = -fm.change_db;
-                        ((cut / 12.0).clamp(0.0, 1.0), format!("−{cut:.1} dB"))
+                        ((cut / 12.0).clamp(0.0, 1.0), format!("{}{:.1} dB", if cut < 0.05 { "" } else { "−" }, cut.abs()))
                     }
                     Some(Fx::Warmth(dsp::Warmth { amount, .. })) => {
                         let act = ((fm.level_db + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -3479,7 +3479,7 @@ impl App {
                 ui.end_row();
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                 // Plugin pane: Pop out button only (no Tacet controls, no Suggest icon).
                 if let Node::Fx(i) = n
                     && is_plugin
@@ -3560,7 +3560,11 @@ impl App {
         let p = ui::pal(ui);
         // What this step hears and does, for its moving graph (the number tells the steps apart).
         let (id, on, fx) = match node {
-            Node::Fx(i) => self.saved.params.rack[i].map_or((0, false, FxMeter::default()), |s| (s.id, s.on, m.fx[i])),
+            Node::Fx(i) => self.saved.params.rack[i].map_or((0, false, FxMeter::default()), |s| {
+                // Off or bypassed it measures nothing, which isn't 0 dB.
+                let on = s.on && m.reason != "bypassed";
+                (s.id, on, if on { m.fx[i] } else { FxMeter { level_db: -120.0, ..FxMeter::default() } })
+            }),
             _ => (0, true, FxMeter::default()),
         };
         match node {
