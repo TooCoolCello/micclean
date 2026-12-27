@@ -21,6 +21,7 @@ pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Sco
 pub use comp::comp_curve_db;
 pub use eq::{BANDS, Band, BandKind, Bands, band_response, eq_curve};
 pub use math::db2lin;
+pub use noise::NOISE_BANDS;
 pub use params::*;
 pub use sat::AIR_MAX_DB;
 

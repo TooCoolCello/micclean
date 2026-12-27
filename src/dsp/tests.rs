@@ -647,6 +647,89 @@ fn deepfilternet_takes_over_from_rnnoise_and_hands_back() {
     assert_eq!((chain.noise.deep_mix, chain.noise.deep_run), (0.0, 0));
 }
 
+/// A second of hiss, then a soft hollow note over it, the kind the engines take for noise.
+fn soft_note(frames: usize) -> Vec<f32> {
+    let hiss = noise(frames * FRAME, 0.004, &mut 5);
+    let note = (0..frames * FRAME).map(|i| {
+        let t = i as f32 / SR;
+        let loud = ((t - 1.0) * 2.0).clamp(0.0, 1.0);
+        let ph = TAU * 420.0 * t + 1.5 * (TAU * 5.0 * t).sin();
+        loud * 0.02 * (ph.sin() + 0.15 * (2.0 * ph).sin())
+    });
+    note.zip(hiss).map(|(a, b)| a + b).collect()
+}
+
+#[test]
+fn the_guard_keeps_a_soft_note_and_only_that() {
+    let x = soft_note(800);
+    let hiss = noise(x.len(), 0.004, &mut 5);
+    let at = |y: &[f32]| rms_db(&y[FRAME * 600..FRAME * 799]);
+    for denoiser in [Denoiser::RNNoise, Denoiser::DeepFilterNet] {
+        let on = Params { denoise: true, denoiser, ..only("none") };
+        let off = Params { denoise_guard: 0.0, ..on.clone() };
+        let (kept, chain) = run(&on, &Profiles::default(), &x);
+        let (lost, _) = run(&off, &Profiles::default(), &x);
+        let (kept, lost, hiss) = (at(&kept) - at(&x), at(&lost) - at(&x), at(&run(&on, &Profiles::default(), &hiss).0) - at(&hiss));
+        assert!(chain.meters.holding && kept > -3.0, "{denoiser:?} left {kept} dB of the note");
+        assert!(denoiser == Denoiser::RNNoise || lost < -10.0, "nothing to guard: {lost} dB");
+        assert!(hiss < -30.0, "{denoiser:?} left {hiss} dB of the hiss");
+    }
+}
+
+#[test]
+fn what_you_hear_removed_and_what_stays_make_the_mic() {
+    let x = soft_note(100);
+    let p = Params { denoise: true, ..only("none") };
+    let (kept, _) = run(&p, &Profiles::default(), &x);
+    let mut chain = Chain { listen: Listen::Denoise, ..Chain::default() };
+    let mut removed = x.clone();
+    removed.chunks_mut(FRAME).for_each(|f| chain.process(&p, &Profiles::default(), f));
+    // the limiter adds its own delay to noise removal's frame
+    assert!((4000..x.len()).all(|i| (x[i - FRAME] - kept[i] - removed[i]).abs() < 1e-5));
+}
+
+#[test]
+fn no_control_of_noise_removal_clicks() {
+    let mut x = tone(260.0, FRAME * 260, 0.3);
+    x.iter_mut().zip(noise(FRAME * 260, 0.002, &mut 9)).for_each(|(s, n)| *s += n);
+    let base = Params { denoise: true, ..only("none") };
+    let set = |f: fn(&mut Params)| {
+        let mut p = base.clone();
+        f(&mut p);
+        p
+    };
+    let all = [
+        ("engine", set(|p| p.denoiser = Denoiser::DeepFilterNet)),
+        ("off", set(|p| p.denoise = false)),
+        ("bypass", set(|p| p.bypass = true)),
+        ("strength", set(|p| p.denoise_strength = 0.0)),
+        ("limit", set(|p| p.denoise_limit_db = 6.0)),
+        ("guard", set(|p| p.denoise_guard = 0.0)),
+        ("bands", set(|p| p.denoise_bands = [0.0, 1.0, 0.0, 1.0, 0.0])),
+        ("strict", set(|p| p.denoise_strict = 1.0)),
+        ("level", set(|p| (p.denoise_auto_level, p.denoise_level_db) = (false, 40.0))),
+    ];
+    for deep in [false, true] {
+        for (name, to) in &all {
+            let (mut from, mut to) = (base.clone(), to.clone());
+            if deep {
+                from.denoiser = Denoiser::DeepFilterNet;
+                to.denoiser = if *name == "engine" { Denoiser::RNNoise } else { Denoiser::DeepFilterNet };
+            }
+            let mut chain = Chain::default();
+            let mut y = x.clone();
+            for (i, f) in y.chunks_mut(FRAME).enumerate() {
+                chain.process(if (100..180).contains(&i) { &to } else { &from }, &Profiles::default(), f);
+            }
+            // a click is a jump: the third difference shows it over the note's harmonics
+            let jump = |from: usize, to: usize| y[from * FRAME..to * FRAME].windows(4).map(|w| (w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            let usual = jump(60, 99).max(jump(150, 179)).max(jump(230, 259));
+            let worst = jump(99, 125).max(jump(179, 205)) / usual;
+            assert!(worst < 2.5, "{name} clicks: {worst:.1} times the note's own jumps, deep {deep}");
+        }
+    }
+}
+
 #[test]
 fn visual_meters_track_their_stages() {
     let mut seed = 3;
@@ -655,6 +738,9 @@ fn visual_meters_track_their_stages() {
     let (_, chain) = run(&p, &Profiles::default(), &noise(FRAME * 100, 0.05, &mut seed));
     assert!(chain.meters.denoise_db > 6.0, "denoise {} dB", chain.meters.denoise_db);
     assert!(chain.meters.spec_clean.0.iter().any(|&d| d > -100.0), "clean spectrum not drawn");
+    let off = |i: usize| chain.meters.room.0[i] - chain.meters.spec_in.0[i];
+    println!("room {:.2} dB over the mic, {:.1} dB cut", (0..SPEC_BINS).map(off).sum::<f32>() / SPEC_BINS as f32, chain.meters.cut.0[30]);
+    println!("{:?}", (0..SPEC_BINS).map(|i| off(i).round() as i32).collect::<Vec<_>>());
 
     // +20 dB into the limiter: about 19 dB of limiting, nothing above the ceiling.
     let p = Params { output_gain_db: 20.0, ..only("none") };

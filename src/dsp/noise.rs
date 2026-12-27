@@ -471,7 +471,7 @@ impl Guard {
 }
 
 /// From the engines' spectra to the scale of `Meters::spec_in`, for noise.
-const ROOM_DB: f32 = 0.0;
+const ROOM_DB: f32 = 11.5;
 
 /// Where `Params::denoise_bands` sit, Hz: rumble, lows, mids, presence, hiss.
 pub const NOISE_BANDS: [f32; 5] = [80.0, 300.0, 1000.0, 4000.0, 12_000.0];
