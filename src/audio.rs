@@ -40,8 +40,6 @@ pub struct Shared {
     /// own handle on each, so none is ever freed on the audio thread.
     pub new_plugins: Option<crate::plugins::Procs>,
     pub old_plugins: Option<crate::plugins::Procs>,
-    /// DeepFilterNet once the GUI has loaded it; the callback takes its own handle.
-    pub deep: Option<crate::dsp::Deep>,
     /// Learn run from the GUI, and the same run back with all its frames.
     pub learn: Option<Learner>,
     pub learned: Option<Learner>,
@@ -395,6 +393,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
         // ponytail: with Auto level off the meter reads 0, so it starts there; it climbs back
         // within a few seconds once turned on.
         chain.set_agc(sh.meters.agc_db);
+        if sh.meters.frames > 0 {
+            chain.set_noise_level(sh.meters.denoise_level_db);
+        }
         chain.scope = Some(sh.scope.clone());
         sh.new_profiles = Some(sh.profiles.clone());
     }
@@ -447,11 +448,6 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     if let Some(mut p) = sh.new_profiles.take() {
                         std::mem::swap(&mut profiles, &mut p);
                         sh.old_profiles = Some(p);
-                    }
-                    if chain.deep.is_none()
-                        && let Some(d) = &sh.deep
-                    {
-                        chain.deep = Some(d.clone());
                     }
                     if let Some(mut p) = sh.new_plugins.take() {
                         std::mem::swap(&mut chain.plugins, &mut p);

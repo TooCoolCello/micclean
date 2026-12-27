@@ -17,9 +17,9 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use simd::*;
 use std::sync::Arc;
 
-mod simd;
+pub mod simd;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 const HOP: usize = 480;
 const BINS: usize = HOP + 1;
@@ -49,7 +49,7 @@ static ZERO: Row = [0.0; 64];
 
 /// Starts on a cache line.
 #[repr(C, align(64))]
-struct Al<T: ?Sized>(T);
+pub struct Al<T: ?Sized>(pub T);
 static FILE: &Al<[u8]> = &Al(*include_bytes!("../assets/dfn3.bin"));
 
 /// Hands out the file's tables in order.
@@ -243,7 +243,7 @@ impl State {
 
 /// The instruction sets the nets are built for.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Set {
+pub enum Set {
     #[cfg(target_arch = "x86_64")]
     Avx512,
     #[cfg(target_arch = "x86_64")]
@@ -255,7 +255,7 @@ enum Set {
 
 impl Set {
     /// What this CPU can run, best first.
-    fn all() -> Vec<Set> {
+    pub fn all() -> Vec<Set> {
         #[cfg(target_arch = "x86_64")]
         {
             let mut all = vec![Set::Plain];
@@ -280,6 +280,14 @@ pub struct Dfn {
     /// -70 dBFS. Off, only digital silence is skipped: it costs more, but a held note, which the
     /// model takes for noise after a second or two, is turned down less abruptly. Can change any time.
     pub skip: bool,
+    /// How much louder than it is the model hears the sound. It works best on a voice at about
+    /// -10 dBFS; what comes out keeps the level of what went in. Can change any time.
+    pub level: f32,
+    /// The running means stand still. They take a note that goes on for a room's hum after a second
+    /// and then the model takes it away. Can change any time.
+    pub hold: bool,
+    /// `level` one frame ago, which the running means are at. 0 = no frame yet.
+    heard: f32,
     net: Net,
     st: Box<State>,
     set: Set,
@@ -295,8 +303,17 @@ pub struct Dfn {
     past: [[Complex<f32>; DF]; 5],
     now: usize,
     time: [f32; 2 * HOP],
+    /// This frame's spectrum, and what the model makes of it.
     spec: [Complex<f32>; BINS],
+    clean: [Complex<f32>; BINS],
     scratch: Vec<Complex<f32>>,
+}
+
+/// The weights are a part of the exe that Windows reads in when it's touched. This does that once,
+/// some milliseconds of work, so that it doesn't happen in the middle of a frame.
+pub fn preload() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| _ = std::hint::black_box(FILE.0.iter().step_by(4096).fold(0, |a: u8, b| a.wrapping_add(*b))));
 }
 
 impl Default for Dfn {
@@ -317,11 +334,11 @@ impl Dfn {
         let zero = Complex::default();
         use std::f64::consts::FRAC_PI_2;
         let net = Net::new();
-        // the weights are a part of the exe that Windows reads in when it's touched: do that here,
-        // not in the middle of a frame
-        std::hint::black_box(FILE.0.iter().step_by(4096).fold(0, |a: u8, b| a.wrapping_add(*b)));
         Dfn {
             skip: true,
+            hold: false,
+            level: 1.0,
+            heard: 0.0,
             st: Box::new(State::new(&net)),
             net,
             set,
@@ -337,6 +354,7 @@ impl Dfn {
             now: 0,
             time: [0.0; 2 * HOP],
             spec: [zero; BINS],
+            clean: [zero; BINS],
         }
     }
 
@@ -344,13 +362,15 @@ impl Dfn {
     #[allow(dead_code)] // nothing in the app needs it yet
     pub fn reset(&mut self) {
         *self.st = State::new(&self.net);
+        self.heard = 0.0;
         (self.last, self.tail) = ([0.0; HOP], [0.0; HOP]);
         self.past = [[Complex::default(); DF]; 5];
     }
 
-    /// One frame. `wet[k]` is how much of bin k (50 Hz each) is the cleaned sound: 1 all of it, 0 the
-    /// noisy one, just as late. It may change every frame, the overlap turns that into a fade.
-    pub fn process(&mut self, x: &[f32; HOP], wet: &[f32; BINS], out: &mut [f32; HOP]) -> Info {
+    /// One frame. `shape` gets the frame's spectrum (a bin every 50 Hz) and the model's version of
+    /// it, and has the last word on that: what it leaves there is what comes out. It may do something
+    /// else every frame, the overlap turns that into a fade.
+    pub fn process(&mut self, x: &[f32; HOP], shape: impl FnOnce(&[Complex<f32>; BINS], &mut [Complex<f32>; BINS], &Info), out: &mut [f32; HOP]) -> Info {
         // a broken driver's NaN would stay in the running means for good
         let x = x.map(|v| if v.is_finite() { v.clamp(-16.0, 16.0) } else { 0.0 });
         let (a, b) = self.time.split_at_mut(HOP);
@@ -368,7 +388,7 @@ impl Dfn {
 
         let mut info = Info { lsnr_db: -15.0, gain: [0.0; BANDS] };
         let mut taps = false;
-        if x.iter().map(|v| v * v).sum::<f32>() >= QUIET[!self.skip as usize] * HOP as f32 {
+        if x.iter().map(|v| v * v).sum::<f32>() * self.level.powi(2) >= QUIET[!self.skip as usize] * HOP as f32 {
             self.features();
             let (lsnr, stage) = run(self.set, &self.net, &mut self.st, self.skip);
             info.lsnr_db = lsnr;
@@ -382,9 +402,7 @@ impl Dfn {
 
         for (b, g) in info.gain.iter().enumerate() {
             for k in self.edge[b]..self.edge[b + 1] {
-                if !(taps && k < DF) {
-                    self.spec[k] *= 1.0 + wet[k] * (g - 1.0);
-                }
+                self.clean[k] = self.spec[k] * g;
             }
         }
         if taps {
@@ -393,11 +411,12 @@ impl Dfn {
                 for (o, c) in self.st.taps[k].as_chunks::<2>().0.iter().enumerate() {
                     y += self.past[(self.now + 1 + o) % 5][k] * Complex::new(c[0], c[1]);
                 }
-                self.spec[k] += (y - self.spec[k]) * wet[k];
+                self.clean[k] = y;
             }
         }
-        (self.spec[0].im, self.spec[HOP].im) = (0.0, 0.0);
-        self.ifft.process_with_scratch(&mut self.spec, &mut self.time, &mut self.scratch).expect("the planned lengths");
+        shape(&self.spec, &mut self.clean, &info);
+        (self.clean[0].im, self.clean[HOP].im) = (0.0, 0.0);
+        self.ifft.process_with_scratch(&mut self.clean, &mut self.time, &mut self.scratch).expect("the planned lengths");
         for i in 0..HOP {
             out[i] = self.tail[i] + self.time[i] * self.window[i];
             self.tail[i] = self.time[HOP + i] * self.window[HOP + i];
@@ -409,20 +428,28 @@ impl Dfn {
     /// running means.
     fn features(&mut self) {
         let st = &mut *self.st;
+        let mean = if self.hold { 1.0 } else { MEAN };
+        if self.heard != self.level {
+            // the means come along, so a new level is no news to the model
+            let moved = if self.heard > 0.0 { self.level / self.heard } else { 1.0 };
+            st.mean_erb.iter_mut().for_each(|m| *m += 20.0 * moved.log10());
+            st.mean_bin.iter_mut().for_each(|m| *m *= moved);
+            self.heard = self.level;
+        }
         st.erb.rotate_left(1);
         st.bins.rotate_left(1);
         for b in 0..BANDS {
             let band = &self.spec[self.edge[b]..self.edge[b + 1]];
-            let db = (band.iter().map(|c| c.norm_sqr()).sum::<f32>() / band.len() as f32 + 1e-10).log10() * 10.0;
+            let db = (band.iter().map(|c| c.norm_sqr()).sum::<f32>() * self.level.powi(2) / band.len() as f32 + 1e-10).log10() * 10.0;
             let m = &mut st.mean_erb[b];
-            *m = db * (1.0 - MEAN) + *m * MEAN;
+            *m = db * (1.0 - mean) + *m * mean;
             st.erb[2][b + 1] = (db - *m) / 40.0;
         }
         let [re, im] = &mut st.bins[2];
         for (k, (c, m)) in self.spec.iter().zip(&mut st.mean_bin).enumerate() {
             // the floor (libDF has none) keeps a bin that stays at zero from dividing by zero
-            *m = (c.norm_sqr().sqrt() * (1.0 - MEAN) + *m * MEAN).max(1e-12);
-            let g = 1.0 / m.sqrt();
+            *m = (c.norm_sqr().sqrt() * self.level * (1.0 - mean) + *m * mean).max(1e-12);
+            let g = self.level / m.sqrt();
             (re[k + 1], im[k + 1]) = (c.re * g, c.im * g);
         }
     }
@@ -609,7 +636,7 @@ fn mat<S: Simd, const H: usize, const O: usize>(x: &[f32], w: &Mat<H, O>) -> [S:
 
 /// The nearest whole number, up to 2^22: adding 1.5 * 2^23 leaves it in the low bits.
 #[inline(always)]
-fn nearest(v: f32) -> i32 {
+pub fn nearest(v: f32) -> i32 {
     (v + 12_582_912.0).to_bits() as i32 - 0x4B40_0000
 }
 
@@ -694,25 +721,36 @@ fn link<S: Simd, const F: usize>(s: &Link, x: &[Row; F], d: &[Row; F], y: &mut [
 }
 
 #[inline(always)]
-fn total<S: Simd>(v: S::V) -> f32 {
-    let mut a = [0.0; 16];
+pub fn total<S: Simd>(v: S::V) -> f32 {
+    let (mut a, mut n) = ([0.0; 16], S::N);
     S::store(v, &mut a);
-    a.iter().sum()
+    while n > 1 {
+        n /= 2;
+        for i in 0..n {
+            a[i] += a[i + n];
+        }
+    }
+    a[0]
 }
 
 /// Eigen's rational tanh, within 3e-7.
 #[inline(always)]
-fn tanh<S: Simd>(x: S::V) -> S::V {
+pub fn tanh<S: Simd>(x: S::V) -> S::V {
     let x = S::max(S::min(x, S::splat(7.905_331_6)), S::splat(-7.905_331_6));
     let q = S::mul(x, x);
-    let poly = |c: &[f32]| c[1..].iter().fold(S::splat(c[0]), |a, c| S::fma(a, q, S::splat(*c)));
-    let a = poly(&[-2.760_768_5e-16, 2.000_188e-13, -8.604_672e-11, 5.122_297e-8, 1.485_722_4e-5, 6.372_619_3e-4, 4.893_524_6e-3]);
-    let b = poly(&[1.198_258_4e-6, 1.185_347_1e-4, 2.268_434_6e-3, 4.893_525e-3]);
+    // loops, not fold: that would call a function for every step
+    let (mut a, mut b) = (S::splat(-2.760_768_5e-16), S::splat(1.198_258_4e-6));
+    for c in [2.000_188e-13, -8.604_672e-11, 5.122_297e-8, 1.485_722_4e-5, 6.372_619_3e-4, 4.893_524_6e-3] {
+        a = S::fma(a, q, S::splat(c));
+    }
+    for c in [1.185_347_1e-4, 2.268_434_6e-3, 4.893_525e-3] {
+        b = S::fma(b, q, S::splat(c));
+    }
     S::div(S::mul(x, a), b)
 }
 
 #[inline(always)]
-fn sigmoid<S: Simd>(x: S::V) -> S::V {
+pub fn sigmoid<S: Simd>(x: S::V) -> S::V {
     let half = S::splat(0.5);
     S::fma(tanh::<S>(S::mul(x, half)), half, half)
 }

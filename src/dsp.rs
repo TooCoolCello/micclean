@@ -11,6 +11,7 @@ mod filter;
 mod gate;
 mod level;
 mod math;
+mod noise;
 mod params;
 mod sat;
 #[cfg(test)]
@@ -26,14 +27,12 @@ pub use math::db2lin;
 pub use params::*;
 pub use sat::{AIR_MAX_DB, air_response_db, warmth_curve, warmth_harmonics};
 
-use crate::dfn::Dfn;
-use analysis::{Match, Pitch};
+use analysis::Match;
 use math::peak_db;
-use nnnoiseless::DenoiseState;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const SR: f32 = 48_000.0;
-pub const FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples = 10 ms
+pub const FRAME: usize = 480; // samples, 10 ms
 pub const NB: usize = 16; // band count for the learned profiles and Smart setup
 
 /// Lower edge of analysis band `i` (log-spaced, 100 Hz..12 kHz; `i = NB` is the top edge).
@@ -44,15 +43,6 @@ pub const SPEC_BINS: usize = 64;
 /// Spectrum display covers SPEC_LO..SPEC_LO*SPEC_SPAN Hz on a log axis.
 pub const SPEC_LO: f32 = 40.0;
 pub const SPEC_SPAN: f32 = 500.0;
-
-/// DeepFilterNet with its model loaded. The GUI loads it and keeps a handle until it exits,
-/// so the audio thread never frees it, and never waits on the lock: the GUI never takes it.
-pub type Deep = Arc<Mutex<Dfn>>;
-
-/// Loads DeepFilterNet: a few milliseconds, more when the exe has to come from the disk.
-pub fn load_deep() -> Result<Deep, String> {
-    Ok(Arc::new(Mutex::new(Dfn::new())))
-}
 
 /// Peak-hold spectrum in dBFS, SPEC_BINS log-spaced bins.
 #[derive(Clone, Copy)]
@@ -92,6 +82,15 @@ pub struct Meters {
     pub spec_clean: Spec,
     /// How much noise removal took out of the last frame, smoothed.
     pub denoise_db: f32,
+    /// How much louder than it is the engine hears the voice.
+    pub denoise_level_db: f32,
+    /// Noise removal is keeping a held note. This and the two below only update while `Chain::viz` is
+    /// set and noise removal is on.
+    pub holding: bool,
+    /// How many dB it takes out of each display bin (0 = none), smoothed.
+    pub cut: Spec,
+    /// The room's noise as it has learned it.
+    pub room: Spec,
 
     /// Limiter gain reduction over the last frame.
     pub lim_db: f32,
@@ -159,16 +158,7 @@ pub enum Part {
 }
 
 pub struct Chain {
-    rnn: Box<DenoiseState<'static>>,
-    dry: [f32; FRAME], // raw frame delayed by RNNoise's one-frame latency
-    mix: f32,
-    /// DeepFilterNet once the GUI has it loaded (render loads its own), how much of its output is
-    /// in the denoised sound (it fades in and out over a frame) and how many frames it has run in
-    /// a row.
-    pub deep: Option<Deep>,
-    deep_mix: f32,
-    deep_run: u32,
-    pitch: Pitch,
+    noise: noise::Noise,
     an_in: Analyzer,
     an_out: Analyzer,
     an_clean: Analyzer,
@@ -208,13 +198,7 @@ pub struct Chain {
 impl Default for Chain {
     fn default() -> Self {
         Self {
-            rnn: DenoiseState::new(),
-            dry: [0.0; FRAME],
-            mix: 1.0,
-            deep: None,
-            deep_mix: 0.0,
-            deep_run: 0,
-            pitch: Pitch::default(),
+            noise: Default::default(),
             an_in: Analyzer::new(),
             an_out: Analyzer::new(),
             an_clean: Analyzer::new(),
@@ -248,9 +232,6 @@ const HEARD: u8 = 4;
 /// and a cold chain would fade the first seconds in.
 pub fn render(raw: &[f32], p: &Params, prof: &Profiles) -> Vec<f32> {
     let mut chain = Chain::default();
-    if p.denoiser == Denoiser::DeepFilterNet {
-        chain.deep = load_deep().ok();
-    }
     let mut out = Vec::with_capacity(raw.len());
     for pass in 0..2 {
         out.clear();
@@ -283,6 +264,11 @@ impl Chain {
         self.agc.set(db);
     }
 
+    /// The same for how loud noise removal hears the voice.
+    pub fn set_noise_level(&mut self, db: f32) {
+        self.noise.set_level(db);
+    }
+
     fn learn_step(&mut self, f: &[f32; NB]) {
         if let Some(l) = &mut self.learner {
             l.add(f);
@@ -292,27 +278,6 @@ impl Chain {
                 self.meters.learning = None;
             }
         }
-    }
-
-    /// DeepFilterNet, when it's picked and loaded, in place of RNNoise's output in `wet`. Both
-    /// are one frame late, so they line up. Its first frames after a pause still carry what it
-    /// heard before it, so they're left out.
-    fn deep_step(&mut self, p: &Params, x: &[f32], wet: &mut [f32; FRAME]) {
-        let want = p.denoiser == Denoiser::DeepFilterNet && p.denoise && !p.bypass;
-        let lock = self.deep.as_ref().filter(|_| want || self.deep_mix > 0.0).and_then(|d| d.try_lock().ok());
-        let Some(mut d) = lock else {
-            (self.deep_mix, self.deep_run) = (0.0, 0);
-            return;
-        };
-        let mut out = [0.0; FRAME];
-        d.process(x.first_chunk().expect("a whole frame"), &[1.0; FRAME + 1], &mut out);
-        self.deep_run = self.deep_run.saturating_add(1);
-        let target = if want && self.deep_run > 10 { 1.0 } else { 0.0 };
-        for (i, (w, o)) in wet.iter_mut().zip(out.iter()).enumerate() {
-            let m = self.deep_mix + (target - self.deep_mix) * i as f32 / FRAME as f32;
-            *w = *w * (1.0 - m) + o * m;
-        }
-        self.deep_mix = target;
     }
 
     pub fn process(&mut self, p: &Params, prof: &Profiles, x: &mut [f32]) {
@@ -340,39 +305,8 @@ impl Chain {
             self.an_in.display(&mut self.meters.spec_in);
             self.meters.bands_db = self.an_in.features();
         }
-        let f0 = self.pitch.push(x);
-        self.meters.pitch_hz = f0;
-
-        // RNNoise always runs: its voice detector drives the gate with noise removal off too,
-        // and its one-frame delay never comes and goes, so switching noise removal or Bypass
-        // can't replay a stale frame or skip one. Off just mixes in none of its output.
-        let mut inp = [0.0; FRAME];
-        let mut wet = [0.0; FRAME];
-        for (i, s) in x.iter().enumerate() {
-            inp[i] = s * 32768.0; // RNNoise wants i16-scaled floats
-        }
-        let vad = self.rnn.process_frame(&mut wet, &inp);
-        wet.iter_mut().for_each(|s| *s /= 32768.0);
-        self.deep_step(p, x, &mut wet);
-        // Pitch decides before the denoised frame comes out, so this is a free 10 ms lookahead.
-        // Learned sounds are matched after noise removal, so it goes by last frame's match.
-        let singing = self.pitch.track(f0, vad >= p.vad_threshold);
-        let protect = if singing || self.class == Some(Match::Keep) { p.sing_protect } else { 0.0 };
-        let target = if p.denoise && !p.bypass { p.denoise_strength * (1.0 - protect) } else { 0.0 };
-        // Energy in vs out over the same (delayed) frame: what noise removal took away.
-        let (mut e_in, mut e_out) = (1e-12f32, 1e-12f32);
-        for (i, s) in x.iter_mut().enumerate() {
-            let m = self.mix + (target - self.mix) * i as f32 / FRAME as f32;
-            let dry = std::mem::replace(&mut self.dry[i], *s);
-            *s = dry * (1.0 - m) + wet[i] * m;
-            wet[i] = dry - *s; // what it took out, for `Listen::Denoise`
-            e_in += dry * dry;
-            e_out += *s * *s;
-        }
-        self.mix = target;
-        let cut = (10.0 * (e_in / e_out).log10()).max(0.0);
-        self.meters.denoise_db += (cut - self.meters.denoise_db) * 0.1;
-        self.meters.vad = vad;
+        let mut taken = [0.0; FRAME];
+        let vad = self.noise.run(p, self.class, self.viz, x, &mut taken, &mut self.meters);
 
         // Learned sounds are learned and told apart after noise removal: the room it takes out
         // is neither part of a sound nor mistaken for one.
@@ -408,7 +342,7 @@ impl Chain {
         };
 
         if self.playing == Listen::Denoise {
-            x.copy_from_slice(&wet);
+            x.copy_from_slice(&taken);
             self.rack(p, x, false);
             self.limit(x, p);
             return;
@@ -418,7 +352,7 @@ impl Chain {
             Listen::Gate(part) => Some(part),
             _ => None,
         };
-        let voice = self.gate.run(p, class, vad, self.pitch.singing(), x, &mut self.meters);
+        let voice = self.gate.run(p, class, vad, self.noise.singing(), x, &mut self.meters);
         if self.gate.listen.is_some() {
             self.agc.bypass(x);
             self.rack(p, x, false);

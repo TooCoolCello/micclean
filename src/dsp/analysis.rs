@@ -1,7 +1,8 @@
 //! What the chain hears: spectra, pitch, and the sounds it has learned.
 
+use super::filter::Biquad;
 use super::math::log2;
-use super::{FRAME, MATCH_BARS, Meters, NB, SPEC_BINS, SPEC_LO, SPEC_SPAN, SR, Spec, band_edge};
+use super::{BandKind, FRAME, MATCH_BARS, Meters, NB, SPEC_BINS, SPEC_LO, SPEC_SPAN, SR, Spec, band_edge};
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,14 @@ impl Profiles {
 /// YIN pitch detector on a 40 ms history decimated to 16 kHz, plus a note tracker.
 pub struct Pitch {
     hist: [f32; YIN_N],
+    /// The last frame's costs per period (0 = repeats exactly, 1 = not at all), up to its first
+    /// dip and at least to `upto`, and that dip.
+    pub(super) costs: Costs,
+    pub(super) dip: Option<usize>,
+    pub(super) upto: usize,
+    /// Listens between 300 Hz and 3 kHz only, where a voice stands out of a room's noise.
+    pub(super) narrow: bool,
+    band: [Biquad; 2],
     last_f0: Option<f32>,
     streak: u32,
     miss: u32,
@@ -128,7 +137,9 @@ pub struct Pitch {
 
 impl Default for Pitch {
     fn default() -> Self {
-        Self { hist: [0.0; YIN_N], last_f0: None, streak: 0, miss: 0, latched: false }
+        // the filters run on 16 kHz sound, so for them everything is three times as high
+        let band = [Biquad::new(BandKind::LowCut, 3.0 * 300.0, 0.71, 0.0), Biquad::new(BandKind::HighCut, 3.0 * 3000.0, 0.71, 0.0)];
+        Self { hist: [0.0; YIN_N], costs: [1.0; YIN_TMAX + 1], dip: None, upto: 0, narrow: false, band, last_f0: None, streak: 0, miss: 0, latched: false }
     }
 }
 
@@ -138,7 +149,12 @@ impl Pitch {
         self.hist.copy_within(FRAME / 3.., 0);
         let new = &mut self.hist[YIN_N - FRAME / 3..];
         new.iter_mut().zip(x.as_chunks::<3>().0).for_each(|(h, c)| *h = (c[0] + c[1] + c[2]) / 3.0);
-        yin(&self.hist, 16_000.0)
+        if self.narrow {
+            let [lo, hi] = &mut self.band;
+            new.iter_mut().for_each(|h| *h = hi.run(lo.run(*h)));
+        }
+        self.dip = yin(&self.hist, self.upto, &mut self.costs);
+        self.dip.map(|t| 16_000.0 / t as f32)
     }
 
     /// A held note counts as singing once it has lasted 30 ms and RNNoise called it voice at
@@ -181,31 +197,33 @@ impl Pitch {
 }
 
 const YIN_W: usize = 320;
-const YIN_TMAX: usize = 228;
+pub(super) const YIN_TMIN: usize = 16;
+pub(super) const YIN_TMAX: usize = 228;
 const YIN_N: usize = YIN_W + YIN_TMAX;
+type Costs = [f32; YIN_TMAX + 1];
 
-/// Returns the fundamental in Hz (70..1000) or None if the window isn't periodic.
-pub fn yin(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
+/// The period in samples (16..=228) or None if the window isn't periodic. `costs` gets what each
+/// period costs, as far as it had to look and at least to `upto`.
+fn yin(x: &[f32; YIN_N], upto: usize, costs: &mut Costs) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: this CPU has AVX2, checked just above.
-        return unsafe { yin_avx2(x, sr) };
+        return unsafe { yin_avx2(x, upto, costs) };
     }
-    yin_any(x, sr)
+    yin_any(x, upto, costs)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn yin_avx2(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
-    yin_any(x, sr)
+fn yin_avx2(x: &[f32; YIN_N], upto: usize, costs: &mut Costs) -> Option<usize> {
+    yin_any(x, upto, costs)
 }
 
 #[inline(always)]
-fn yin_any(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
-    const TMIN: usize = 16;
+fn yin_any(x: &[f32; YIN_N], upto: usize, costs: &mut Costs) -> Option<usize> {
     const THRESH: f32 = 0.15;
     // Period by period, only as far as the first dip under the threshold and down to its bottom.
-    let (mut sum, mut last, mut dip) = (0.0, 1.0, false);
+    let (mut sum, mut last, mut dip, mut found) = (0.0, 1.0, false, None);
     for tau in 1..=YIN_TMAX {
         // Sixteen sums side by side, so the compiler can use the widest registers there are.
         let mut acc = [0.0f32; 16];
@@ -217,13 +235,17 @@ fn yin_any(x: &[f32; YIN_N], sr: f32) -> Option<f32> {
         let d = acc.iter().sum::<f32>();
         sum += d;
         let cmnd = if sum > 0.0 { d * tau as f32 / sum } else { 1.0 };
-        if dip && cmnd >= last {
-            return Some(sr / (tau - 1) as f32);
+        costs[tau] = cmnd;
+        if dip && cmnd >= last && found.is_none() {
+            found = Some(tau - 1);
         }
-        dip |= tau >= TMIN && cmnd < THRESH;
+        if found.is_some() && tau >= upto {
+            return found;
+        }
+        dip |= tau >= YIN_TMIN && cmnd < THRESH;
         last = cmnd;
     }
-    dip.then_some(sr / YIN_TMAX as f32)
+    found.or(dip.then_some(YIN_TMAX))
 }
 
 const NFFT: usize = 2048;
@@ -494,10 +516,10 @@ mod tests {
             });
             let want = plain(&x);
             voiced += want.is_some() as u32;
-            assert_eq!(yin(&x, 16_000.0).map(|f| (16_000.0 / f).round() as usize), want, "case {n}: {f} Hz");
+            assert_eq!(yin(&x, n % 300, &mut [0.0; YIN_TMAX + 1]), want, "case {n}: {f} Hz");
         }
         assert!((1000..3000).contains(&voiced), "{voiced} voiced: the cases don't cover both");
-        assert_eq!(yin(&[0.0; YIN_N], 16_000.0), None);
+        assert_eq!(yin(&[0.0; YIN_N], 0, &mut [0.0; YIN_TMAX + 1]), None);
     }
 
     #[test]

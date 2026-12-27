@@ -6,8 +6,7 @@ use crate::graphs::band_fill;
 use crate::ui;
 use eframe::egui::{self, Align, Align2, FontId, Layout, Pos2, RichText, Sense, Shape, Stroke, Vec2};
 
-/// `deep`: DeepFilterNet is loaded, or why it isn't.
-pub fn show(ui: &mut egui::Ui, pr: &mut Params, deep: (bool, Option<&str>), cx: &mut Cx) {
+pub fn show(ui: &mut egui::Ui, pr: &mut Params, cx: &mut Cx) {
     let p = ui::pal(ui);
     ui.label(RichText::new("Removes fans, keyboard clicks, and room noise while preserving voice.").color(p.text_mu));
     ui.add_space(6.0);
@@ -28,11 +27,11 @@ pub fn show(ui: &mut egui::Ui, pr: &mut Params, deep: (bool, Option<&str>), cx: 
                         .size(ui::KnobSize::Large)
                         .percent()
                         .show(ui);
-                    ui::Knob::new("Sing protect", &mut pr.sing_protect, 0.0, 1.0, 0.05, 0.3, "%")
+                    ui::Knob::new("Keep notes", &mut pr.denoise_guard, 0.0, 1.0, 0.05, 1.0, "%")
                         .size(ui::KnobSize::Medium)
                         .percent()
                         .show(ui)
-                        .on_hover_text("Back off noise removal on held sung notes if they sound thin");
+                        .on_hover_text("Keeps held sung notes when the engine takes them for noise");
                 });
             });
         });
@@ -46,11 +45,9 @@ pub fn show(ui: &mut egui::Ui, pr: &mut Params, deep: (bool, Option<&str>), cx: 
                     &[(Denoiser::DeepFilterNet, "DeepFilterNet"), (Denoiser::RNNoise, "RNNoise")],
                 );
                 ui.add_space(6.0);
-                let note = match (pr.denoiser, deep) {
-                    (Denoiser::RNNoise, _) => "Light on CPU and gentle on held sung notes.".to_string(),
-                    (Denoiser::DeepFilterNet, (true, _)) => "Cleaner voice in loud rooms (~3% of one CPU core).".to_string(),
-                    (Denoiser::DeepFilterNet, (_, Some(e))) => format!("DeepFilterNet failed ({e}); running RNNoise."),
-                    (Denoiser::DeepFilterNet, _) => "Loading DeepFilterNet… RNNoise runs until ready.".to_string(),
+                let note = match pr.denoiser {
+                    Denoiser::RNNoise => "Light on CPU and gentle on held sung notes.",
+                    Denoiser::DeepFilterNet => "Cleaner voice in loud rooms, for more CPU.",
                 };
                 ui.label(RichText::new(note).small().color(p.text2));
             });

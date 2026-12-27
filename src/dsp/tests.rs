@@ -1,6 +1,9 @@
+use super::analysis::Pitch;
 use super::eq::EqState;
 use super::math::rms_db;
 use super::*;
+use crate::dfn::Dfn;
+use crate::rnn::Rnn;
 use std::f32::consts::TAU;
 
 /// 16-bit or 32-bit float WAV, first channel, -1..1.
@@ -45,6 +48,45 @@ fn render_wav() {
     write_wav(&std::env::var("MC_OUT_WAV").unwrap(), &render(&x, &p, &Profiles::default()));
 }
 
+/// Every .f32 (48 kHz mono) in a folder through the chain, once each and cold, for judging noise
+/// removal on a set of clips: `MC_IN=folder MC_OUT=folder [MC_P='(denoiser:DeepFilterNet)']
+/// cargo test --release render_folder -- --ignored --nocapture`. MC_P is a `Params` as saved. The
+/// steps after noise removal are off unless MC_ALL is set.
+#[test]
+#[ignore]
+fn render_folder() {
+    let env = |k: &str| std::env::var(k).unwrap();
+    let mut p: Params = ron::from_str(&std::env::var("MC_P").unwrap_or("()".into())).unwrap();
+    if std::env::var_os("MC_ALL").is_none() {
+        (p.gate, p.agc, p.rack) = (false, false, [None; RACK]);
+    }
+    p.sanitize();
+    std::fs::create_dir_all(env("MC_OUT")).unwrap();
+    let files: Vec<_> = std::fs::read_dir(env("MC_IN")).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "f32")).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut us = vec![];
+        while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let mut x: Vec<f32> = std::fs::read(f).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let mut chain = Chain::default();
+            for c in x.chunks_exact_mut(FRAME) {
+                let t = std::time::Instant::now();
+                chain.process(&p, &Profiles::default(), c);
+                us.push(t.elapsed().as_secs_f32() * 1e6);
+            }
+            let out = std::path::Path::new(&env("MC_OUT")).join(f.file_name().unwrap());
+            std::fs::write(out, x.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
+        us
+    };
+    let mut us: Vec<f32> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    us.sort_by(f32::total_cmp);
+    println!("{} files, us per frame: median {:.1} p10 {:.1} mean {:.1}", files.len(), us[us.len() / 2], us[us.len() / 10], us.iter().sum::<f32>() / us.len() as f32);
+}
+
 /// What each stage costs per 10 ms frame, on a recording (default: the pink noise fixture):
 /// `MC_WAV=voice.wav cargo test --release bench_stages -- --ignored --nocapture`
 /// (16-bit, 48 kHz). `MC_PACED=1` waits 10 ms between frames as live audio does, so caches
@@ -73,16 +115,17 @@ fn bench_stages() {
         println!("{name:<34} {:>8.2} us median {:>8.2} us p10 {:>8.4} % of a core", at(0.5), at(0.1), at(0.5) / 100.0);
     };
     let prof = Profiles::default();
-    let mut rnn = DenoiseState::new();
+    let mut rnn = Rnn::new();
     let mut wet = [0.0; FRAME];
     bench("rnnoise", &mut |x| {
-        x.iter_mut().for_each(|s| *s *= 32768.0);
-        rnn.process_frame(&mut wet, x);
+        rnn.process(x.first_chunk().unwrap(), |_, _, _| (), &mut wet);
     });
-    let deep = load_deep().unwrap();
-    let mut d = deep.lock().unwrap();
+    bench("rnnoise, voice detector", &mut |x| {
+        rnn.voice(x.first_chunk().unwrap());
+    });
+    let mut d = Dfn::new();
     bench("deepfilternet", &mut |x| {
-        d.process(x.first_chunk().unwrap(), &[1.0; FRAME + 1], &mut wet);
+        d.process(x.first_chunk().unwrap(), |_, _, _| (), &mut wet);
     });
     let mut pitch = Pitch::default();
     bench("pitch", &mut |x| {
@@ -109,9 +152,8 @@ fn bench_stages() {
     bench("whole chain, rnnoise, hidden", &mut |x| chain.process(&p, &prof, x));
     let mut chain = Chain { viz: true, ..Chain::default() };
     bench("whole chain, rnnoise, window up", &mut |x| chain.process(&p, &prof, x));
-    drop(d);
     p.denoiser = Denoiser::DeepFilterNet;
-    let mut chain = Chain { deep: Some(deep), ..Chain::default() };
+    let mut chain = Chain::default();
     bench("whole chain, deepfilternet, hidden", &mut |x| chain.process(&p, &prof, x));
 }
 
@@ -234,12 +276,11 @@ fn singing_needs_a_voiced_start() {
 #[test]
 fn rnnoise_latency_is_one_frame() {
     let x = tone(220.0, FRAME * 40, 0.3);
-    let mut rnn = DenoiseState::new();
+    let mut rnn = Rnn::new();
     let mut y = Vec::new();
-    for c in x.chunks(FRAME) {
-        let inp: Vec<f32> = c.iter().map(|s| s * 32768.0).collect();
+    for c in x.as_chunks().0 {
         let mut out = [0.0; FRAME];
-        rnn.process_frame(&mut out, &inp);
+        rnn.process(c, |_, _, _| (), &mut out);
         y.extend_from_slice(&out);
     }
     let corr = |lag: usize| (FRAME * 10..FRAME * 38).map(|i| x[i] * y[i + lag]).sum::<f32>();
@@ -642,11 +683,11 @@ fn deepfilternet_takes_over_from_rnnoise_and_hands_back() {
     let mut seed = 7;
     let hiss = noise(FRAME * 60, 0.05, &mut seed);
     let deep = Params { denoise: true, denoiser: Denoiser::DeepFilterNet, ..only("none") };
-    let mut chain = Chain { deep: Some(load_deep().unwrap()), ..Chain::default() };
+    let mut chain = Chain::default();
     for c in hiss.chunks(FRAME) {
         chain.process(&deep, &Profiles::default(), &mut c.to_vec());
     }
-    assert_eq!(chain.deep_mix, 1.0, "DeepFilterNet never came in");
+    assert_eq!(chain.noise.deep_mix, 1.0, "DeepFilterNet never came in");
     assert!(chain.meters.denoise_db > 6.0, "denoise {} dB", chain.meters.denoise_db);
     // Back to RNNoise: DeepFilterNet fades out over one frame, then stops running.
     let light = Params { denoiser: Denoiser::RNNoise, ..deep.clone() };
@@ -655,7 +696,7 @@ fn deepfilternet_takes_over_from_rnnoise_and_hands_back() {
         chain.process(&light, &Profiles::default(), &mut f);
         assert!(f.iter().all(|s| s.is_finite()));
     }
-    assert_eq!((chain.deep_mix, chain.deep_run), (0.0, 0));
+    assert_eq!((chain.noise.deep_mix, chain.noise.deep_run), (0.0, 0));
 }
 
 #[test]
