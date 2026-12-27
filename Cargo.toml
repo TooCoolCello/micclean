@@ -60,3 +60,4 @@ png = "0.18" # writes the Mac app icon (assets/micclean.icns), in a test like th
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
 sonora = { path = "vendor/sonora" }
+sonora-aec3 = { path = "vendor/sonora-aec3" }

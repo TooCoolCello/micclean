@@ -4308,8 +4308,6 @@ dependencies = [
 [[package]]
 name = "sonora-aec3"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50280e31256d09f7838aff6715ed4b7640e514dc1092a1e14013c01e552380db"
 dependencies = [
  "sonora-common-audio",
  "sonora-fft",
