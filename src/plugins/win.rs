@@ -212,17 +212,32 @@ pub fn search_with_skip(extra: Vec<PathBuf>, skip: Vec<PathBuf>) -> Arc<Mutex<Se
 
 /// Windows' own folder picker, owned by `owner`. None if cancelled.
 pub fn pick_folder(owner: Option<isize>) -> Option<PathBuf> {
+    pick(owner, windows::core::w!("Add a plugin folder"), false)
+}
+
+/// The same for a WAV file.
+pub fn pick_wav(owner: Option<isize>) -> Option<PathBuf> {
+    pick(owner, windows::core::w!("Choose a recording"), true)
+}
+
+fn pick(owner: Option<isize>, title: windows::core::PCWSTR, wav: bool) -> Option<PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
-    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     // SAFETY: COM on the GUI thread, which is already a single-threaded apartment (drag and
     // drop); the extra initialise is balanced below. The returned string is freed once copied.
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let pick = || -> Option<PathBuf> {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-            let _ = d.SetTitle(windows::core::w!("Add a plugin folder"));
+            let options = d.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+            if wav {
+                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: windows::core::w!("WAV"), pszSpec: windows::core::w!("*.wav") }]).ok()?;
+                d.SetOptions(options).ok()?;
+            } else {
+                d.SetOptions(options | FOS_PICKFOLDERS).ok()?;
+            }
+            let _ = d.SetTitle(title);
             d.Show(owner.map(|h| HWND(h as *mut c_void))).ok()?;
             let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let s = p.to_string().ok();

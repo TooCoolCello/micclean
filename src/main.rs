@@ -3752,7 +3752,10 @@ impl App {
                         }
                         *on |= again;
                     }
-                    fx => panels::effect(ui, fx, &mut self.eq_ui, &mut cx),
+                    fx => {
+                        self.eq_ui.owner = owner;
+                        panels::effect(ui, fx, &mut self.eq_ui, &mut cx);
+                    }
                 }
             }
             Node::Input | Node::Limiter | Node::Output => {}

@@ -19,7 +19,7 @@ pub(crate) mod tests;
 pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Scope, Side};
 pub use comp::{comp_curve_db, comp_out_db};
 pub use deess::{deess_cut_db, deess_response_db};
-pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, match_bands};
+pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, heard_response, match_bands};
 pub use gate::{NOT_VOICE_DB, gate_curve_db};
 pub use level::limit_curve_db;
 pub use math::db2lin;

@@ -11,7 +11,8 @@
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
 //!          "move 700,400; click 700,400; rclick 700,400; dclick 700,400; drag 700,400 760,350;
 //!          press 700,400; release 700,400; scroll 700,400 -3; key Escape; type 1200; wait 0.5"
-//!          (press leaves the button down, for the hold buttons; scroll is in notches)
+//!          (press leaves the button down, for the hold buttons; scroll is in notches; "hold ctrl",
+//!          "hold shift+alt" and so on keep those keys down until "hold none")
 //! MC_RON   writes the settings as the clicks left them, to check what a click did
 
 use super::*;
@@ -135,6 +136,10 @@ pub struct Shot {
     frame: usize,
     start: Instant,
     prims: Vec<egui::ClippedPrimitive>,
+    /// The keys a script holds down.
+    mods: Modifiers,
+    /// How long App::ui and turning what it drew into triangles took, per frame, in ms.
+    pub ms: Vec<[f32; 2]>,
 }
 
 impl Shot {
@@ -151,7 +156,7 @@ impl Shot {
         let canvas = Canvas { size, scale: 1.0, textures: HashMap::new(), pixels: Vec::new() };
         let mut chain = dsp::Chain::default();
         chain.scope = Some(app.shared.lock().unwrap().scope.clone());
-        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), prims: Vec::new() }
+        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), prims: Vec::new(), mods: Modifiers::NONE, ms: Vec::new() }
     }
 
     /// `secs` of the recording and the frames painted meanwhile, the first with `events`.
@@ -182,8 +187,15 @@ impl Shot {
                 ..Default::default()
             };
             let mut frame = eframe::Frame::_new_kittest();
-            let out = self.ctx.clone().run_ui(input, |ui| eframe::App::ui(&mut self.app, ui, &mut frame));
+            let mut ui_ms = 0.0;
+            let out = self.ctx.clone().run_ui(input, |ui| {
+                let t = Instant::now();
+                eframe::App::ui(&mut self.app, ui, &mut frame);
+                ui_ms = t.elapsed().as_secs_f32() * 1000.0;
+            });
+            let t = Instant::now();
             self.prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+            self.ms.push([ui_ms, t.elapsed().as_secs_f32() * 1000.0]);
             self.canvas.upload(out.textures_delta);
         }
     }
@@ -194,8 +206,9 @@ impl Shot {
             let (x, y) = s.split_once(',').expect("x,y");
             Pos2::new(x.trim().parse().unwrap(), y.trim().parse().unwrap())
         };
-        let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
         for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let modifiers = self.mods;
+            let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers };
             let w: Vec<&str> = step.split_whitespace().collect();
             let click = |b, n: usize| -> Vec<Vec<Event>> { (0..n).flat_map(|_| [vec![button(at(w[1]), b, true)], vec![button(at(w[1]), b, false)]]).collect() };
             let mut frames = match w[0] {
@@ -217,14 +230,19 @@ impl Shot {
                     delta: Vec2::new(0.0, w[2].parse().unwrap()),
                     phase: TouchPhase::Move,
                     source: egui::MouseWheelSource::Wheel,
-                    modifiers: Modifiers::NONE,
+                    modifiers,
                 }]],
                 "key" => {
                     let key = egui::Key::from_name(w[1]).expect("a key name");
-                    let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+                    let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
                     vec![vec![ev(true)], vec![ev(false)]]
                 }
                 "type" => vec![vec![Event::Text(step["type".len()..].trim().into())]],
+                "hold" => {
+                    let has = |k: &str| w[1].contains(k);
+                    self.mods = Modifiers { alt: has("alt"), ctrl: has("ctrl"), shift: has("shift"), mac_cmd: false, command: has("ctrl") };
+                    vec![vec![Event::ModifiersChanged(self.mods)]]
+                }
                 "wait" => {
                     self.run(w[1].parse().unwrap(), vec![]);
                     continue;

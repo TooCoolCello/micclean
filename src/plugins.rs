@@ -158,6 +158,14 @@ mod none {
         None
     }
 
+    /// The Mac's own file picker, through its script runner.
+    pub fn pick_wav(_: Option<isize>) -> Option<PathBuf> {
+        let ask = r#"POSIX path of (choose file with prompt "Choose a recording" of type {"wav", "com.microsoft.waveform-audio"})"#;
+        let out = std::process::Command::new("/usr/bin/osascript").args(["-e", ask]).output().ok()?;
+        let path = String::from_utf8(out.stdout).ok()?;
+        Some(path.trim_end()).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
     pub fn scan_main(_: &[String]) {}
 
     pub fn host_main(_: &[String]) {}

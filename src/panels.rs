@@ -4,6 +4,7 @@ mod air;
 mod comp;
 mod deess;
 mod eq;
+mod eq_match;
 mod gate;
 mod level;
 mod limiter;

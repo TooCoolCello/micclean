@@ -389,8 +389,8 @@ impl Band {
         out
     }
 
-    /// How far its gain can move, dB, once `scale` and the limits are on.
-    fn reach(&self, scale: f32) -> (f32, f32) {
+    /// Its gain and how far that can move, dB, once `scale` and the limits are on.
+    pub fn reach(&self, scale: f32) -> (f32, f32) {
         let gain = if self.kind.has_gain() { (self.gain_db * scale).clamp(-MAX_DB, MAX_DB) } else { 0.0 };
         let moved = if self.dynamic() { (gain + self.dyn_db * scale).clamp(-MAX_DB, MAX_DB) - gain } else { 0.0 };
         (gain, moved)
@@ -861,12 +861,12 @@ fn settles([a1, c2, c3, ..]: &Coefs) -> bool {
 
 /// What a band works on, as a pair of filters: what a dynamic one listens to (`free`: in the
 /// range it was given), and what's heard when it's listened to by itself.
-fn region(b: &Band, free: bool) -> [Coefs; 2] {
+fn region(b: &Band, free: bool) -> [Svf; 2] {
     use BandKind::*;
-    let at = |f: f32, k: f32, n: [f64; 3]| Svf { g: (std::f64::consts::PI * f as f64 / SR as f64).tan(), k: k as f64, n }.coefs();
+    let at = |f: f32, k: f32, n: [f64; 3]| Svf { g: (std::f64::consts::PI * f as f64 / SR as f64).tan(), k: k as f64, n };
     let below = |f| at(f, std::f32::consts::SQRT_2, [1.0, 0.0, 0.0]);
     let above = |f| at(f, std::f32::consts::SQRT_2, [0.0, 0.0, 1.0]);
-    let pass = Svf::PASS.coefs();
+    let pass = Svf::PASS;
     match b.kind {
         _ if free => [above(b.sc_lo), below(b.sc_hi)],
         LowShelf | LowCut => [below(b.freq), pass],
@@ -877,6 +877,13 @@ fn region(b: &Band, free: bool) -> [Coefs; 2] {
             [at(b.freq, k, [0.0, k as f64, 0.0]), pass]
         }
     }
+}
+
+/// How much of each frequency is left, in dB, of a band that's listened to by itself, for drawing;
+/// with `detector`, of what makes a dynamic one move.
+pub fn heard_response(b: &Band, detector: bool, freqs: &[f32]) -> Vec<f32> {
+    let s = region(b, detector && b.sc_free && !b.spectral);
+    freqs.iter().map(|&f| 10.0 * (s[0].power(f as f64) * s[1].power(f as f64)).max(1e-12).log10() as f32).collect()
 }
 
 /// The most sections that run in one pass over the sound.
@@ -1008,7 +1015,7 @@ impl Runner {
         if let Some(b) = band.filter(Band::dynamic) {
             self.manual = (!b.dyn_auto).then_some(b.dyn_threshold_db);
             (self.attack, self.release) = (1.0 - per(BLOCK, b.dyn_attack_ms), 1.0 - per(BLOCK, b.dyn_release_ms));
-            self.ear = region(&b, b.sc_free && !b.spectral);
+            self.ear = region(&b, b.sc_free && !b.spectral).map(|s| s.coefs());
             let low = if b.sc_free { b.sc_lo } else { b.freq };
             // Three cycles of what it listens to, so the level doesn't ripple.
             self.fall = coef((3000.0 / low).clamp(1.0, 30.0));
@@ -1486,7 +1493,7 @@ impl EqState {
             Some(Part::Band(i)) => match p.bands.get(i as usize).copied().flatten() {
                 Some(mut b) => {
                     b.sanitize();
-                    region(&b, false)
+                    region(&b, false).map(|s| s.coefs())
                 }
                 None => from.map(|c| [c[0], c[1], c[2], 0.0, 0.0, 0.0]),
             },
