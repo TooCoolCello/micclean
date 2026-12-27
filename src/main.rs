@@ -1702,6 +1702,9 @@ impl eframe::App for App {
         let unseen = self.hidden || minimized;
         if unseen {
             self.plugins.hide_all_docked_except(None);
+            // Now, not with the next pass in a second: until then the audio thread leaves the gate
+            // to the window's own passes.
+            self.shared.lock().unwrap().viz = false;
             // eframe saves every 30 s, but only when it draws.
             if now >= self.next_save
                 && let Some(storage) = frame.storage_mut()

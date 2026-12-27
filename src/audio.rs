@@ -243,6 +243,7 @@ fn on_error(shared: Arc<Mutex<Shared>>, dev: String) -> impl FnMut(cpal::Error) 
             cpal::ErrorKind::RealtimeDenied => {}
             _ => {
                 s.error = Some(e.to_string());
+                drop(s); // the GUI's lock and this one are never held together
                 crate::wake();
             }
         }
@@ -1519,6 +1520,7 @@ fn spawn_worker(
                 && let Ok(mut s) = shared.lock()
             {
                 s.error = Some(e);
+                drop(s);
                 crate::wake();
             }
         })
