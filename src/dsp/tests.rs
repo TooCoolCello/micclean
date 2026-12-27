@@ -125,7 +125,7 @@ fn moving_an_effect_takes_its_state_along() {
     for _ in 0..20 {
         chain.process(&p, &Profiles::default(), &mut loud.clone());
     }
-    let at = |c: &Chain, id| c.fx.iter().position(|s| s.key.0 == id).unwrap();
+    let at = |c: &Chain, id| c.keys.iter().position(|k| k.0 == id).unwrap();
     let comp_id = p.first(FxKind::Comp).unwrap().id;
     let gr = chain.fx[at(&chain, comp_id)].comp.gr_db;
     assert!(gr > 3.0, "the compressor is working: {gr} dB");
