@@ -847,11 +847,6 @@ fn per(n: usize, ms: f32) -> f32 {
 
 type Coefs = [f32; 6];
 
-/// These sections' poles, passing the sound through as it is.
-fn idle(c: &Coefs) -> Coefs {
-    [c[0], c[1], c[2], 1.0, 0.0, 0.0]
-}
-
 #[inline(always)]
 fn slide(a: &Coefs, b: &Coefs, t: f32) -> Coefs {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
@@ -886,6 +881,9 @@ fn region(b: &Band, free: bool) -> [Coefs; 2] {
 /// The most sections that run in one pass over the sound.
 const MOST: usize = 24;
 
+/// A section that leaves the sound as it is.
+const PASS: Coefs = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
 /// How a band's gain moves.
 #[derive(Clone, Copy)]
 #[allow(clippy::large_enum_variant)] // no heap on the audio thread
@@ -901,14 +899,15 @@ enum Moves {
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Runner {
-    /// How many sections run, and how many will once this frame's slide is done.
+    /// The sections that run, and their states.
     n: usize,
-    next: usize,
-    sliding: bool,
-    /// Where they start the frame from while `sliding`, what they are at its end, and their states.
-    s: [[f32; 2]; SECS],
     to: [Coefs; SECS],
-    c: [Coefs; SECS],
+    s: [[f32; 2]; SECS],
+    /// It fades from `was` within this frame. `alike`: to the same filters set differently, which
+    /// go on from the same states.
+    fading: bool,
+    alike: bool,
+    was: [Coefs; SECS],
     moves: Moves,
     /// How far its gain can move, and how much of that it does at each block's edge, dB.
     range: f32,
@@ -934,11 +933,11 @@ impl Default for Runner {
     fn default() -> Self {
         Self {
             n: 0,
-            next: 0,
-            sliding: false,
+            to: [PASS; SECS],
             s: [[0.0; 2]; SECS],
-            to: [[0.0; 6]; SECS],
-            c: [[0.0; 6]; SECS],
+            fading: false,
+            alike: false,
+            was: [PASS; SECS],
             moves: Moves::Still,
             range: 0.0,
             path: [0.0; BLOCKS + 1],
@@ -960,7 +959,7 @@ impl Default for Runner {
 const QUIET: f32 = -50.0;
 
 impl Runner {
-    /// Takes on new settings (None = off), sliding there within a frame (`now`: at once). Returns how
+    /// Takes on new settings (None = off), fading there within a frame (`now`: at once). Returns how
     /// many filters that took to work out, or None if it has to be asked again after this frame.
     fn set(&mut self, set: Option<Band>, scale: f32, now: bool) -> Option<usize> {
         let band = set.map(|mut b| {
@@ -976,17 +975,11 @@ impl Runner {
             bank.leaving = true;
             return None;
         }
-        self.c = std::array::from_fn(|i| self.at(i, BLOCKS));
+        self.was = std::array::from_fn(|i| if i < self.n { self.at(i, BLOCKS) } else { PASS });
         let design = band.map_or(Few::new(Svf::PASS), |b| b.design(gain));
         let mut cost = design.n;
-        self.next = design.n;
-        for i in 0..self.n.max(design.n) {
-            self.to[i] = design.get(i).map_or(idle(&self.c[i]), Svf::coefs);
-            if i >= self.n {
-                (self.c[i], self.s[i]) = (idle(&self.to[i]), [0.0; 2]);
-            }
-        }
-        self.n = self.n.max(design.n);
+        self.n = design.n;
+        self.to = std::array::from_fn(|i| design.get(i).map_or(PASS, Svf::coefs));
         // It can't have moved further than the new range goes, or the other way.
         let reach = if moved * self.range < 0.0 { 0.0 } else { moved.abs() };
         self.path = self.path.map(|p| p.min(reach));
@@ -1020,10 +1013,7 @@ impl Runner {
             self.fall = coef((3000.0 / low).clamp(1.0, 30.0));
         }
         self.curve = VOICE.map(|(f, _)| 10.0 * design.iter().map(|s| s.power(f as f64)).product::<f64>().max(1e-12).log10() as f32);
-        self.sliding = !now;
-        if now {
-            self.n = self.next;
-        }
+        self.fading = !now;
         Some(cost)
     }
 
@@ -1058,13 +1048,13 @@ impl Runner {
 
     /// Its filters change within this frame.
     fn gliding(&self) -> bool {
-        self.sliding || matches!(self.moves, Moves::Whole(_)) && self.path.iter().any(|p| *p != self.path[0])
+        matches!(self.moves, Moves::Whole(_)) && self.path.iter().any(|p| *p != self.path[0])
     }
 
     /// Section `i` at the edge of block `b`.
     #[inline(always)]
     fn at(&self, i: usize, b: usize) -> Coefs {
-        let to = match &self.moves {
+        match &self.moves {
             Moves::Whole(table) => {
                 let p = (self.path[b] / self.range.abs()).min(1.0) * (KNOTS - 1) as f32;
                 let k = (p as usize).saturating_sub(1).min(KNOTS - 4);
@@ -1079,8 +1069,7 @@ impl Runner {
                 if settles(&cubic) { cubic } else { slide(&table[i][k], &table[i][k + 1], p - k as f32) }
             }
             _ => self.to[i],
-        };
-        if self.sliding { slide(&self.c[i], &to, b as f32 / BLOCKS as f32) } else { to }
+        }
     }
 
     /// How far its gain has moved by now, dB. The strongest piece's, for a spectral band.
@@ -1335,6 +1324,7 @@ impl EqState {
                 break;
             }
             if let Some(cost) = self.bands[i].set(set, scale, !self.started) {
+                self.bands[i].alike = self.set[i].zip(set).is_some_and(|(a, b)| (a.kind, a.slope) == (b.kind, b.slope));
                 (self.set[i], self.scale[i]) = (set, scale);
                 let (bit, moves) = (1 << i, &self.bands[i].moves);
                 self.live |= bit;
@@ -1394,7 +1384,13 @@ impl EqState {
         for i in bits(self.live) {
             let b = &mut self.bands[i];
             let glides = b.gliding();
-            if !glides && self.whole >> i & 1 == 0 && b.to[..b.n].iter().all(|c| c[3..] == [1.0, 0.0, 0.0]) {
+            if b.fading {
+                self.pass::<F>(&now, glide, x);
+                (now.n, glide) = (0, false);
+                apart::<F>(|| self.fade::<F>(i, x));
+                continue;
+            }
+            if self.whole >> i & 1 == 0 && b.to[..b.n].iter().all(|c| c[3..] == PASS[3..]) {
                 // It leaves the sound as it is.
                 b.s = [[0.0; 2]; SECS];
                 continue;
@@ -1411,11 +1407,34 @@ impl EqState {
         self.pass::<F>(&now, glide, x);
         for i in bits(self.live) {
             let b = &mut self.bands[i];
-            (b.n, b.sliding) = (b.next, false);
+            b.fading = false;
             if b.n == 0 && matches!(b.moves, Moves::Still) {
                 self.live &= !(1 << i);
             }
         }
+    }
+
+    /// Band `i` goes from what it was to what it's set to. The sound fades, not the filters'
+    /// numbers: halfway between two steep ones there can be a very loud one.
+    #[inline(always)]
+    fn fade<const F: bool>(&mut self, i: usize, x: &mut [f32]) {
+        let mut was = whole(x);
+        let b = &mut self.bands[i];
+        let at = std::array::from_fn(|n| Lanes(b.was.map(|c| c[n])));
+        let mut s = [0, 1].map(|n| Lanes(b.s.map(|s| s[n])));
+        cascade::<SECS, 1, F>(&[at], &mut s, &mut was[..x.len()]);
+        if !b.alike {
+            b.s = [[0.0; 2]; SECS];
+        }
+        let (glides, mut now) = (b.gliding(), Few::<(u8, u8), SECS>::new((0, 0)));
+        (0..b.n).for_each(|j| now.put((i as u8, j as u8)));
+        self.pass::<F>(&now, glides, x);
+        let step = 1.0 / x.len() as f32;
+        x.iter_mut().zip(was).enumerate().for_each(|(i, (x, was))| {
+            // Smooth at both ends, or dragging a knob buzzes.
+            let t = i as f32 * step;
+            *x = was + (*x - was) * (t * t * (3.0 - 2.0 * t));
+        });
     }
 
     #[inline(always)]
@@ -2077,6 +2096,46 @@ mod tests {
     }
 
     #[test]
+    fn a_change_is_never_louder_than_what_it_changes() {
+        use BandKind::*;
+        let x = noise(0.3, 24);
+        let band = |kind, freq, q, slope| Some(Band { slope, ..Band::new(kind, freq, q, 6.0) });
+        let (notch, cut) = (band(Notch, 1700.0, 0.2, 96), band(HighCut, 230.0, 0.5, 72));
+        for (from, to) in [
+            (None, notch),
+            (notch, None),
+            (band(LowShelf, 1700.0, 0.2, 96), notch),
+            (notch, band(Notch, 1700.0, 3.0, 96)),
+            (cut, band(HighCut, 230.0, 0.5, BRICKWALL)),
+            (band(BandPass, 60.0, 5.0, 96), band(BandPass, 450.0, 5.0, 96)),
+        ] {
+            let top = |x: &[f32]| x[12 * FRAME..].iter().fold(0.0f32, |t, x| t.max(x.abs()));
+            let set = |b: Option<Band>| with(b.as_slice());
+            let (mut s, mut y) = (EqState::default(), x.clone());
+            let (a, b) = y.split_at_mut(12 * FRAME);
+            s.run(&set(from), None, a, &mut FxMeter::default());
+            s.run(&set(to), None, b, &mut FxMeter::default());
+            let most = top(&x).max(top(&run(&set(from), &x))).max(top(&run(&set(to), &x)));
+            assert!(top(&y) < 1.4 * most, "{} instead of {most}: {from:?} to {to:?}", top(&y));
+        }
+    }
+
+    #[test]
+    fn dragging_a_knob_doesnt_buzz() {
+        let x = tone(440.0, 0.25, 160);
+        let mut s = EqState::default();
+        let mut y = x.clone();
+        for (i, y) in y.chunks_mut(FRAME).enumerate() {
+            let along = (i as f32 / 50.0 - 1.0).clamp(0.0, 1.0);
+            let b = Band::new(BandKind::Bell, 200.0 * 10f32.powf(along), 20.0, 12.0);
+            s.run(&with(&[b]), None, y, &mut FxMeter::default());
+        }
+        let above = Band { slope: 48, ..Band::new(BandKind::LowCut, 5000.0, 0.7, 0.0) }.design(0.0);
+        let buzz = plain(&above, &y)[40 * FRAME..].iter().fold(0.0f32, |p, y| p.max(y.abs()));
+        assert!(buzz < db2lin(-100.0), "{} dB", lin2db(buzz));
+    }
+
+    #[test]
     fn only_the_band_that_changed_is_worked_out() {
         let mut p = with(&kinds());
         let mut s = EqState::default();
@@ -2087,7 +2146,7 @@ mod tests {
             b.q = 3.0;
         }
         s.update(&p);
-        let moving: Vec<_> = (0..BANDS).filter(|i| s.bands[*i].sliding).collect();
+        let moving: Vec<_> = (0..BANDS).filter(|i| s.bands[*i].fading).collect();
         assert_eq!(moving, [5]);
     }
 
