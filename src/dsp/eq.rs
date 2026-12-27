@@ -904,8 +904,8 @@ struct Runner {
     n: usize,
     to: [Coefs; SECS],
     s: [[f32; 2]; SECS],
-    /// It fades from `was` within this frame. `alike`: to the same filters set differently, which
-    /// go on from the same states.
+    /// It fades from `was` within this frame. `alike`: to the same filters set a bit differently,
+    /// which go on from the same states.
     fading: bool,
     alike: bool,
     was: [Coefs; SECS],
@@ -1326,7 +1326,8 @@ impl EqState {
                 break;
             }
             if let Some(cost) = self.bands[i].set(set, scale, !self.started) {
-                self.bands[i].alike = self.set[i].zip(set).is_some_and(|(a, b)| (a.kind, a.slope) == (b.kind, b.slope));
+                let near = |a: f32, b: f32| a < 2.0 * b && b < 2.0 * a;
+                self.bands[i].alike = self.set[i].zip(set).is_some_and(|(a, b)| (a.kind, a.slope) == (b.kind, b.slope) && near(a.q, b.q) && near(a.freq, b.freq));
                 (self.set[i], self.scale[i]) = (set, scale);
                 let (bit, moves) = (1 << i, &self.bands[i].moves);
                 self.live |= bit;
@@ -2233,6 +2234,7 @@ mod tests {
             (cut, band(HighCut, 230.0, 0.5, BRICKWALL)),
             (band(BandPass, 60.0, 5.0, 96), band(BandPass, 450.0, 5.0, 96)),
             (band(HighShelf, 60.0, 0.3, 96), band(BandPass, 60.0, 0.3, 96)),
+            (band(BandPass, 60.0, 20.0, 72), band(BandPass, 60.0, 0.3, 72)),
         ]
         .into_iter()
         .flat_map(|c| [(c, noise(0.3, 24)), (c, tone(55.0, 0.3, 24))])
