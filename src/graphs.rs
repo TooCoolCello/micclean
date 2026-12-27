@@ -2,7 +2,7 @@
 //! meters, histories and the signal-chain rows. They only run while their page is on screen,
 //! and the EQ curve is cached between frames.
 
-use crate::dsp::{self, BANDS, Band, BandKind, Meters, Params, SPEC_BINS, SPEC_LO, SPEC_SPAN, Spec};
+use crate::dsp::{self, BANDS, Band, BandKind, Bands, Meters, Params, SPEC_BINS, SPEC_LO, SPEC_SPAN, Spec};
 use crate::ui;
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Mesh, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
@@ -15,8 +15,8 @@ const F_HI: f32 = 20_000.0;
 const RANGE: f32 = 18.0;
 /// EQ curve resolution, log-spaced over F_LO..F_HI.
 const POINTS: usize = 240;
-/// One colour per band, like Pro-Q.
-const COLORS: [Color32; BANDS] = [
+/// One colour per band, like Pro-Q; they come round again after the last.
+const COLORS: [Color32; 5] = [
     Color32::from_rgb(255, 122, 92),
     Color32::from_rgb(245, 190, 60),
     Color32::from_rgb(110, 205, 120),
@@ -25,6 +25,10 @@ const COLORS: [Color32; BANDS] = [
 ];
 #[allow(dead_code)]
 pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc6, 0x61);
+
+fn color(band: usize) -> Color32 {
+    COLORS[band % COLORS.len()]
+}
 
 fn hz(f: f32) -> String {
     if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") }
@@ -54,19 +58,19 @@ pub struct EqEditor {
     menu_open: bool,
     menu_pos: Pos2,
     /// Band responses, rebuilt only when a band changes (not every frame).
-    cache_key: Option<[Option<Band>; BANDS]>,
+    cache_key: Option<Bands>,
     curves: [Vec<f32>; BANDS],
     sum: Vec<f32>,
 }
 
 impl EqEditor {
-    fn rebuild(&mut self, bands: &[Option<Band>; BANDS]) {
+    fn rebuild(&mut self, bands: &Bands) {
         if self.cache_key.as_ref() == Some(bands) {
             return;
         }
         let freqs: Vec<f32> = (0..POINTS).map(|i| F_LO * (F_HI / F_LO).powf(i as f32 / (POINTS - 1) as f32)).collect();
         self.sum = vec![0.0; POINTS];
-        for (c, b) in self.curves.iter_mut().zip(bands) {
+        for (c, b) in self.curves.iter_mut().zip(bands.iter()) {
             *c = b.map_or_else(Vec::new, |b| dsp::band_response(&b, &freqs));
             if b.is_some_and(|b| b.on) {
                 self.sum.iter_mut().zip(c.iter()).for_each(|(s, g)| *s += g);
@@ -77,7 +81,7 @@ impl EqEditor {
 
     /// Right-click empty space: add a bell. Right-click a band: its menu. Drag: frequency and
     /// gain. Scroll on a band: Q. The selected band's controls sit under the graph.
-    pub fn show(&mut self, ui: &mut egui::Ui, bands: &mut [Option<Band>; BANDS], spec: &Spec) {
+    pub fn show(&mut self, ui: &mut egui::Ui, bands: &mut Bands, spec: &Spec) {
         let pal = ui::pal(ui);
         let live = ui.is_enabled();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 230.0), Sense::click_and_drag());
@@ -132,7 +136,7 @@ impl EqEditor {
                 None => {
                     if let Some(slot) = bands.iter().position(Option::is_none) {
                         let gain_db = db_of(pos.y);
-                        bands[slot] = Some(Band { kind: BandKind::Bell, freq: f_of(pos.x), gain_db, q: 1.0, on: true });
+                        bands[slot] = Some(Band::new(BandKind::Bell, f_of(pos.x), 1.0, gain_db));
                         self.selected = Some(slot);
                     }
                 }
@@ -193,7 +197,7 @@ impl EqEditor {
         if let Some(i) = self.selected.filter(|&i| bands[i].is_some()) {
             let zero = y_of(0.0);
             let area = self.curves[i].iter().enumerate().map(|(k, &g)| (Pos2::new(x_at(k), y_of(g)), Pos2::new(x_at(k), zero)));
-            painter.add(band_fill(area, COLORS[i].gamma_multiply(0.22)));
+            painter.add(band_fill(area, color(i).gamma_multiply(0.22)));
         }
         let total: Vec<Pos2> = self.sum.iter().enumerate().map(|(k, &g)| Pos2::new(x_at(k), y_of(g))).collect();
         painter.add(Shape::line(total, Stroke::new(2.5, if live { pal.accent } else { pal.text2.gamma_multiply(0.5) })));
@@ -201,7 +205,7 @@ impl EqEditor {
         for (i, b) in bands.iter().enumerate() {
             let Some(b) = b else { continue };
             let lit = hot == Some(i) || self.selected == Some(i);
-            let fill = if b.on { COLORS[i] } else { COLORS[i].gamma_multiply(0.35) };
+            let fill = if b.on { color(i) } else { color(i).gamma_multiply(0.35) };
             let p = node(b);
             painter.circle(p, if lit { 8.0 } else { 7.0 }, fill, Stroke::new(if lit { 2.0 } else { 0.0 }, pal.text));
             painter.text(p, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(10.0), Color32::BLACK);
@@ -232,7 +236,7 @@ impl EqEditor {
                 let tip = if used < BANDS {
                     "Right-click the graph to add a band. Drag a band to move it, scroll on it for Q, right-click it for options."
                 } else {
-                    "All 5 bands in use. Right-click one to change or remove it."
+                    "All bands in use. Right-click one to change or remove it."
                 };
                 ui.label(RichText::new(tip).small().color(pal.text2));
             }
@@ -246,7 +250,7 @@ fn band_controls(ui: &mut egui::Ui, i: usize, b: &mut Band) -> bool {
     let mut remove = false;
     ui::faceplate_bay(ui, "", |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("● Band {}", i + 1)).color(COLORS[i]).font(ui::semibold(13.0)));
+            ui.label(RichText::new(format!("● Band {}", i + 1)).color(color(i)).font(ui::semibold(13.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 remove = ui::button(ui, true, "Remove").clicked();
                 ui::toggle(ui, &mut b.on).on_hover_text("Enable or bypass this band");

@@ -255,7 +255,7 @@ struct OldFx {
     #[serde(deserialize_with = "present")]
     rack: bool,
     eq: bool,
-    bands: [Option<Band>; dsp::BANDS],
+    bands: dsp::Bands,
     deess: bool,
     deess_threshold_db: f32,
     warmth: bool,
@@ -270,12 +270,12 @@ struct OldFx {
 
 impl Default for OldFx {
     fn default() -> Self {
-        let comp = dsp::Comp { threshold_db: -24.0, ratio: 3.0, attack_ms: 5.0, release_ms: 120.0, makeup_db: 4.0 };
-        let Fx::Eq { bands } = FxKind::Eq.new() else { unreachable!() };
+        let comp = dsp::Comp::default();
+        let Fx::Eq(tone) = FxKind::Eq.new() else { unreachable!() };
         Self {
             rack: false,
             eq: true,
-            bands,
+            bands: tone.bands,
             deess: true,
             deess_threshold_db: -24.0,
             warmth: false,
@@ -302,12 +302,13 @@ impl OldFx {
             attack_ms: self.comp_attack_ms,
             release_ms: self.comp_release_ms,
             makeup_db: self.comp_makeup_db,
+            ..Default::default()
         };
         let fx = [
-            (self.eq, Fx::Eq { bands: self.bands }),
+            (self.eq, Fx::Eq(dsp::Tone { bands: self.bands, ..Default::default() })),
             (false, FxKind::Air.new()),
-            (self.deess, Fx::Deess { threshold_db: self.deess_threshold_db }),
-            (self.warmth, Fx::Warmth { amount: self.warmth_amount }),
+            (self.deess, Fx::Deess(dsp::Deess { threshold_db: self.deess_threshold_db, ..Default::default() })),
+            (self.warmth, Fx::Warmth(dsp::Warmth { amount: self.warmth_amount, ..Default::default() })),
             (self.comp, Fx::Comp(comp)),
         ];
         p.rack = [None; dsp::RACK];
@@ -363,15 +364,14 @@ fn parse_saved(text: Option<&str>) -> Result<Saved, ron::error::SpannedError> {
     if let Some(OldSave { params: o }) = text.and_then(|t| ron::from_str(t).ok())
         && let Some(bands) = saved.params.bands_mut()
     {
-        let band = |kind, freq, q, gain_db| Some(Band { kind, freq, gain_db, q, on: true });
+        let band = |kind, freq, q, gain_db| Some(Band::new(kind, freq, q, gain_db));
         let boost = |kind, freq, q, gain_db: f32| if gain_db != 0.0 { band(kind, freq, q, gain_db) } else { None };
-        *bands = [
+        *bands = dsp::Bands::from(&[
             band(BandKind::LowCut, o.low_cut_hz, 0.707, 0.0),
             boost(BandKind::LowShelf, 200.0, 0.707, o.low_gain_db),
             boost(BandKind::Bell, o.mid_freq_hz, 1.0, o.mid_gain_db),
             boost(BandKind::HighShelf, 5000.0, 0.707, o.high_gain_db),
-            None,
-        ];
+        ][..]);
     }
     saved.params.sanitize();
     saved.presets.iter_mut().for_each(|p| p.params.sanitize());
@@ -606,9 +606,9 @@ impl Node {
                 let Some(mine) = &mut p.rack[i] else { return };
                 let Some(chosen) = s.first(mine.fx.kind()) else { return };
                 match (&mut mine.fx, chosen.fx) {
-                    (Fx::Eq { bands }, Fx::Eq { bands: b }) => *bands = b,
-                    (Fx::Deess { threshold_db }, Fx::Deess { threshold_db: t }) => *threshold_db = t,
-                    (Fx::Warmth { .. }, Fx::Warmth { .. }) => (mine.on, mine.fx) = (chosen.on, chosen.fx),
+                    (Fx::Eq(t), Fx::Eq(ts)) => t.bands = ts.bands,
+                    (Fx::Deess(d), Fx::Deess(ds)) => d.threshold_db = ds.threshold_db,
+                    (Fx::Warmth(w), Fx::Warmth(ws)) => (mine.on, w.amount) = (chosen.on, ws.amount),
                     // Attack and release stay yours.
                     (Fx::Comp(c), Fx::Comp(cs)) => (c.threshold_db, c.ratio, c.makeup_db) = (cs.threshold_db, cs.ratio, cs.makeup_db),
                     _ => {}
@@ -2542,20 +2542,20 @@ impl App {
             Node::Fx(i) => {
                 let fm = m.fx[i];
                 match pr.rack[i].map(|s| s.fx) {
-                    Some(Fx::Eq { bands }) => {
-                        let c = bands.iter().flatten().filter(|b| b.on).count();
+                    Some(Fx::Eq(t)) => {
+                        let c = t.bands.iter().flatten().filter(|b| b.on).count();
                         let act = ((m.out_db + 60.0) / 60.0).clamp(0.0, 1.0);
                         (act, format!("{c} band{}", if c == 1 { "" } else { "s" }))
                     }
-                    Some(Fx::Deess { .. } | Fx::Comp(_)) => {
+                    Some(Fx::Deess(_) | Fx::Comp(_)) => {
                         let cut = -fm.change_db;
                         ((cut / 12.0).clamp(0.0, 1.0), format!("−{cut:.1} dB"))
                     }
-                    Some(Fx::Warmth { amount }) => {
+                    Some(Fx::Warmth(dsp::Warmth { amount, .. })) => {
                         let act = ((fm.level_db + 60.0) / 60.0).clamp(0.0, 1.0);
                         (act, format!("{:.0}%", amount * 100.0))
                     }
-                    Some(Fx::Air { amount }) => {
+                    Some(Fx::Air(dsp::Air { amount, .. })) => {
                         let act = (fm.change_db / dsp::AIR_MAX_DB).clamp(0.0, 1.0);
                         (act, format!("{:.0}%", amount * 100.0))
                     }
@@ -3113,7 +3113,7 @@ impl App {
     fn protect_tab(&mut self, ui: &mut egui::Ui, m: &Meters) {
         let p = ui::pal(ui);
         let limiting = m.lim_db > 0.1;
-        let ceil = 20.0 * dsp::LIMIT_CEIL.log10();
+        let ceil = self.saved.params.limiter.ceiling_db;
         let peak_txt = if m.out_db <= -59.0 {
             "−∞ dB".into()
         } else {
@@ -3707,12 +3707,12 @@ impl App {
                 let Some(dsp::Slot { on, fx, .. }) = &mut pr.rack[i] else { return };
                 let fm = m.fx[i];
                 match fx {
-                    Fx::Eq { bands } => {
-                        ui.label(RichText::new("5-band parametric EQ over your live output spectrum. Drag dots directly or turn the band knobs.").color(p.text_mu));
+                    Fx::Eq(tone) => {
+                        ui.label(RichText::new("Parametric parametric EQ over your live output spectrum. Drag dots directly or turn the band knobs.").color(p.text_mu));
                         ui.add_space(4.0);
-                        eq_ui.show(ui, bands, &m.spec_out);
+                        eq_ui.show(ui, &mut tone.bands, &m.spec_out);
                     }
-                    Fx::Deess { threshold_db } => {
+                    Fx::Deess(dsp::Deess { threshold_db, .. }) => {
                         let cut = -fm.change_db;
                         ui.label(RichText::new("Dynamic sibilance control targeting sharp 5 kHz+ S sounds.").color(p.text_mu));
                         ui.add_space(6.0);
@@ -3738,7 +3738,7 @@ impl App {
                             });
                         });
                     }
-                    Fx::Warmth { amount } => {
+                    Fx::Warmth(dsp::Warmth { amount, .. }) => {
                         let added = if *on { format!("{:.0} dB", fm.level_db).replace('-', "−") } else { "off".into() };
                         ui.label(RichText::new("Soft tube/tape saturation adding warm even harmonics.").color(p.text_mu));
                         ui.add_space(6.0);
@@ -3760,7 +3760,7 @@ impl App {
                             });
                         });
                     }
-                    Fx::Air { amount } => {
+                    Fx::Air(dsp::Air { amount, .. }) => {
                         let lift = if *on { format!("+{:.1} dB", fm.change_db) } else { "off".into() };
                         ui.label(RichText::new("Opens up top-end presence while automatically backing off on S sounds.").color(p.text_mu));
                         ui.add_space(6.0);
@@ -4735,7 +4735,7 @@ impl App {
                             ("Gate threshold", format!("{:.0} dB", chosen.gate_threshold_db).replace('-', "−")),
                             ("EQ", format!("{eq_count} band{}", if eq_count == 1 { "" } else { "s" })),
                         ];
-                        if let Some(dsp::Slot { fx: Fx::Deess { threshold_db: t }, .. }) = chosen.first(FxKind::Deess) {
+                        if let Some(dsp::Slot { fx: Fx::Deess(dsp::Deess { threshold_db: t, .. }), .. }) = chosen.first(FxKind::Deess) {
                             rows.push(("De-esser threshold", format!("{t:.0} dB").replace('-', "−")));
                         }
                         if let Some(c) = chosen.comp() {
@@ -5305,9 +5305,9 @@ fn spectrum_card(ui: &mut egui::Ui, m: &Meters, p: &Params) {
         let mut gains = vec![0.0; freqs.len()];
         let mut any = false;
         for s in p.rack.iter().flatten().filter(|s| s.on) {
-            if let Fx::Eq { bands } = &s.fx {
+            if let Fx::Eq(t) = &s.fx {
                 any = true;
-                gains.iter_mut().zip(dsp::eq_curve(bands, &freqs)).for_each(|(g, b)| *g += b);
+                gains.iter_mut().zip(dsp::eq_curve(&t.bands, &freqs)).for_each(|(g, b)| *g += b);
             }
         }
         let col = if any { pal.warn } else { pal.warn.gamma_multiply(0.3) };
@@ -5387,7 +5387,7 @@ mod tests {
         let presets = starter_presets(&Params::default());
         let mut tuned = Params { input_gain_db: 18.0, gate_threshold_db: -38.0, output_gain_db: -4.0, ..Params::default() };
         tuned.comp_mut().unwrap().makeup_db = 2.0;
-        tuned.bands_mut().unwrap()[1] = Some(Band { kind: BandKind::Bell, freq: 300.0, gain_db: -3.0, q: 1.0, on: true });
+        tuned.bands_mut().unwrap()[1] = Some(Band::new(BandKind::Bell, 300.0, 1.0, -3.0));
         let singing = with_preset(&tuned, &presets[1].params);
         assert_eq!((singing.input_gain_db, singing.gate_threshold_db, singing.output_gain_db), (18.0, -38.0, -4.0));
         assert_eq!((singing.bands(), singing.comp().unwrap().makeup_db), (tuned.bands(), 2.0));
@@ -5416,7 +5416,7 @@ mod tests {
 
         // After one save the file has bands only, and editing them sticks.
         let mut edited = s;
-        edited.params.bands_mut().unwrap()[4] = Some(Band { kind: BandKind::Notch, freq: 60.0, gain_db: 0.0, q: 8.0, on: true });
+        edited.params.bands_mut().unwrap()[4] = Some(Band::new(BandKind::Notch, 60.0, 8.0, 0.0));
         eframe::set_value(&mut store, eframe::APP_KEY, &edited);
         assert!(!store.0.contains("low_cut_hz"));
         assert_eq!(load(&store).params.bands(), edited.params.bands());
@@ -5441,6 +5441,8 @@ mod tests {
         let talking = &s.presets[0].params;
         assert_eq!((talking.bands().unwrap()[2].map(|b| b.freq), talking.comp().unwrap().threshold_db), (Some(300.0), -21.0));
         assert_eq!(s.smart.as_ref().unwrap().bands().unwrap()[4].map(|b| b.gain_db), Some(-2.0));
+        // One from before bands were saved gets the 80 Hz low cut every EQ starts with.
+        assert_eq!(OldFx::default().bands[0].map(|b| (b.kind, b.freq)), Some((BandKind::LowCut, 80.0)));
         // Saved again, it has a rack and loads as it is.
         let again = ron::to_string(&s).unwrap();
         assert!(!again.contains("deess_threshold_db"));

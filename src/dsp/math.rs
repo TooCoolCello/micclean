@@ -1,0 +1,76 @@
+//! Small maths the whole chain shares.
+
+use super::SR;
+
+/// One-pole smoothing coefficient for a time constant in ms.
+pub fn coef(ms: f32) -> f32 {
+    (-1.0 / (ms.max(0.1) * 0.001 * SR)).exp()
+}
+
+pub fn db2lin(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+pub fn peak_db(x: &[f32]) -> f32 {
+    20.0 * x.iter().fold(1e-6f32, |m, s| m.max(s.abs())).log10()
+}
+
+pub fn rms_db(x: &[f32]) -> f32 {
+    let ms = x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32;
+    10.0 * (ms + 1e-12).log10()
+}
+
+/// log2 to within 3e-6, for normal numbers over 0. Branch-free, so a loop of them runs four or
+/// more at a time (SSE2, NEON), where `f32::log2` is a library call per sample.
+#[inline(always)]
+pub fn log2(x: f32) -> f32 {
+    // Split at sqrt(0.5), so the mantissa runs 0.707..1.414 and the series stays short.
+    let i = x.to_bits().wrapping_sub(0x3f35_04f3);
+    let e = (i as i32 >> 23) as f32;
+    let m = f32::from_bits((i & 0x007f_ffff).wrapping_add(0x3f35_04f3));
+    // log2(m) = 2/ln2 * atanh((m-1)/(m+1)), |t| < 0.172.
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    e + t * (2.885_390_1 + t2 * (0.961_796_7 + t2 * (0.577_078 + t2 * 0.412_198_6)))
+}
+
+/// 2^x to within 3e-7 of its value, for -126..127 (clamped there). Branch-free like `log2`.
+#[inline(always)]
+pub fn exp2(x: f32) -> f32 {
+    let x = x.clamp(-126.0, 126.99);
+    // Adding 1.5 * 2^23 rounds to the nearest whole number, which lands in the low bits.
+    let r = x + 12_582_912.0;
+    let n = (r.to_bits() as i32).wrapping_sub(0x4b40_0000);
+    let f = (x - (r - 12_582_912.0)) * std::f32::consts::LN_2;
+    let p = 1.0 + f * (1.0 + f * (0.5 + f * (1.666_666_7e-1 + f * (4.166_666_8e-2 + f * (8.333_334e-3 + f * 1.388_889e-3)))));
+    f32::from_bits((p.to_bits() as i32).wrapping_add(n << 23) as u32)
+}
+
+/// A level in dB, floored at -120. Fast: for per-sample use.
+#[inline(always)]
+pub fn lin2db(x: f32) -> f32 {
+    6.020_6 * log2(x.max(1e-6))
+}
+
+/// `db2lin`, fast: for per-sample use.
+#[inline(always)]
+pub fn db2lin_fast(db: f32) -> f32 {
+    exp2(db * 0.166_096_4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_maths_is_close() {
+        for i in 0..200_000 {
+            let db = -119.0 + i as f32 * 0.0008; // -119..41 dB
+            let x = db2lin(db);
+            assert!((lin2db(x) - 20.0 * x.log10()).abs() < 1e-4, "log at {db}: {} vs {}", lin2db(x), 20.0 * x.log10());
+            assert!((db2lin_fast(db) / x - 1.0).abs() < 3e-6, "exp at {db}: {} vs {x}", db2lin_fast(db));
+        }
+        assert_eq!(lin2db(0.0), lin2db(1e-6));
+        assert_eq!((exp2(0.0), exp2(3.0), exp2(-2.0)), (1.0, 8.0, 0.25));
+    }
+}
