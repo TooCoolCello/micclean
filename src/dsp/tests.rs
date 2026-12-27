@@ -778,11 +778,12 @@ fn an_empty_room_goes_quiet_whatever_the_engine_thinks() {
 /// A mic muted at its switch sends zeros. That isn't the room, so unmuting is as quiet as before.
 #[test]
 fn a_muted_mic_doesnt_wipe_the_learned_room() {
-    let mut x = noise(FRAME * 900, 0.002, &mut 7);
+    // the very quiet room again: only knowing it takes it out
+    let mut x = noise(FRAME * 900, 0.0002, &mut 7);
     x[FRAME * 400..FRAME * 800].fill(0.0);
-    let on = Params { denoise: true, ..only("none") };
+    let on = Params { denoise: true, denoiser: Denoiser::DeepFilterNet, ..only("none") };
     let mut chain = Chain::default();
-    let mut left = [0.0; 2];
+    let mut left = [1e-12f32; 2];
     for (i, f) in x.chunks_mut(FRAME).enumerate() {
         chain.process(&on, &Profiles::default(), f);
         match i {
@@ -792,6 +793,7 @@ fn a_muted_mic_doesnt_wipe_the_learned_room() {
         }
     }
     let more = 10.0 * (left[1] / left[0]).log10();
+    println!("{more} dB more of the room after a mute");
     assert!(more < 6.0, "{more} dB more of the room after a mute");
 }
 
