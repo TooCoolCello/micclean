@@ -170,7 +170,7 @@ impl Shot {
             }
             self.app.shared.lock().unwrap().meters = self.chain.meters.clone();
             // The part of logic() that isn't about devices, updates or the tray.
-            self.app.sync();
+            self.app.sync(0.5);
             self.app.meters = self.chain.meters.clone();
             let now = self.start + Duration::from_millis(self.frame as u64 * 10);
             self.app.agc_hist.push(self.app.meters.agc_db, now);

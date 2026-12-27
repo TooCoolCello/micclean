@@ -2,9 +2,10 @@
 //! cancellation, the chain, plugins) runs on its own thread, so a slow frame never holds up
 //! the capture and the output rings' cushion rides it out. The mic, the speaker loopback (echo
 //! reference) and the output devices talk to that thread through lock-free rings. Most streams
-//! are cpal's; on Windows the two it can't open (exclusive output, every app but this one as
-//! the echo source) run on their own threads with the wasapi crate. On a Mac cpal records what
-//! the default output plays with a Core Audio process tap (macOS 14.2 and later).
+//! are cpal's; on Windows the wasapi crate opens the two it can't: the exclusive output (on its
+//! own thread) and every app but this one as the echo source (read by the processing thread).
+//! On a Mac cpal records what the default output plays with a Core Audio process tap (macOS
+//! 14.2 and later).
 
 use crate::dsp::{Chain, FRAME, Learner, Meters, Params, Profiles, SR, db2lin};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// Input channels with their own level meter.
 pub const MAX_CH: usize = 8;
+/// A raw mic peak this close to full scale (-0.3 dBFS) is clipping before MicClean.
+const CLIP_LEVEL: f32 = 0.966;
 
 /// GUI <-> processing thread mailbox. The thread only ever try_locks it, and never allocates or
 /// frees through it: whatever it lets go of goes back here for the GUI to drop.
@@ -68,11 +71,61 @@ pub struct Shared {
     /// Peak (linear) of each input channel since the GUI last looked, before one is picked,
     /// so Setup can show which input your voice is on.
     pub channel_peak: [f32; MAX_CH],
+    pub stats: Stats,
+    /// Unparked when the gate opens or shuts while the window is hidden, for the tray's dot.
+    pub gate_moved: Option<std::thread::Thread>,
     /// Dropped or late capture buffers (cpal Xrun). The stream keeps running, so these are
     /// only counted, with the device that reported the last one.
     pub glitches: u32,
     pub glitch_dev: String,
     pub error: Option<String>,
+}
+
+/// Your levels while you talk (averaged over about a second, for the Home verdicts and banners)
+/// and when you last did. Kept here, not in the GUI, which sleeps while its window is hidden.
+#[derive(Clone, Copy, Default)]
+pub struct Stats {
+    /// How many talking looks so far (one every 30 ms).
+    pub voiced: u32,
+    /// Typical peak before MicClean's input gain, and at the output (dBFS).
+    pub raw_peak: f32,
+    pub out_peak: f32,
+    /// Share of talking looks the limiter worked on.
+    pub lim_busy: f32,
+    /// Last time you were talking, so an automatic update waits for a pause.
+    pub last_voice: Option<Instant>,
+    /// The mic's last two clips before MicClean, and the last time there were three in 10 s.
+    clips: [Option<Instant>; 2],
+    pub clipping: Option<Instant>,
+}
+
+impl Stats {
+    /// `mic_peak`: the mic's highest sample since the last look, before anything touched it.
+    fn look(&mut self, m: &Meters, p: &Params, mic_peak: f32, now: Instant) {
+        if mic_peak >= CLIP_LEVEL {
+            let [older, last] = self.clips;
+            if older.is_some_and(|t| now - t < Duration::from_secs(10)) {
+                self.clipping = Some(now);
+            }
+            self.clips = [last, Some(now)];
+        }
+        // By the voice detector, not the gate: a mic too quiet to open the gate is exactly the
+        // one the "very quiet" banner is for.
+        if m.vad < 0.5 {
+            return;
+        }
+        if m.gate_level_db > p.gate_threshold_db {
+            self.last_voice = Some(now);
+        }
+        if !p.bypass {
+            // A plain average over the first second, then a moving one over about a second.
+            let k = 1.0 / (self.voiced.min(99) + 1) as f32;
+            self.voiced += 1;
+            self.raw_peak += (m.in_db - p.input_gain_db - self.raw_peak) * k;
+            self.out_peak += (m.out_db - self.out_peak) * k;
+            self.lim_busy += ((m.lim_db > 0.5) as u8 as f32 - self.lim_busy) * k;
+        }
+    }
 }
 
 /// Device-side delays in microseconds, written by the callbacks (atomics: no locking there).
@@ -193,7 +246,11 @@ fn on_error(shared: Arc<Mutex<Shared>>, dev: String) -> impl FnMut(cpal::Error) 
                 s.glitch_dev.clone_from(&dev);
             }
             cpal::ErrorKind::RealtimeDenied => {}
-            _ => s.error = Some(e.to_string()),
+            _ => {
+                s.error = Some(e.to_string());
+                drop(s); // the GUI's lock and this one are never held together
+                crate::wake();
+            }
         }
     }
 }
@@ -283,12 +340,15 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     }
 
     let mut echo = None;
+    #[cfg(windows)]
+    let mut loopback = None;
     if let Some(name) = &dev.echo_ref {
         #[cfg(windows)]
         let mut everything = || {
-            open_echo_everything(shared.clone()).map(|(w, cons, rate)| {
-                workers.push(w);
-                (cons, rate)
+            Loopback::open(std::process::id(), false).map(|l| {
+                let (prod, cons) = HeapRb::<f32>::new(SR as usize).split();
+                loopback = Some((l, prod));
+                (cons, SR as u32)
             })
         };
         // An input stream on the default output: cpal taps it (Core Audio process tap).
@@ -353,6 +413,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     let taps_ok = crate::clips::keep() && rate == SR as u32 && echo.as_ref().is_some_and(|e| e.1 == SR as u32);
     let mut taps = None::<(Vec<f32>, Vec<f32>)>;
     let (mut mute_monitor, mut mute_sent) = (false, false);
+    let channel = dev.input_channel.map(usize::from);
+    let (mut looks, mut mic_peak, mut gate_open) = (0, 0.0f32, false);
+    let gate_moved = shared.lock().map_err(es)?.gate_moved.clone();
     let sh = shared.clone();
     let mic_peaks = peaks.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -406,8 +469,18 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         rec_pos = 0;
                     }
                     // The GUI empties these when it reads them.
-                    for (a, p) in sh.channel_peak.iter_mut().zip(mic_peaks.iter()) {
-                        *a = a.max(f32::from_bits(p.swap(0, Relaxed)));
+                    for (c, (a, p)) in sh.channel_peak.iter_mut().zip(mic_peaks.iter()).enumerate() {
+                        let p = f32::from_bits(p.swap(0, Relaxed));
+                        *a = a.max(p);
+                        // The channel in use, or all of them, mixed.
+                        if channel.is_none_or(|ch| ch == c) {
+                            mic_peak = mic_peak.max(p);
+                        }
+                    }
+                    looks += 1;
+                    if looks >= 3 {
+                        sh.stats.look(&chain.meters, &params, mic_peak, t0);
+                        (looks, mic_peak) = (0, 0.0);
                     }
                     if behind > 0 {
                         sh.glitches += std::mem::take(&mut behind);
@@ -423,6 +496,16 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     sh.meters = chain.meters.clone();
                 }
 
+                #[cfg(windows)]
+                if let Some((l, prod)) = &mut loopback
+                    && let Err(e) = l.pull(prod)
+                {
+                    loopback = None;
+                    if let Ok(mut s) = sh.lock() {
+                        s.error = Some(e); // the GUI reconnects, like after a stream error
+                    }
+                    crate::wake();
+                }
                 if let Some((cons, ref_rate)) = &mut echo {
                     let rc = StreamConfig::new(*ref_rate, 1);
                     let backlog = cons.occupied_len();
@@ -478,6 +561,12 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         _ => {
                             o.push_slice(&frame);
                         }
+                    }
+                }
+                if chain.meters.gate_open != gate_open {
+                    gate_open = chain.meters.gate_open;
+                    if let Some(t) = gate_moved.as_ref().filter(|_| !chain.viz) {
+                        t.unpark();
                     }
                 }
                 let load = t0.elapsed().as_secs_f32() / 0.01;
@@ -596,6 +685,36 @@ pub fn play(name: Option<&str>, clip: Vec<f32>) -> Result<cpal::Stream, String> 
     Ok(stream)
 }
 
+/// Interleaved `ch`-channel samples to mono f32 (one `channel`, or all of them mixed); returns
+/// each channel's peak.
+fn mix_down<T: SizedSample>(d: &[T], ch: usize, channel: Option<usize>, mono: &mut Vec<f32>) -> [f32; MAX_CH]
+where
+    f32: FromSample<T>,
+{
+    #[inline(always)]
+    fn any<T: SizedSample>(d: &[T], ch: usize, channel: Option<usize>, mono: &mut Vec<f32>) -> [f32; MAX_CH]
+    where
+        f32: FromSample<T>,
+    {
+        let mut peaks = [0.0f32; MAX_CH];
+        mono.clear();
+        mono.extend(d.chunks_exact(ch).map(|fr| {
+            peaks.iter_mut().zip(fr).for_each(|(p, s)| *p = p.max(s.to_sample::<f32>().abs()));
+            match channel {
+                Some(c) => fr[c].to_sample::<f32>(),
+                None => fr.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / ch as f32,
+            }
+        }));
+        peaks
+    }
+    // The same loop, compiled for mono and stereo.
+    match ch {
+        1 => any(d, 1, None, mono),
+        2 => any(d, 2, channel, mono),
+        _ => any(d, ch, channel, mono),
+    }
+}
+
 /// Opens a capture stream in the device's native format and hands the callback mono f32 (one
 /// `channel`, or all of them mixed), each channel's peak, and how long ago the device
 /// captured it.
@@ -624,15 +743,7 @@ fn open_input(
         dev.build_input_stream(
             sc,
             move |d: &[T], info: &cpal::InputCallbackInfo| {
-                let mut peaks = [0.0f32; MAX_CH];
-                mono.clear();
-                mono.extend(d.chunks(ch).map(|fr| {
-                    peaks.iter_mut().zip(fr).for_each(|(p, s)| *p = p.max(s.to_sample::<f32>().abs()));
-                    match channel {
-                        Some(c) => fr[c].to_sample::<f32>(),
-                        None => fr.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / ch as f32,
-                    }
-                }));
+                let peaks = mix_down(d, ch, channel, &mut mono);
                 let ts = info.timestamp();
                 f(&mono, &peaks, ts.callback.duration_since(ts.capture));
             },
@@ -656,6 +767,32 @@ fn open_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the GUI used to count on its own ticks, now that it sleeps while hidden.
+    #[test]
+    fn talking_levels_and_clipping_are_kept_without_the_gui() {
+        let p = Params { input_gain_db: 6.0, ..Params::default() };
+        let quiet = Meters { vad: 0.1, in_db: -90.0, out_db: -90.0, gate_level_db: -90.0, ..Default::default() };
+        let talk = Meters { vad: 0.9, in_db: -14.0, out_db: -10.0, gate_level_db: -20.0, lim_db: 1.0, ..Default::default() };
+        let (mut s, t0) = (Stats::default(), Instant::now());
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        s.look(&quiet, &p, 0.1, at(0));
+        assert_eq!((s.voiced, s.last_voice), (0, None));
+        for i in 1..=300 {
+            s.look(&talk, &p, 0.1, at(i * 30));
+        }
+        assert_eq!((s.voiced, s.last_voice, s.clipping), (300, Some(at(9000)), None));
+        assert!((s.raw_peak + 20.0).abs() < 0.01 && (s.out_peak + 10.0).abs() < 0.01 && (s.lim_busy - 1.0).abs() < 0.01);
+        s.look(&talk, &Params { bypass: true, ..p.clone() }, 0.1, at(9030));
+        assert_eq!((s.voiced, s.last_voice), (300, Some(at(9030))), "bypassed: talking, but not a level to judge");
+        // Two clips, and a third too long after the first, aren't a warning; three close ones are.
+        for ms in [10_000, 12_000, 20_500] {
+            s.look(&quiet, &p, 1.0, at(ms));
+        }
+        assert_eq!(s.clipping, None);
+        s.look(&quiet, &p, 1.0, at(21_000));
+        assert_eq!(s.clipping, Some(at(21_000)));
+    }
 
     #[test]
     fn a_test_build_plays_only_into_the_test_cables() {
@@ -767,6 +904,55 @@ mod tests {
         assert!(removed > 15.0, "only {removed:.0} dB of speaker echo removed");
     }
 
+    #[test]
+    fn the_echo_canceller_rests_while_nothing_plays() {
+        // Speakers: music for 8 s, nothing for 4 (you talk), music again. The far end comes in the
+        // bursts a loopback delivers: nothing, then two frames at once.
+        let sec = SR as usize;
+        let pink = read_wav("tests/fixtures/pink.wav");
+        let take = |from: usize| pink.iter().cycle().skip(from).take(14 * sec).copied().collect::<Vec<f32>>();
+        let gap = 8 * sec..12 * sec;
+        let only = |x: Vec<f32>, silent: bool| -> Vec<f32> { x.into_iter().enumerate().map(|(i, s)| if gap.contains(&i) == silent { 0.0 } else { s }).collect() };
+        let music = only(at_db(&take(0), -20.0), true);
+        let voice = only(at_db(&take(3 * sec), -46.0), false);
+        let echo = at_db(&room(&music), -50.0);
+        let mic: Vec<f32> = voice.iter().zip(&echo).map(|(a, b)| a + b).collect();
+        let run = |far: &[f32]| {
+            let cfg = StreamConfig::new(SR as u32, 1);
+            let mut apm = new_apm(SR as u32, Some(SR as u32));
+            let (mut out, mut scratch, mut us) = (vec![0.0f32; far.len()], [0.0f32; FRAME], Vec::new());
+            for k in 0..far.len() / FRAME {
+                let at = |k: usize| k * FRAME..(k + 1) * FRAME;
+                let t = Instant::now();
+                for f in if k % 2 == 1 { k - 1..k + 1 } else { 0..0 } {
+                    apm.process_render_f32_with_config(&[&far[at(f)]], &cfg, &cfg, &mut [&mut scratch]).unwrap();
+                }
+                capture(&mut apm, &mut mic[at(k)].to_vec(), db2lin(20.0), &cfg, &cfg, &mut out[at(k)]);
+                us.push(t.elapsed().as_secs_f32() * 1e6);
+            }
+            (out, us)
+        };
+        let (out, us) = run(&music);
+        // From half a second into the gap (rest starts at 1 s) to its end: the voice as it is
+        // with nothing played at all, so no click, no other delay.
+        let (alone, _) = run(&vec![0.0; music.len()]);
+        let talk = gap.start + sec / 2..gap.end;
+        let off = alone[talk.clone()].iter().zip(&out[talk]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off < 1e-6, "the voice changes by {off} while nothing plays");
+        // The echo is held down as well as before, from the first moment the voice is out of the way.
+        let left = |r: std::ops::Range<usize>| level_db(&out[r]) - level_db(&echo);
+        let (before, after) = (left(5 * sec..8 * sec), left(gap.end + sec / 10..gap.end + sec));
+        assert!(before < -15.0 && after < before + 3.0, "echo left: {before:.1} dB, after the gap {after:.1} dB");
+        let median = |r: std::ops::Range<usize>| {
+            let mut v: Vec<f32> = us[r].chunks(2).map(|two| two.iter().sum()).collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let (busy, rest) = (median(300..800), median(920..1200));
+        assert!(rest < busy / 2.0, "{rest} us at rest, {busy} us with music");
+        println!("off {off:e}, echo left {before:.1} / {after:.1} dB, {busy:.1} us busy, {rest:.1} us at rest per two frames");
+    }
+
     /// Mono 48 kHz WAV samples (16-bit or float).
     fn read_wav(path: &str) -> Vec<f32> {
         let b = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -843,6 +1029,67 @@ mod tests {
             })
             .collect();
         spoken.iter().filter(|&&g| g < 0.316).count() as f32 / spoken.len().max(1) as f32
+    }
+
+    /// What the APM costs per 10 ms frame, back to back and paced like the live mic, and a hash of
+    /// what it put out, to tell whether a change to it changed a single bit. MC_NEAR=<voice wav,
+    /// mono 48 kHz> `cargo test --release -- --ignored apm_cost --nocapture`.
+    #[test]
+    #[ignore]
+    fn apm_cost() {
+        let near = read_wav(&std::env::var("MC_NEAR").expect("MC_NEAR"));
+        let voice: Vec<f32> = at_db(&near, -46.0).into_iter().cycle().take(40 * SR as usize).collect();
+        let pink = at_db(&read_wav("tests/fixtures/pink.wav"), -20.0);
+        let music: Vec<f32> = pink.into_iter().cycle().take(voice.len()).collect();
+        let echo = at_db(&room(&music), -50.0);
+        let both: Vec<f32> = voice.iter().zip(&echo).map(|(a, b)| a + b).collect();
+        // Plays for 10 s, stops for 20, plays again.
+        let gap = |x: &[f32], quiet: f32| -> Vec<f32> { x.iter().enumerate().map(|(i, s)| if (10..30).contains(&(i / SR as usize)) { s * quiet } else { *s }).collect() };
+        let still = vec![0.0; voice.len()];
+        let mut off = both.clone();
+        off[10 * SR as usize..30 * SR as usize].copy_from_slice(&voice[10 * SR as usize..30 * SR as usize]);
+        let cases: [(&str, Option<&[f32]>, &[f32]); 5] = [
+            ("no reference", None, &voice),
+            ("silent reference", Some(&still), &voice),
+            ("music, headphones", Some(&music), &voice),
+            ("music, speakers", Some(&music), &both),
+            ("music, 20 s gap", Some(&gap(&music, 0.0)), &off),
+        ];
+        let cfg = StreamConfig::new(SR as u32, 1);
+        for (name, far, mic) in cases {
+            for paced in [false, true] {
+                let mut apm = new_apm(SR as u32, far.map(|_| SR as u32));
+                let (mut hash, mut scratch, mut out) = (0xcbf29ce484222325u64, [0.0f32; FRAME], [0.0f32; FRAME]);
+                let mut us: Vec<(usize, f64)> = Vec::new();
+                for k in 0..mic.len() / FRAME {
+                    let r = k * FRAME..(k + 1) * FRAME;
+                    let mut m = mic[r.clone()].to_vec();
+                    // Paced: 3 s of it, from the middle of the gap.
+                    if paced && !(2000..2300).contains(&k) {
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    if let Some(far) = far {
+                        apm.process_render_f32_with_config(&[&far[r]], &cfg, &cfg, &mut [&mut scratch]).unwrap();
+                    }
+                    capture(&mut apm, &mut m, if far.is_some() { db2lin(20.0) } else { 1.0 }, &cfg, &cfg, &mut out);
+                    us.push((k, t0.elapsed().as_secs_f64() * 1e6));
+                    for s in out {
+                        hash = (hash ^ s.to_bits() as u64).wrapping_mul(0x100000001b3);
+                    }
+                    if paced {
+                        std::thread::sleep(Duration::from_millis(9));
+                    }
+                }
+                let stat = |r: std::ops::Range<usize>| {
+                    let mut v: Vec<f64> = us.iter().filter(|(k, _)| r.contains(k)).map(|u| u.1).collect();
+                    v.sort_by(f64::total_cmp);
+                    if v.is_empty() { "-".into() } else { format!("{:.1} / {:.1}", v[v.len() / 2], v[v.len() / 10]) }
+                };
+                let what = if paced { "paced" } else { "tight" };
+                println!("{name:<18} {what}  us per frame, median / p10: all {:<15} 13-30 s {:<15} hash {hash:016x}", stat(0..usize::MAX), stat(1300..3000));
+            }
+        }
     }
 
     /// A real capture through the echo canceller as the app runs it: MC_CAPTURE=<folder with
@@ -1015,6 +1262,34 @@ mod tests {
         assert_eq!(f32::from_le_bytes(out), 0.25);
     }
 
+    /// What MicClean's own code in the I/O threads costs per 10 ms, tight and once every 10 ms:
+    /// `cargo test --release io_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn io_cost() {
+        let x: Vec<f32> = (0..FRAME * 2).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+        for paced in [false, true] {
+            let (mut prod, mut cons) = HeapRb::<f32>::new(SR as usize).split();
+            prod.push_slice(&[0.1; 3 * FRAME]);
+            let mut r = DriftReader { period: FRAME, ..Default::default() };
+            let (mut mono, mut bytes) = (vec![0.0f32; FRAME], vec![0u8; FRAME * 8]);
+            let (mut mixed, mut us) = (Vec::new(), [const { Vec::new() }; 4]);
+            for _ in 0..if paced { 400 } else { 20_000 } {
+                if paced {
+                    std::thread::sleep(Duration::from_millis(9));
+                }
+                let t = [Instant::now(), { mix_down(&x, 2, None, &mut mixed); Instant::now() }, { prod.push_slice(&mixed); Instant::now() }, { r.read(&mut cons, &mut mono); Instant::now() }, { encode(&mono, 2, 4, true, &mut bytes); Instant::now() }];
+                std::hint::black_box(&bytes);
+                t.windows(2).zip(&mut us).for_each(|(t, us)| us.push((t[1] - t[0]).as_secs_f32() * 1e6));
+            }
+            for (name, us) in ["mix down", "push", "drift reader", "encode"].iter().zip(&mut us) {
+                us.sort_by(f32::total_cmp);
+                println!("{name:<14}{} median {:.2} us, p10 {:.2}", if paced { "paced" } else { "tight" }, us[us.len() / 2], us[us.len() / 10]);
+            }
+        }
+    }
+
     /// Needs real devices: `MC_EXCL=<output name> cargo test -- --ignored wasapi_streams --nocapture`.
     /// Opens the echo source (every app but this one) and, if named, an output in exclusive mode
     /// playing silence, for 2 s.
@@ -1023,7 +1298,8 @@ mod tests {
     #[cfg(windows)]
     fn wasapi_streams() {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let (_echo, cons, rate) = open_echo_everything(shared.clone()).expect("echo source");
+        let mut echo = Loopback::open(std::process::id(), false).expect("echo source");
+        let (mut prod, cons) = HeapRb::<f32>::new(SR as usize * 3).split();
         let excl = std::env::var("MC_EXCL").ok().map(|name| {
             let lat = Arc::new(Latency::default());
             let r = open_output_exclusive(&name, shared.clone(), lat.clone());
@@ -1033,8 +1309,11 @@ mod tests {
                 w
             }), lat)
         });
-        std::thread::sleep(Duration::from_secs(2));
-        println!("echo source: {} samples at {rate} Hz in 2 s", cons.occupied_len());
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            echo.pull(&mut prod).expect("echo source");
+        }
+        println!("echo source: {} samples in 2 s", cons.occupied_len());
         if let Some((Ok(_), lat)) = &excl {
             println!("exclusive delay {:.1} ms", lat.output_us.load(Relaxed) as f32 / 1000.0);
         }
@@ -1178,25 +1457,31 @@ impl DriftReader {
         // ponytail: proportional only. Settles in ~20 s and sits (ppm) samples off target,
         // e.g. 8 ms at 400 ppm. Add an integral term if latency ever matters that much.
         let step = 1.0 + ((self.fill - target as f64) * 1e-6).clamp(-0.005, 0.005);
-        for i in 0..out.len() {
-            let [a, b, c, d] = self.taps;
-            let t = self.t as f32;
+        // The ring's samples as slices, given back in one go: popping them one by one cost more
+        // than the arithmetic.
+        let (first, second) = ring.as_slices();
+        let (mut new, mut used) = (first.iter().chain(second), 0);
+        let ([mut a, mut b, mut c, mut d], mut at) = (self.taps, self.t);
+        'fill: for i in 0..out.len() {
+            let t = at as f32;
             let c1 = 0.5 * (c - a);
             let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d;
             let c3 = 0.5 * (d - a) + 1.5 * (b - c);
             out[i] = ((c3 * t + c2) * t + c1) * t + b;
-            self.t += step;
-            while self.t >= 1.0 {
-                self.t -= 1.0;
-                let Some(x) = ring.try_pop() else {
+            at += step;
+            while at >= 1.0 {
+                at -= 1.0;
+                let Some(&x) = new.next() else {
                     self.primed = false;
                     out[i + 1..].fill(0.0);
-                    return;
+                    break 'fill;
                 };
-                self.taps.rotate_left(1);
-                self.taps[3] = x;
+                used += 1;
+                (a, b, c, d) = (b, c, d, x);
             }
         }
+        (self.taps, self.t) = ([a, b, c, d], at);
+        ring.skip(used);
     }
 }
 
@@ -1241,6 +1526,8 @@ fn spawn_worker(
                 && let Ok(mut s) = shared.lock()
             {
                 s.error = Some(e);
+                drop(s);
+                crate::wake();
             }
         })
         .map_err(es)?;
@@ -1290,11 +1577,22 @@ pub(crate) fn pro_audio_priority() {
 /// left-justified, so 24 valid bits in a 32-bit slot come out right too.
 #[cfg(windows)]
 fn encode(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
-    for (s, frame) in mono.iter().zip(out.chunks_exact_mut(ch * width)) {
-        let le = if float { s.to_le_bytes() } else { ((s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32).to_le_bytes() };
-        for slot in frame.chunks_exact_mut(width) {
-            slot.copy_from_slice(&le[4 - width..]);
+    #[inline(always)]
+    fn any(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
+        for (s, frame) in mono.iter().zip(out.chunks_exact_mut(ch * width)) {
+            let le = if float { s.to_le_bytes() } else { ((s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32).to_le_bytes() };
+            for slot in frame.chunks_exact_mut(width) {
+                slot.copy_from_slice(&le[4 - width..]);
+            }
         }
+    }
+    // The same loop, compiled for the formats cables take.
+    match (ch, width, float) {
+        (2, 4, true) => any(mono, 2, 4, true, out),
+        (2, 4, false) => any(mono, 2, 4, false, out),
+        (2, 3, false) => any(mono, 2, 3, false, out),
+        (2, 2, false) => any(mono, 2, 2, false, out),
+        _ => any(mono, ch, width, float, out),
     }
 }
 
@@ -1374,38 +1672,66 @@ fn open_output_exclusive(
 }
 
 /// The echo source for EVERYTHING: what every app plays except this one (Windows' per-app
-/// loopback with this process excluded), as 48 kHz mono.
+/// loopback with this process excluded), as 48 kHz mono. The processing thread reads it each
+/// time the mic wakes it, so it needs no thread or wake-ups of its own.
 #[cfg(windows)]
-fn open_echo_everything(shared: Arc<Mutex<Shared>>) -> Result<(Worker, ringbuf::HeapCons<f32>, u32), String> {
-    use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
-    let (mut prod, cons) = HeapRb::<f32>::new(SR as usize).split();
-    let worker = spawn_worker("micclean echo source", shared, move |stop, ready| {
-        // false: every process except this one and the ones it started.
-        let mut client = AudioClient::new_application_loopback_client(std::process::id(), false).map_err(wasapi_err)?;
+struct Loopback {
+    client: wasapi::AudioClient,
+    capture: wasapi::AudioCaptureClient,
+    bytes: Vec<u8>,
+}
+
+// SAFETY: WASAPI's clients work from any thread (cpal hands its own to its stream threads the
+// same way), and only the thread that owns this one uses them.
+#[cfg(windows)]
+unsafe impl Send for Loopback {}
+
+#[cfg(windows)]
+impl Loopback {
+    /// Opened on a thread of its own, so Windows taking its time can't hold up the window.
+    fn open(pid: u32, that_app: bool) -> Result<Self, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            // Keeps COM up for good, also when this thread is gone: WASAPI's own code would be
+            // unloaded under the client with the last thread that used it.
+            // SAFETY: takes nothing; never given back.
+            let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+            let _ = tx.send(Self::start(pid, that_app).map_err(wasapi_err));
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| Err("it didn't start".into()))
+    }
+
+    /// `that_app`: only what `pid` plays (tests), instead of everything else.
+    fn start(pid: u32, that_app: bool) -> Result<Self, wasapi::WasapiError> {
+        use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+        let mut client = AudioClient::new_application_loopback_client(pid, that_app)?;
         let fmt = WaveFormat::new(32, 32, &SampleType::Float, SR as usize, 1, None);
-        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
-        client.initialize_client(&fmt, &Direction::Capture, &mode).map_err(wasapi_err)?;
-        let event = client.set_get_eventhandle().map_err(wasapi_err)?;
-        let capture = client.get_audiocaptureclient().map_err(wasapi_err)?;
-        client.start_stream().map_err(wasapi_err)?;
-        let _ = ready.send(Ok(()));
-        let (mut bytes, mut mono) = (vec![0u8; SR as usize * 4], vec![0.0f32; SR as usize]);
-        while !stop.load(Relaxed) {
-            if event.wait_for_event(100).is_err() {
-                continue; // nothing playing; the echo canceller fills in silence itself
+        // Windows keeps a second of it, however late the processing thread is.
+        let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 10_000_000 };
+        client.initialize_client(&fmt, &Direction::Capture, &mode)?;
+        let capture = client.get_audiocaptureclient()?;
+        client.start_stream()?;
+        Ok(Self { client, capture, bytes: vec![0; SR as usize * 4] })
+    }
+
+    /// Moves what was played since the last call into `ring`. Nothing, while nothing plays.
+    fn pull(&mut self, ring: &mut ringbuf::HeapProd<f32>) -> Result<(), String> {
+        while let Some(n) = self.capture.get_next_packet_size().map_err(wasapi_err)?.filter(|&n| n > 0) {
+            let n = (n as usize * 4).min(self.bytes.len());
+            let (got, info) = self.capture.read_from_device(&mut self.bytes[..n]).map_err(wasapi_err)?;
+            let bytes = &mut self.bytes[..got as usize * 4];
+            if info.flags.silent {
+                bytes.fill(0);
             }
-            while let Some(n) = capture.get_next_packet_size().map_err(wasapi_err)?.filter(|&n| n > 0) {
-                let n = (n as usize).min(mono.len());
-                let (got, info) = capture.read_from_device(&mut bytes[..n * 4]).map_err(wasapi_err)?;
-                let got = got as usize;
-                for (m, b) in mono[..got].iter_mut().zip(bytes.chunks_exact(4)) {
-                    *m = if info.flags.silent { 0.0 } else { f32::from_le_bytes([b[0], b[1], b[2], b[3]]) };
-                }
-                prod.push_slice(&mono[..got]);
-            }
+            ring.push_iter(bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)));
         }
-        let _ = client.stop_stream();
         Ok(())
-    })?;
-    Ok((worker, cons, SR as u32))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        let _ = self.client.stop_stream();
+    }
 }

@@ -18,12 +18,13 @@ mod shot;
 mod ui;
 mod update;
 
-use audio::{Devices, Engine, Shared};
+use audio::{Devices, Engine, Shared, Stats};
 use dsp::{Band, BandKind, Denoiser, Fx, FxKind, FxMeter, Kind, Listen, Meters, NoiseProfile, Params, Profiles, SPEC_BINS, SPEC_LO, SPEC_SPAN};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Stroke, ViewportCommand};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
@@ -35,11 +36,28 @@ use ui::icon;
 /// session number (the user id on a Mac), so each signed-in user has their own.
 const INSTANCE_PORT: u16 = 47391;
 const RECORD_SECS: usize = 10;
-/// A raw mic peak this close to full scale (-0.3 dBFS) is clipping before MicClean.
-const CLIP_LEVEL: f32 = 0.966;
 /// Set when a second launch or the tray asks for the window.
 static SHOW: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+/// Runs logic() soon, from any thread: with the window hidden it sleeps up to a second. Never
+/// request_repaint for this, which runs it twice.
+pub fn wake() {
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint_after_for(Duration::from_millis(1), egui::ViewportId::ROOT);
+    }
+}
+
+/// A thread that calls `f` when it's unparked, at most once per `every`; the last unpark always
+/// gets its call. So the audio thread can wake the GUI without touching its locks.
+fn relay(every: Duration, f: impl Fn() + Send + 'static) -> Option<std::thread::Thread> {
+    let run = move || loop {
+        std::thread::park();
+        f();
+        std::thread::sleep(every);
+    };
+    std::thread::Builder::new().name("micclean gate watch".into()).spawn(run).ok().map(|h| h.thread().clone())
+}
 
 fn main() -> eframe::Result {
     // Velopack's installer and updater run this exe for their hooks: answered, then it exits.
@@ -85,9 +103,7 @@ fn main() -> eframe::Result {
         std::thread::spawn(move || {
             for _ in listener.incoming().flatten() {
                 SHOW.store(true, Ordering::Relaxed);
-                if let Some(ctx) = CTX.get() {
-                    ctx.request_repaint();
-                }
+                wake();
             }
         });
     }
@@ -484,19 +500,6 @@ enum Fix {
     EchoEverything,
 }
 
-/// Levels while you talk, averaged over about a second, for the Home verdicts and banners.
-#[derive(Default)]
-struct Stats {
-    /// Last meters frame counted, and how many talking frames so far.
-    frame: u64,
-    voiced: u32,
-    /// Typical peak before MicClean's input gain, and at the output (dBFS).
-    raw_peak: f32,
-    out_peak: f32,
-    /// Share of talking frames the limiter worked on.
-    lim_busy: f32,
-}
-
 /// What you listen on: the system's default playback device, unless that's the cable. (On
 /// Windows only VB-Cable's CABLE ends: Voicemeeter's "VB-Audio" outputs are real listening.)
 fn listen_device(outputs: &[String]) -> Option<String> {
@@ -664,6 +667,8 @@ struct App {
     last_frames: u64,
     last_beat: Instant,
     next_check: Instant,
+    /// When to save again while nothing is drawn.
+    next_save: Instant,
     needs_restart: bool,
     noise_name: String,
     pending_noise_name: String,
@@ -671,6 +676,12 @@ struct App {
     record_progress: Option<f32>,
     playback: Option<(cpal::Stream, Instant)>,
     tray: Option<TrayIcon>,
+    /// The tray's icon with its dot off and on.
+    tray_icons: [Option<tray_icon::Icon>; 2],
+    /// When the dot may change again.
+    next_dot: Instant,
+    tray_events: Receiver<TrayIconEvent>,
+    menu_events: Receiver<MenuEvent>,
     tray_open: bool,
     show_id: MenuId,
     quit_id: MenuId,
@@ -702,12 +713,10 @@ struct App {
     hide_in: u8,
     /// The window is hidden in the tray, so an update starts the new copy there too.
     hidden: bool,
+    /// Last logic() pass, for the falling peak holds.
+    last_tick: Instant,
     /// Last time you were talking, so an automatic update waits for a pause.
     last_voice: Instant,
-    /// When the mic clipped before MicClean in the last 10 s; 3 of them show a warning until
-    /// `clipping_until`.
-    clips: Vec<Instant>,
-    clipping_until: Option<Instant>,
     /// Settings' Reset asks once more; then Undo has the settings from before.
     reset_armed: bool,
     reset_undo: Option<Params>,
@@ -834,6 +843,7 @@ impl App {
         let shared = Shared {
             params: saved.params.clone(),
             profiles: saved.profiles.clone(),
+            gate_moved: relay(Duration::from_millis(250), wake),
             ..Default::default()
         };
 
@@ -842,19 +852,28 @@ impl App {
         let menu = Menu::new();
         let _ = menu.append(&show);
         let _ = menu.append(&quit);
+        // Tray clicks wake the GUI. The press too, not just the release logic() acts on: with the
+        // window hidden a wake-up takes eframe 100 ms, and this gives it a head start.
+        let (tx, tray_events) = std::sync::mpsc::channel();
+        TrayIconEvent::set_event_handler(Some(move |e| {
+            if matches!(e, TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }) {
+                let _ = tx.send(e);
+                wake();
+            }
+        }));
+        let (tx, menu_events) = std::sync::mpsc::channel();
+        MenuEvent::set_event_handler(Some(move |e| {
+            let _ = tx.send(e);
+            wake();
+        }));
+        let tray_icons = [false, true].map(|on| tray_icon::Icon::from_rgba(icon_rgba(on), ICON, ICON).ok());
         // No tray (e.g. no shell running) just means closing the window quits.
-        let tray = match tray_icon::Icon::from_rgba(icon_rgba(false), ICON, ICON)
-            .map_err(|e| e.to_string())
-            .and_then(|icon| if cfg!(test) { Err("not in tests".into()) } else { Ok(icon) })
-            .and_then(|icon| {
-                TrayIconBuilder::new()
-                    .with_icon(icon)
-                    .with_tooltip(APP_NAME)
-                    .with_menu(Box::new(menu))
-                    .with_menu_on_left_click(false)
-                    .build()
-                    .map_err(|e| e.to_string())
-            }) {
+        let mut tray = TrayIconBuilder::new().with_tooltip(APP_NAME).with_menu(Box::new(menu)).with_menu_on_left_click(false);
+        if let Some(icon) = &tray_icons[0] {
+            tray = tray.with_icon(icon.clone());
+        }
+        // Tests make no tray icon.
+        let tray = match if cfg!(test) { Err("not in tests".into()) } else { tray.build().map_err(|e| e.to_string()) } {
             Ok(t) => Some(t),
             Err(e) => {
                 logfile::line(&format!("Tray icon unavailable: {e}"));
@@ -882,6 +901,7 @@ impl App {
             last_frames: 0,
             last_beat: now,
             next_check: now,
+            next_save: now,
             needs_restart: false,
             noise_name: String::new(),
             pending_noise_name: String::new(),
@@ -889,6 +909,10 @@ impl App {
             record_progress: None,
             playback: None,
             tray,
+            tray_icons,
+            next_dot: now,
+            tray_events,
+            menu_events,
             tray_open: false,
             show_id: show.id().clone(),
             quit_id: quit.id().clone(),
@@ -911,9 +935,8 @@ impl App {
             pitch_hist: graphs::History::new((f32::NAN, false), 33), // 6 s
             hide_in: 0,
             hidden: false,
+            last_tick: now,
             last_voice: now,
-            clips: Vec::new(),
-            clipping_until: None,
             reset_armed: false,
             reset_undo: None,
             backup_msg: String::new(),
@@ -1040,7 +1063,7 @@ impl App {
         self.engine = None; // stop old streams before opening the devices again
         self.plugins.resend = true; // the new chain starts without them
         self.engine_devices = self.saved.devices.clone();
-        self.stats = Stats::default();
+        self.shared.lock().unwrap().stats = Stats::default();
         self.last_beat = Instant::now();
         self.needs_restart = false;
         if cfg!(test) {
@@ -1164,7 +1187,8 @@ impl App {
         }
     }
 
-    fn sync(&mut self) {
+    /// `fall`: how far the peak holds drop since the last pass (dB).
+    fn sync(&mut self, fall: f32) {
         let mut sh = self.shared.lock().unwrap();
         let mut want = self.saved.params.clone();
         want.bypass |= self.bypass_hold;
@@ -1235,20 +1259,7 @@ impl App {
         self.record_progress = sh.record_progress;
         let peaks = std::mem::take(&mut sh.channel_peak);
         for (h, p) in self.chan_hold.iter_mut().zip(peaks) {
-            *h = (20.0 * p.max(1e-6).log10()).max(*h - 0.5);
-        }
-        // Clipping before MicClean: the mic channel (or all of them, mixed) hit full scale.
-        let raw = match self.saved.devices.input_channel {
-            Some(c) => peaks.get(c as usize).copied().unwrap_or(0.0),
-            None => peaks.iter().fold(0.0f32, |m, &p| m.max(p)),
-        };
-        let now = Instant::now();
-        self.clips.retain(|t| now - *t < Duration::from_secs(10));
-        if raw >= CLIP_LEVEL && self.engine.is_some() {
-            self.clips.push(now);
-            if self.clips.len() >= 3 {
-                self.clipping_until = Some(now + Duration::from_secs(30));
-            }
+            *h = (20.0 * p.max(1e-6).log10()).max(*h - fall);
         }
         if let Some(e) = sh.error.take() {
             self.status = format!("Audio error: {e} (reconnecting)");
@@ -1257,6 +1268,7 @@ impl App {
         if sh.glitches != self.glitches.0 {
             self.glitches = (sh.glitches, sh.glitch_dev.clone());
         }
+        self.stats = sh.stats;
         self.meters = sh.meters.clone();
     }
 
@@ -1347,31 +1359,14 @@ impl App {
         }
     }
 
-    /// Falling peak holds for the meters, and your levels while talking for Home's verdict and
-    /// the problem banners.
-    fn watch(&mut self) {
+    /// Falling peak holds for the meters.
+    fn watch(&mut self, fall: f32) {
         let m = &self.meters;
         let running = self.running();
         let (raw, out) = if running { (m.in_db - self.saved.params.input_gain_db, m.out_db) } else { (-120.0, -120.0) };
-        self.raw_hold = raw.max(self.raw_hold - 0.5);
-        self.out_hold = out.max(self.out_hold - 0.5);
-        // By the voice detector, not the gate: a mic too quiet to open the gate is exactly the
-        // one the "very quiet" banner is for.
-        let talking = running && m.vad >= 0.5 && !self.saved.params.bypass;
-        if running && m.vad >= 0.5 && m.gate_level_db > self.saved.params.gate_threshold_db {
-            self.last_voice = Instant::now();
-        }
-        let (new, lim) = (m.frames != self.stats.frame, m.lim_db > 0.5);
-        let s = &mut self.stats;
-        s.frame = m.frames;
-        if new && talking {
-            // A plain average over the first second, then a moving one over about a second.
-            let k = 1.0 / (s.voiced.min(99) + 1) as f32;
-            s.voiced += 1;
-            s.raw_peak += (raw - s.raw_peak) * k;
-            s.out_peak += (out - s.out_peak) * k;
-            s.lim_busy += (lim as u8 as f32 - s.lim_busy) * k;
-        }
+        self.raw_hold = raw.max(self.raw_hold - fall);
+        self.out_hold = out.max(self.out_hold - fall);
+        self.last_voice = self.stats.last_voice.map_or(self.last_voice, |t| t.max(self.last_voice));
     }
 
     /// The most pressing thing to fix, if any: id (for dismissing), title, detail, button.
@@ -1408,7 +1403,7 @@ impl App {
             let desc = "Tacet would hear its own output and loop it back. Pick your real mic in Setup.".into();
             return Some(("mic_cable", format!("Your mic is set to {}", os::cable::NAME), desc, Some(Fix::Setup)));
         }
-        if self.clipping_until.is_some_and(|t| Instant::now() < t) && open("clipping") {
+        if s.clipping.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) && open("clipping") {
             let desc = format!("It distorts before Tacet gets it, and nothing after can undo that. Turn down the gain knob on your mic or audio interface, or the mic level in {}.", os::SOUND_SETTINGS);
             return Some(("clipping", "Your mic is clipping".into(), desc, Some(Fix::SoundSettings)));
         }
@@ -1495,7 +1490,7 @@ impl App {
             Some(Fix::Quieter) => {
                 let g = &mut self.saved.params.output_gain_db;
                 *g = (*g - 3.0).max(-20.0);
-                self.stats = Stats::default(); // measure again at the new level
+                self.shared.lock().unwrap().stats = Stats::default(); // measure again at the new level
             }
             Some(Fix::EchoEverything) => self.saved.devices.echo_ref = Some(audio::EVERYTHING.into()),
             None => {}
@@ -1574,17 +1569,29 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let gap = now.duration_since(std::mem::replace(&mut self.last_tick, now));
+        let fall = 15.0 * gap.as_secs_f32();
         self.plugin_tick();
         self.deep_tick();
-        self.sync();
+        self.sync(fall);
         self.viz = false; // set again by ui() if the window still draws
         self.watchdog();
-        let now = Instant::now();
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // Auto level moves slowly: the graph's points since the last pass (one a second while
+        // hidden) get the gain it has now. The pitch would be wrong, so it starts over.
+        for k in 1..(gap.as_millis() / 100).min(300) as u32 {
+            self.agc_hist.push(self.meters.agc_db, now - gap + Duration::from_millis(100) * k);
+        }
         self.agc_hist.push(self.meters.agc_db, now);
-        self.pitch_hist.push((self.meters.pitch_hz.unwrap_or(f32::NAN), self.meters.gate_open), now);
+        if self.hidden || minimized {
+            self.pitch_hist = graphs::History::new((f32::NAN, false), 33);
+        } else {
+            self.pitch_hist.push((self.meters.pitch_hz.unwrap_or(f32::NAN), self.meters.gate_open), now);
+        }
         self.smart_step();
-        self.watch();
+        self.watch(fall);
         if self.installed && !self.saved.update_check_off && now >= self.next_update_check {
             self.next_update_check = now + Duration::from_secs(24 * 3600);
             self.updater.check();
@@ -1634,7 +1641,7 @@ impl eframe::App for App {
             }
         }
         let mut show = SHOW.swap(false, Ordering::Relaxed);
-        while let Ok(e) = TrayIconEvent::receiver().try_recv() {
+        while let Ok(e) = self.tray_events.try_recv() {
             match e {
                 TrayIconEvent::DoubleClick { .. } => {
                     show = true;
@@ -1684,7 +1691,7 @@ impl eframe::App for App {
                 _ => {}
             }
         }
-        while let Ok(e) = MenuEvent::receiver().try_recv() {
+        while let Ok(e) = self.menu_events.try_recv() {
             if e.id == self.show_id {
                 show = true;
             } else if e.id == self.quit_id {
@@ -1707,22 +1714,48 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
-        // Tray dot: green while the gate lets you through to Discord.
-        if let Some(tray) = &self.tray
-            && self.meters.gate_open != self.tray_open
-        {
-            self.tray_open = self.meters.gate_open;
-            if let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba(self.tray_open), ICON, ICON) {
-                let _ = tray.set_icon(Some(icon));
-            }
+        // Tray dot: green while the gate lets you through to Discord. At most five changes a
+        // second: each one is a call into Explorer.
+        let dot_late = self.tray.is_some() && self.meters.gate_open != self.tray_open;
+        if let Some(tray) = self.tray.as_ref().filter(|_| dot_late && now >= self.next_dot) {
+            (self.tray_open, self.next_dot) = (self.meters.gate_open, now + Duration::from_millis(200));
+            let _ = tray.set_icon(self.tray_icons[self.tray_open as usize].clone());
         }
         if self.playback.as_ref().is_some_and(|(_, end)| Instant::now() >= *end) {
             self.stop_playback();
         }
-        if self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        let unseen = self.hidden || minimized;
+        if unseen {
             self.plugins.hide_all_docked_except(None);
+            // eframe saves every 30 s, but only when it draws.
+            if now >= self.next_save
+                && let Some(storage) = frame.storage_mut()
+            {
+                self.next_save = now + Duration::from_secs(30);
+                self.save(storage);
+                storage.flush();
+            }
         }
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // Something on screen or under way: 30 a second (eframe makes that 10 with no window up).
+        // Otherwise a housekeeping pass a second, and the watchdog's on time; the tray, audio
+        // errors, plugins, the updater, the gate and a second launch wake() it in between.
+        let live = !unseen
+            || self.hide_in > 0
+            || self.tray_popup_open
+            || self.calib.is_some()
+            || self.record_progress.is_some()
+            || self.meters.learning.is_some()
+            || self.playback.is_some()
+            || self.rendering.is_some()
+            || self.deep_load.is_some()
+            || self.search.is_some()
+            || self.plugins.settling()
+            || self.meters.gate_open != self.tray_open && self.tray.is_some();
+        ctx.request_repaint_after(match self.next_check.saturating_duration_since(now) {
+            _ if live => Duration::from_millis(33),
+            check if !check.is_zero() => check.min(Duration::from_secs(1)),
+            _ => Duration::from_secs(1),
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1734,7 +1767,7 @@ impl eframe::App for App {
             self.select_tab(Tab::Settings);
         }
 
-        self.viz = true;
+        self.viz = !self.hidden;
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_ui_time).as_secs_f32();
         self.last_ui_time = now;
@@ -1977,6 +2010,18 @@ impl App {
             .with_visible(self.tray_popup_open)
             .with_inner_size([TRAY_POPUP_W, TRAY_POPUP_H])
             .with_position(self.tray_popup_anchor);
+        // Told once that it's hidden, or eframe would keep painting for its sake while the main
+        // window is hidden or minimised (vendor/egui-winit).
+        if ctx.cumulative_frame_nr() < 2 {
+            ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(false));
+        }
+        // Closed and set up, it only has to exist: an immediate one is cleared and swapped with
+        // each frame of the main window. When that goes to the tray it's immediate again, so that
+        // a click there draws it at once.
+        if !self.tray_popup_open && !self.hidden && self.tray_popup_dark == Some(ctx.theme() == egui::Theme::Dark) {
+            ctx.show_viewport_deferred(id, builder, |_, _| {});
+            return;
+        }
 
         let (mut open_main, mut quit_app, mut start_close) = (false, false, false);
         let mut loud_delta: f32 = 0.0;
@@ -5146,6 +5191,33 @@ mod tests {
         }
         fn remove_string(&mut self, _: &str) {}
         fn flush(&mut self) {}
+    }
+
+    /// The gate can flip a hundred times a second; the GUI hears of it a few times, and always
+    /// of the last one.
+    #[test]
+    fn the_gate_wakes_the_gui_a_few_times_a_second_and_never_misses_the_last_change() {
+        use std::sync::atomic::AtomicU32;
+        let (gate, seen, calls) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (g, s, c) = (gate.clone(), seen.clone(), calls.clone());
+        let t = relay(Duration::from_millis(100), move || {
+            s.store(g.load(Ordering::SeqCst), Ordering::SeqCst);
+            c.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        let start = Instant::now();
+        for i in 1..=30 {
+            gate.store(i, Ordering::SeqCst);
+            t.unpark();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while seen.load(Ordering::SeqCst) != 30 && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 30);
+        // By the clock: a busy machine stretches the loop above.
+        let (n, most) = (calls.load(Ordering::SeqCst), start.elapsed().as_millis() as u32 / 100 + 1);
+        assert!((2..=most).contains(&n), "{n} calls for 30 changes, at most {most}");
     }
 
     #[test]

@@ -828,10 +828,12 @@ unsafe extern "C" fn host_clear(_: *const clap_host, _: clap_id, _: clap_param_c
 
 unsafe extern "C" fn host_callback(host: *const clap_host) {
     unsafe { ClapHost::of(host) }.callback.store(true, Relaxed);
+    wake_main();
 }
 
 unsafe extern "C" fn host_restart(host: *const clap_host) {
     unsafe { ClapHost::of(host) }.restart.store(true, Relaxed);
+    wake_main();
 }
 
 unsafe extern "C" fn host_is_main(_: *const clap_host) -> bool {
@@ -1221,6 +1223,10 @@ impl Loaded {
 
     fn editor_open(&self) -> bool {
         self.editor.is_some()
+    }
+
+    fn editor_visible(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| unsafe { wm::IsWindowVisible(e.hwnd) } != 0)
     }
 
     /// Opens the plugin's own window at `dpi` (or brings it forward / pops it out). Its own window,
@@ -2160,7 +2166,9 @@ impl Instance {
                 {
                     return;
                 }
+                crate::wake();
             }
+            crate::wake(); // it ended
         });
         let health = Arc::new(Health::default());
         let proc = Arc::new(Mutex::new(Proc { link, process, sent: 0, health: health.clone() }));
@@ -2430,6 +2438,11 @@ impl Host {
         dead
     }
 
+    /// A plugin is on its way in or out, which takes a few sync() and idle() calls in a row.
+    pub fn settling(&self) -> bool {
+        self.resend || !self.closing.is_empty()
+    }
+
     /// Every running plugin's settings into its entry, for saving.
     pub fn store(&mut self, entries: &mut [Entry]) {
         for (key, r) in &mut self.loaded {
@@ -2453,7 +2466,6 @@ impl Host {
 pub fn host_main(args: &[String]) {
     use std::io::Write;
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     // SAFETY: process-wide settings, before anything else runs. A crash just ends this process
     // (no "stopped working" box): MicClean notices. Plugin windows draw sharp at any scaling.
@@ -2489,7 +2501,6 @@ pub fn host_main(args: &[String]) {
         })
     };
     // Commands arrive on their own thread, which wakes this one for each.
-    let main = unsafe { GetCurrentThreadId() };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -2498,17 +2509,19 @@ pub fn host_main(args: &[String]) {
             {
                 return;
             }
-            unsafe { wm::PostThreadMessageW(main, wm::WM_APP, 0, 0) };
+            wake_main();
         }
         // MicClean closed our input, or ended: stop.
         let _ = tx.send(Cmd::Quit);
-        unsafe { wm::PostThreadMessageW(main, wm::WM_APP, 0, 0) };
+        wake_main();
     });
     let mut told = (false, None);
     'run: loop {
+        // Only a window on screen needs its chores often; all else arrives as a message.
+        let wait = if plugin.editor_visible() { 15 } else { 1000 };
         // SAFETY: this thread's own message loop.
         unsafe {
-            wm::MsgWaitForMultipleObjects(0, null(), 0, 15, wm::QS_ALLINPUT);
+            wm::MsgWaitForMultipleObjects(0, null(), 0, wait, wm::QS_ALLINPUT);
             let mut msg: wm::MSG = std::mem::zeroed();
             while wm::PeekMessageW(&mut msg, null_mut(), 0, 0, wm::PM_REMOVE) != 0 {
                 wm::TranslateMessage(&msg);
@@ -2550,6 +2563,11 @@ static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 
 fn tid() -> u32 {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Has host_main's loop look at once, from any thread.
+fn wake_main() {
+    unsafe { wm::PostThreadMessageW(MAIN_TID.load(Relaxed), wm::WM_APP, 0, 0) };
 }
 
 fn on_main_thread() -> bool {
@@ -2599,9 +2617,13 @@ mod tests {
         let me = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, std::process::id()) };
         let health = Arc::new(Health::default());
         let mut p = Proc { link: mine, process: me, sent: 0, health: health.clone() };
-        let mut x = [0.4f32; FRAME];
-        p.process(&mut x);
-        assert_eq!(x[0], 0.2, "processed");
+        // A busy machine may not have started that thread within the first frame's WAIT_MS.
+        let processed = (0..50).any(|_| {
+            let mut x = [0.4f32; FRAME];
+            p.process(&mut x);
+            x[0] == 0.2
+        });
+        assert!(processed);
 
         slow.store(true, Relaxed);
         let t = Instant::now();

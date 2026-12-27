@@ -135,6 +135,9 @@ mod none {
         pub fn idle(&mut self) -> Vec<(u32, String)> {
             Vec::new()
         }
+        pub fn settling(&self) -> bool {
+            false
+        }
         pub fn store(&mut self, _: &mut [Entry]) {}
         pub fn shutdown(&mut self) {}
     }

@@ -107,12 +107,7 @@ pub fn meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, mark: 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
     let frac = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     ui.painter().rect_filled(rect, 3.0, pal.control);
-    let target = frac(value);
-    let f = if ui::reduced_motion() {
-        target
-    } else {
-        ui.ctx().animate_value_with_time(resp.id.with("m"), target, 0.25)
-    };
+    let f = ui::eased(ui, resp.id.with("m"), frac(value), 0.25);
     if f > 0.005 {
         ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())), 3.0, color);
     }
