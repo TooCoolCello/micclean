@@ -47,12 +47,12 @@ fn lufs(mean_sq: f32) -> f32 {
     -0.691 + 10.0 * mean_sq.log10()
 }
 
-/// Loudness is of the last 3 s ("short-term"). When the last quarter second is over 6 dB from the
+/// Loudness is of the last 3 s ("short-term"). When the last 0.15 s is over 8 dB from the
 /// rest, you moved or a new phrase began: it goes by that alone and starts over, so it's steady in
 /// a phrase and still quick between them.
 const SHORT_TERM: usize = 300;
-const JUMP: usize = 25;
-const JUMP_RATIO: f32 = 4.0;
+const JUMP: usize = 15;
+const JUMP_RATIO: f32 = 6.31;
 /// Over the target by this much in the last three frames, it comes down this many times faster.
 const CATCH_DB: f32 = 6.0;
 const CATCH_FASTER: f32 = 5.0;
