@@ -1128,6 +1128,10 @@ impl<'a> Knob<'a> {
         let col_w = self.size.col_width();
         let enabled = ui.is_enabled();
 
+        // A column doesn't wrap by itself: it would run out of the bay.
+        if ui.layout().main_wrap() && ui.available_size_before_wrap().x < col_w {
+            ui.end_row();
+        }
         ui.vertical(|ui| {
             ui.set_width(col_w);
             ui.spacing_mut().item_spacing.y = 5.0;

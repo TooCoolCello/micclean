@@ -574,9 +574,14 @@ impl Node {
             Node::Gate => {
                 (p.gate_threshold_db, p.gate_hysteresis_db, p.vad_threshold) = (d.gate_threshold_db, d.gate_hysteresis_db, d.vad_threshold);
                 (p.gate_hold_ms, p.gate_attack_ms, p.gate_release_ms) = (d.gate_hold_ms, d.gate_attack_ms, d.gate_release_ms);
-                p.gate_floor_db = d.gate_floor_db;
+                (p.gate_mode, p.gate_floor_db, p.gate_ratio, p.gate_knee_db) = (d.gate_mode, d.gate_floor_db, d.gate_ratio, d.gate_knee_db);
+                (p.gate_lookahead_ms, p.gate_sc_lo_hz, p.gate_sc_hi_hz) = (d.gate_lookahead_ms, d.gate_sc_lo_hz, d.gate_sc_hi_hz);
+                p.learn_match = d.learn_match;
             }
-            Node::Level => (p.agc_target_db, p.agc_max_gain_db) = (d.agc_target_db, d.agc_max_gain_db),
+            Node::Level => {
+                (p.agc_target_db, p.agc_tolerance_db, p.agc_loudness) = (d.agc_target_db, d.agc_tolerance_db, d.agc_loudness);
+                (p.agc_max_gain_db, p.agc_max_cut_db, p.agc_speed_db_s) = (d.agc_max_gain_db, d.agc_max_cut_db, d.agc_speed_db_s);
+            }
             Node::Fx(i) => {
                 // A plugin's settings are its own (in its window).
                 if let Some(s) = p.rack[i].as_mut().filter(|s| s.fx.kind() != FxKind::Plugin) {
@@ -3465,6 +3470,10 @@ impl App {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(RichText::new(&title).font(ui::semibold(20.0)).color(p.accent));
             ui.label(RichText::new(&readout).font(ui::semibold(13.0)).color(p.text));
+            // The buttons go below where they don't fit beside the title.
+            if !is_plugin && ui.available_size_before_wrap().x < 490.0 {
+                ui.end_row();
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Plugin pane: Pop out button only (no Tacet controls, no Suggest icon).

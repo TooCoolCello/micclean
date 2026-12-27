@@ -179,8 +179,9 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
             let state = match m.reason {
                 "singing" => "holding your note",
                 "voice" | "learned voice" => "voice",
-                _ if m.pitch_hz.is_some() => "pitched, not voice",
-                _ => "no pitch",
+                _ if m.pitch_hz.is_none() => "no pitch",
+                "not voice" | "learned noise" => "pitched, not voice",
+                _ => "pitched",
             };
             ui.label(RichText::new(state).small().color(if m.gate_open { pal.good } else { pal.text2 }));
         });

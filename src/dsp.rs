@@ -76,6 +76,8 @@ pub struct Meters {
     pub gate_level_db: f32,
     pub gate_gain_db: f32,
     pub agc_db: f32,
+    /// The level (or loudness) auto level judged your voice at, before its gain. None over pauses.
+    pub agc_voice_db: Option<f32>,
     pub vad: f32,
     pub pitch_hz: Option<f32>,
     pub gate_open: bool,
@@ -421,6 +423,7 @@ impl Chain {
         // Off keeps its gain for later: holding "hear it off" mustn't make it climb again from 0.
         self.agc.run(p, voice, x);
         self.meters.agc_db = if p.agc { self.agc.gain_db } else { 0.0 };
+        self.meters.agc_voice_db = self.agc.voice_db;
 
         self.rack(p, x, true);
         self.limit(x, p);
