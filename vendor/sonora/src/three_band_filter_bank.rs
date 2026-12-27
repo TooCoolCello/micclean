@@ -58,6 +58,7 @@ const DCT_MODULATION: [[f32; NUM_BANDS]; NUM_NON_ZERO_FILTERS] = [
 /// using and updating `state`.
 ///
 /// Direct port of C++ `FilterCore` in `three_band_filter_bank.cc`.
+#[inline(always)] // MicClean patch: see `analysis`
 fn filter_core(
     filter: &[f32; FILTER_SIZE],
     input: &[f32; SPLIT_BAND_SIZE],
@@ -152,6 +153,31 @@ impl ThreeBandFilterBank {
         input: &[f32; FULL_BAND_SIZE],
         output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
     ) {
+        // MicClean patch: the same code built with FMA and AVX2 where the CPU has them. Without
+        // the instruction every mul_add is a call into the C library. The result is the same to
+        // the bit.
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            fn fma(
+                bank: &mut ThreeBandFilterBank,
+                input: &[f32; FULL_BAND_SIZE],
+                output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+            ) {
+                bank.analysis_core(input, output);
+            }
+            // SAFETY: both features were just checked.
+            return unsafe { fma(self, input, output) };
+        }
+        self.analysis_core(input, output);
+    }
+
+    #[inline(always)]
+    fn analysis_core(
+        &mut self,
+        input: &[f32; FULL_BAND_SIZE],
+        output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+    ) {
         // Initialize output to zero.
         for band in output.iter_mut() {
             band.fill(0.0);
@@ -205,6 +231,29 @@ impl ThreeBandFilterBank {
 
     /// Merges 3 × 160-sample sub-bands into a 480-sample fullband frame.
     pub fn synthesis(
+        &mut self,
+        input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+        output: &mut [f32; FULL_BAND_SIZE],
+    ) {
+        // MicClean patch: as in `analysis`.
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            fn fma(
+                bank: &mut ThreeBandFilterBank,
+                input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+                output: &mut [f32; FULL_BAND_SIZE],
+            ) {
+                bank.synthesis_core(input, output);
+            }
+            // SAFETY: both features were just checked.
+            return unsafe { fma(self, input, output) };
+        }
+        self.synthesis_core(input, output);
+    }
+
+    #[inline(always)]
+    fn synthesis_core(
         &mut self,
         input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
         output: &mut [f32; FULL_BAND_SIZE],
