@@ -64,7 +64,7 @@ pub enum Denoiser {
     /// RNNoise: light on the CPU.
     #[default]
     RNNoise,
-    /// DeepFilterNet 3, its low-latency model: a cleaner voice in loud rooms for about 10% of
+    /// DeepFilterNet 3, its low-latency model: a cleaner voice in loud rooms for about 3% of
     /// one CPU core. Same 10 ms delay as RNNoise.
     DeepFilterNet,
 }

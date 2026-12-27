@@ -81,10 +81,8 @@ fn bench_stages() {
     });
     let deep = load_deep().unwrap();
     let mut d = deep.lock().unwrap();
-    let (mut inp, mut out) = (ndarray::Array2::zeros((1, FRAME)), ndarray::Array2::zeros((1, FRAME)));
     bench("deepfilternet", &mut |x| {
-        inp.iter_mut().zip(x.iter()).for_each(|(a, b)| *a = *b);
-        d.0.process(inp.view(), out.view_mut()).unwrap();
+        d.process(x.first_chunk().unwrap(), &[1.0; FRAME + 1], &mut wet);
     });
     let mut pitch = Pitch::default();
     bench("pitch", &mut |x| {
