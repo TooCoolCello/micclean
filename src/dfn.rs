@@ -17,9 +17,9 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use simd::*;
 use std::sync::Arc;
 
-mod simd;
+pub mod simd;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 const HOP: usize = 480;
 const BINS: usize = HOP + 1;
@@ -49,7 +49,7 @@ static ZERO: Row = [0.0; 64];
 
 /// Starts on a cache line.
 #[repr(C, align(64))]
-struct Al<T: ?Sized>(T);
+pub struct Al<T: ?Sized>(pub T);
 static FILE: &Al<[u8]> = &Al(*include_bytes!("../assets/dfn3.bin"));
 
 /// Hands out the file's tables in order.
@@ -243,7 +243,7 @@ impl State {
 
 /// The instruction sets the nets are built for.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Set {
+pub enum Set {
     #[cfg(target_arch = "x86_64")]
     Avx512,
     #[cfg(target_arch = "x86_64")]
@@ -255,7 +255,7 @@ enum Set {
 
 impl Set {
     /// What this CPU can run, best first.
-    fn all() -> Vec<Set> {
+    pub fn all() -> Vec<Set> {
         #[cfg(target_arch = "x86_64")]
         {
             let mut all = vec![Set::Plain];
@@ -283,8 +283,9 @@ pub struct Dfn {
     /// How much louder than it is the model hears the sound. It works best on a voice at about
     /// -10 dBFS; what comes out keeps the level of what went in. Can change any time.
     pub level: f32,
-    /// EXPERIMENT: 1 = the running means stand still.
-    pub hold: f32,
+    /// The running means stand still. They take a note that goes on for a room's hum after a second
+    /// and then the model takes it away. Can change any time.
+    pub hold: bool,
     /// `level` one frame ago, which the running means are at. 0 = no frame yet.
     heard: f32,
     net: Net,
@@ -335,7 +336,7 @@ impl Dfn {
         let net = Net::new();
         Dfn {
             skip: true,
-            hold: 0.0,
+            hold: false,
             level: 1.0,
             heard: 0.0,
             st: Box::new(State::new(&net)),
@@ -427,7 +428,7 @@ impl Dfn {
     /// running means.
     fn features(&mut self) {
         let st = &mut *self.st;
-        let mean = 1.0 - (1.0 - MEAN) * (1.0 - self.hold);
+        let mean = if self.hold { 1.0 } else { MEAN };
         if self.heard != self.level {
             // the means come along, so a new level is no news to the model
             let moved = if self.heard > 0.0 { self.level / self.heard } else { 1.0 };
@@ -635,7 +636,7 @@ fn mat<S: Simd, const H: usize, const O: usize>(x: &[f32], w: &Mat<H, O>) -> [S:
 
 /// The nearest whole number, up to 2^22: adding 1.5 * 2^23 leaves it in the low bits.
 #[inline(always)]
-fn nearest(v: f32) -> i32 {
+pub fn nearest(v: f32) -> i32 {
     (v + 12_582_912.0).to_bits() as i32 - 0x4B40_0000
 }
 
@@ -720,25 +721,36 @@ fn link<S: Simd, const F: usize>(s: &Link, x: &[Row; F], d: &[Row; F], y: &mut [
 }
 
 #[inline(always)]
-fn total<S: Simd>(v: S::V) -> f32 {
-    let mut a = [0.0; 16];
+pub fn total<S: Simd>(v: S::V) -> f32 {
+    let (mut a, mut n) = ([0.0; 16], S::N);
     S::store(v, &mut a);
-    a.iter().sum()
+    while n > 1 {
+        n /= 2;
+        for i in 0..n {
+            a[i] += a[i + n];
+        }
+    }
+    a[0]
 }
 
 /// Eigen's rational tanh, within 3e-7.
 #[inline(always)]
-fn tanh<S: Simd>(x: S::V) -> S::V {
+pub fn tanh<S: Simd>(x: S::V) -> S::V {
     let x = S::max(S::min(x, S::splat(7.905_331_6)), S::splat(-7.905_331_6));
     let q = S::mul(x, x);
-    let poly = |c: &[f32]| c[1..].iter().fold(S::splat(c[0]), |a, c| S::fma(a, q, S::splat(*c)));
-    let a = poly(&[-2.760_768_5e-16, 2.000_188e-13, -8.604_672e-11, 5.122_297e-8, 1.485_722_4e-5, 6.372_619_3e-4, 4.893_524_6e-3]);
-    let b = poly(&[1.198_258_4e-6, 1.185_347_1e-4, 2.268_434_6e-3, 4.893_525e-3]);
+    // loops, not fold: that would call a function for every step
+    let (mut a, mut b) = (S::splat(-2.760_768_5e-16), S::splat(1.198_258_4e-6));
+    for c in [2.000_188e-13, -8.604_672e-11, 5.122_297e-8, 1.485_722_4e-5, 6.372_619_3e-4, 4.893_524_6e-3] {
+        a = S::fma(a, q, S::splat(c));
+    }
+    for c in [1.185_347_1e-4, 2.268_434_6e-3, 4.893_525e-3] {
+        b = S::fma(b, q, S::splat(c));
+    }
     S::div(S::mul(x, a), b)
 }
 
 #[inline(always)]
-fn sigmoid<S: Simd>(x: S::V) -> S::V {
+pub fn sigmoid<S: Simd>(x: S::V) -> S::V {
     let half = S::splat(0.5);
     S::fma(tanh::<S>(S::mul(x, half)), half, half)
 }

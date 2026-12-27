@@ -29,7 +29,7 @@ use math::peak_db;
 use std::sync::Arc;
 
 pub const SR: f32 = 48_000.0;
-pub const FRAME: usize = 480; // 10 ms
+pub const FRAME: usize = 480; // samples, 10 ms
 pub const NB: usize = 16; // band count for the learned profiles and Smart setup
 
 /// Lower edge of analysis band `i` (log-spaced, 100 Hz..12 kHz; `i = NB` is the top edge).
@@ -76,6 +76,15 @@ pub struct Meters {
     pub spec_clean: Spec,
     /// How much noise removal took out of the last frame, smoothed.
     pub denoise_db: f32,
+    /// How much louder than it is the engine hears the voice.
+    pub denoise_level_db: f32,
+    /// Noise removal is keeping a held note. This and the two below only update while `Chain::viz` is
+    /// set and noise removal is on.
+    pub holding: bool,
+    /// How many dB it takes out of each display bin (0 = none), smoothed.
+    pub cut: Spec,
+    /// The room's noise as it has learned it.
+    pub room: Spec,
 
     /// Limiter gain reduction over the last frame.
     pub lim_db: f32,
@@ -226,6 +235,11 @@ impl Chain {
         self.agc.set(db);
     }
 
+    /// The same for how loud noise removal hears the voice.
+    pub fn set_noise_level(&mut self, db: f32) {
+        self.noise.set_level(db);
+    }
+
     fn learn_step(&mut self, f: &[f32; NB]) {
         if let Some(l) = &mut self.learner {
             l.add(f);
@@ -251,7 +265,7 @@ impl Chain {
             self.meters.bands_db = self.an_in.features();
         }
         let mut taken = [0.0; FRAME];
-        let vad = self.noise.run(p, self.class, x, &mut taken, &mut self.meters);
+        let vad = self.noise.run(p, self.class, self.viz, x, &mut taken, &mut self.meters);
 
         // Learned sounds are learned and told apart after noise removal: the room it takes out
         // is neither part of a sound nor mistaken for one.

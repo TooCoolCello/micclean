@@ -3,7 +3,7 @@ use super::eq::EqState;
 use super::math::rms_db;
 use super::*;
 use crate::dfn::Dfn;
-use nnnoiseless::DenoiseState;
+use crate::rnn::Rnn;
 use std::f32::consts::TAU;
 
 /// 16-bit or 32-bit float WAV, first channel, -1..1.
@@ -115,11 +115,13 @@ fn bench_stages() {
         println!("{name:<34} {:>8.2} us median {:>8.2} us p10 {:>8.4} % of a core", at(0.5), at(0.1), at(0.5) / 100.0);
     };
     let prof = Profiles::default();
-    let mut rnn = DenoiseState::new();
+    let mut rnn = Rnn::new();
     let mut wet = [0.0; FRAME];
     bench("rnnoise", &mut |x| {
-        x.iter_mut().for_each(|s| *s *= 32768.0);
-        rnn.process_frame(&mut wet, x);
+        rnn.process(x.first_chunk().unwrap(), |_, _, _| (), &mut wet);
+    });
+    bench("rnnoise, voice detector", &mut |x| {
+        rnn.voice(x.first_chunk().unwrap());
     });
     let mut d = Dfn::new();
     bench("deepfilternet", &mut |x| {
@@ -274,12 +276,11 @@ fn singing_needs_a_voiced_start() {
 #[test]
 fn rnnoise_latency_is_one_frame() {
     let x = tone(220.0, FRAME * 40, 0.3);
-    let mut rnn = DenoiseState::new();
+    let mut rnn = Rnn::new();
     let mut y = Vec::new();
-    for c in x.chunks(FRAME) {
-        let inp: Vec<f32> = c.iter().map(|s| s * 32768.0).collect();
+    for c in x.as_chunks().0 {
         let mut out = [0.0; FRAME];
-        rnn.process_frame(&mut out, &inp);
+        rnn.process(c, |_, _, _| (), &mut out);
         y.extend_from_slice(&out);
     }
     let corr = |lag: usize| (FRAME * 10..FRAME * 38).map(|i| x[i] * y[i + lag]).sum::<f32>();

@@ -27,11 +27,11 @@ pub fn show(ui: &mut egui::Ui, pr: &mut Params, cx: &mut Cx) {
                         .size(ui::KnobSize::Large)
                         .percent()
                         .show(ui);
-                    ui::Knob::new("Sing protect", &mut pr.sing_protect, 0.0, 1.0, 0.05, 0.3, "%")
+                    ui::Knob::new("Keep notes", &mut pr.denoise_guard, 0.0, 1.0, 0.05, 1.0, "%")
                         .size(ui::KnobSize::Medium)
                         .percent()
                         .show(ui)
-                        .on_hover_text("Back off noise removal on held sung notes if they sound thin");
+                        .on_hover_text("Keeps held sung notes when the engine takes them for noise");
                 });
             });
         });

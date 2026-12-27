@@ -13,6 +13,7 @@ mod logfile;
 mod os;
 mod panels;
 mod plugins;
+mod rnn;
 mod smart;
 #[cfg(test)]
 mod shot;
@@ -211,14 +212,14 @@ fn same_preset(preset: &Params, current: &Params) -> bool {
 /// so your EQ and gains carry into all three.
 fn starter_presets(current: &Params) -> Vec<Preset> {
     let talking = Params { bypass: false, ..current.clone() };
-    let mut singing = Params { sing_protect: 0.7, gate_hold_ms: 900.0, gate_hysteresis_db: 10.0, ..talking.clone() };
+    let mut singing = Params { gate_hold_ms: 900.0, gate_hysteresis_db: 10.0, ..talking.clone() };
     if let Some(c) = singing.comp_mut() {
         c.ratio = 2.0;
     }
     if let Some(t) = singing.deess_threshold_mut() {
         *t += 4.0;
     }
-    let gaming = Params { denoise_strength: 1.0, sing_protect: 0.1, gate_hold_ms: 250.0, vad_threshold: 0.6, ..talking.clone() };
+    let gaming = Params { denoise_strength: 1.0, gate_hold_ms: 250.0, vad_threshold: 0.6, ..talking.clone() };
     [("Talking", talking), ("Singing", singing), ("Gaming", gaming)]
         .into_iter()
         .map(|(name, params)| Preset { name: name.into(), params })
@@ -569,7 +570,12 @@ impl Node {
         match self {
             Node::Input => p.input_gain_db = d.input_gain_db,
             Node::Echo => {}
-            Node::Noise => (p.denoise_strength, p.sing_protect) = (d.denoise_strength, d.sing_protect),
+            Node::Noise => {
+                (p.denoise_strength, p.denoise_limit_db, p.denoise_bands) = (d.denoise_strength, d.denoise_limit_db, d.denoise_bands);
+                (p.denoise_guard, p.denoise_note_ms) = (d.denoise_guard, d.denoise_note_ms);
+                (p.denoise_smooth, p.denoise_strict) = (d.denoise_smooth, d.denoise_strict);
+                (p.denoise_auto_level, p.denoise_level_db) = (d.denoise_auto_level, d.denoise_level_db);
+            }
             Node::Gate => {
                 (p.gate_threshold_db, p.gate_hysteresis_db, p.vad_threshold) = (d.gate_threshold_db, d.gate_hysteresis_db, d.vad_threshold);
                 (p.gate_hold_ms, p.gate_attack_ms, p.gate_release_ms) = (d.gate_hold_ms, d.gate_attack_ms, d.gate_release_ms);

@@ -393,6 +393,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
         // ponytail: with Auto level off the meter reads 0, so it starts there; it climbs back
         // within a few seconds once turned on.
         chain.set_agc(sh.meters.agc_db);
+        if sh.meters.frames > 0 {
+            chain.set_noise_level(sh.meters.denoise_level_db);
+        }
         chain.scope = Some(sh.scope.clone());
         sh.new_profiles = Some(sh.profiles.clone());
     }
