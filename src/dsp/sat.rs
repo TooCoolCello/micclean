@@ -670,6 +670,9 @@ mod tests {
         assert!(third(at(1.0)) > -35.0, "harmonic {} dB", third(at(1.0)));
         assert!(third(Air { shimmer: 2.0, ..at(1.0) }) > third(at(1.0)) + 5.5);
         assert!(third(Air { shimmer: 0.0, ..at(1.0) }) < -70.0, "{}", third(Air { shimmer: 0.0, ..at(1.0) }));
+        // It moves along with the shelf.
+        let low = |freq_hz| harmonic(&air(&Air { freq_hz, ..at(1.0) }, None, &tones(&[(200.0, 0.2), (1500.0, 0.05)])).0, 1500.0, 3);
+        assert!(low(4000.0) > low(9000.0) + 26.0, "{} {}", low(4000.0), low(9000.0));
         // Amount 0 sends the sound as it was.
         assert!(air(&at(0.0), None, &x).0 == x);
     }
@@ -702,6 +705,27 @@ mod tests {
     }
 
     #[test]
+    fn meters_tell_the_truth() {
+        let (p, x) = (Warmth { amount: 1.0, tone_db: 3.0, ..Warmth::default() }, tones(&[(200.0, 0.178)]));
+        let meter = |p: &Warmth| {
+            let (mut st, mut m) = (WarmthState::default(), FxMeter::default());
+            through(&x, |_, x| st.run(p, None, x, &mut m));
+            m
+        };
+        let of = |y: Vec<f32>| rms_db(y.into_iter().skip(FRAME * 60));
+        let added = of(warmth(&p, Some(Part::Removed), &x)) - of(warmth(&p, None, &x));
+        assert!((meter(&p).level_db - added).abs() < 0.5, "{} dB of harmonics, really {added}", meter(&p).level_db);
+        // What the level matching gives back is what 0.13's settings lose.
+        let was = Warmth { tone_db: 0.0, ..p };
+        let lost = level(&x, 200.0) - level(&warmth(&was, None, &x), 200.0);
+        assert!(lost > 1.0 && (meter(&p).gain_db - lost).abs() < 0.2, "{} dB back, really {lost}", meter(&p).gain_db);
+        assert_eq!(meter(&was).gain_db, 0.0);
+        // Air: the S range against the whole sound.
+        let level_db = |s: f32| air(&Air::default(), None, &tones(&[(200.0, 0.1), (9000.0, s)])).1.level_db;
+        assert!((-7.0..-4.0).contains(&level_db(0.1)) && (-22.0..-17.0).contains(&level_db(0.01)), "{} {}", level_db(0.1), level_db(0.01));
+    }
+
+    #[test]
     fn listening_plays_the_detector_and_what_is_added() {
         let x = voice(2.0);
         let sums = |out: &[f32], removed: &[f32], late: usize| out.iter().zip(removed).skip(late).zip(&x).all(|((o, r), x)| (o + r - x).abs() < 1e-5);
@@ -710,7 +734,8 @@ mod tests {
             let (out, removed) = (warmth(&p, None, &x), warmth(&p, Some(Part::Removed), &x));
             assert!(sums(&out, &removed, if smooth { SMOOTH_DELAY } else { 0 }));
             assert!((-70.0..-30.0).contains(&rms_db(removed.into_iter())));
-            assert!(rms_db(warmth(&p, Some(Part::Detector), &voice(0.3)).into_iter()) < rms_db(voice(0.3).into_iter()) + 0.1);
+            let heard = warmth(&p, Some(Part::Detector), &tones(&[(200.0, 0.1), (8000.0, 0.1)]));
+            assert!((level(&heard, 200.0) + 20.0).abs() < 0.1 && level(&heard, 8000.0) < -50.0);
         }
         let a = Air::default();
         let (out, removed) = (air(&a, None, &x).0, air(&a, Some(Part::Removed), &x).0);

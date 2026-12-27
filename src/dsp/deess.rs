@@ -59,7 +59,7 @@ impl Default for DeessState {
 fn cut_shape(p: &Deess) -> Option<(BandKind, f32, f32)> {
     match p.mode {
         DeessMode::Shelf => Some((BandKind::HighShelf, p.lo_hz * 0.9, 0.707)),
-        // All of the cut in the middle, half of it at either end.
+        // All of the cut in the middle, about half of it at either end.
         DeessMode::Band => Some((BandKind::Bell, (p.lo_hz * p.hi_hz).sqrt(), (p.lo_hz * p.hi_hz).sqrt() / (p.hi_hz - p.lo_hz))),
         DeessMode::Wide => None,
     }
@@ -288,7 +288,7 @@ pub(super) mod checks {
         let end = x.len() - 48_000;
         let recovers = |what: String, run: &mut dyn FnMut(usize, &mut [f32])| {
             let y = through(&x, run);
-            assert!(y[52 * FRAME..].iter().all(|s| s.is_finite()), "{what} stays");
+            assert!(y[52 * FRAME..].iter().all(|s| s.abs() < 20.0), "{what} stays");
             let off = apart_db(&y[end..], &clean[end..]);
             assert!(off < -80.0, "{what} left it {off} dB apart");
         };
@@ -498,6 +498,41 @@ mod tests {
             cut(&|i, s| s * if i < 144_000 { 2.0 } else { 0.5 }) + 6.0,
         ];
         assert!(with.iter().all(|c| (c - bare).abs() < 1.0), "{bare} dB, with hum, DC, a thump, after loud: {with:?}");
+    }
+
+    #[test]
+    fn every_control_does_its_part() {
+        let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() < 0.5, "{what}: {a}, not {b}");
+        // A steady 8 kHz tone, its level as the detector reads it: with a quick attack its peaks.
+        let b = Deess { attack_ms: 0.1, release_ms: 500.0, range_db: 24.0, ratio: 2.0, threshold_db: -40.0, ..Deess::default() };
+        let tone = |hz, amp| (0..FRAME * 100).map(sine(hz, amp)).collect::<Vec<f32>>();
+        let cut = |p: &Deess, x: &[f32]| -run(p, None, x).1.change_db;
+        let x = tone(8000.0, 0.1);
+        let over = run(&b, None, &x).1.level_db - b.threshold_db;
+        assert!((18.0..20.0).contains(&over), "{over} dB over");
+        near(cut(&b, &x), over / 2.0, "ratio 2");
+        near(cut(&Deess { ratio: 4.0, ..b }, &x), over * 0.75, "ratio 4");
+        near(cut(&Deess { threshold_db: -30.0, ..b }, &x), over / 2.0 - 5.0, "10 dB less over");
+        near(cut(&Deess { range_db: 6.0, ..b }, &x), 6.0, "range");
+        // The range it listens to: a tone an octave outside it counts 12 dB less, 15 up there.
+        near(cut(&Deess { hi_hz: 6000.0, ..b }, &tone(12_000.0, 0.1)), over / 2.0 - 7.7, "an octave over hi_hz");
+        near(cut(&Deess { lo_hz: 10_000.0, ..b }, &tone(5000.0, 0.1)), over / 2.0 - 7.1, "an octave under lo_hz");
+        // Band: all of it in the middle of the range, half at its ends.
+        let band = Deess { mode: DeessMode::Band, lo_hz: 4000.0, hi_hz: 9000.0, ..b };
+        for (hz, db) in [(4000.0, -5.0), (6000.0, -10.0), (9000.0, -5.0)] {
+            assert!((deess_response_db(&band, 10.0, hz) - db).abs() < 1.2, "Band at {hz}: {}", deess_response_db(&band, 10.0, hz));
+        }
+        // How soon it cuts, and lets go: 10 ms into a burst, 50 ms after it.
+        let burst: Vec<f32> = x.iter().enumerate().map(|(i, s)| if (24_000..36_000).contains(&i) { *s } else { 0.0 }).collect();
+        let after = |p: &Deess, frames: usize| cut(p, &burst[..frames * FRAME]);
+        assert!(after(&Deess { attack_ms: 50.0, ..b }, 51) < after(&b, 51) - 3.0);
+        assert!(after(&Deess { release_ms: 10.0, ..b }, 80) < after(&b, 80) - 5.0);
+        // Judged against the voice, it's `relative_db` that sets how much.
+        let (r, v) = (Deess { relative: true, ..b }, voice(3.0));
+        let (at, up) = (run(&r, None, &v).1.thresh_db, run(&Deess { relative_db: r.relative_db + 6.0, ..r }, None, &v).1.thresh_db);
+        near(up - at, 6.0, "relative_db");
+        let voice_db = rms_db((0..48_000).map(sine(210.0, 0.15)));
+        assert!((at - voice_db - r.relative_db - S_UNDER_VOICE_DB).abs() < 1.5, "{at} dB for a voice of {voice_db}");
     }
 
     #[test]

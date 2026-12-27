@@ -1,7 +1,7 @@
 //! The harmonics Tone and Tame loud parts can add by themselves (their `Character`).
 
 use super::filter::Biquad;
-use super::math::{coef, fade_over};
+use super::math::{coef, fade_over, scrub};
 use super::params::Character;
 use super::FRAME;
 
@@ -46,9 +46,6 @@ impl ColorState {
         }
         let mut old = self.clone();
         self.now = c;
-        if old.now == Character::Clean {
-            (self.lows.z, self.dc.z) = ([0.0; 2], [0.0; 2]);
-        }
         fade_over(x, |x| old.frame(x), |x| self.frame(x));
     }
 
@@ -56,6 +53,7 @@ impl ColorState {
         if self.now == Character::Clean {
             return;
         }
+        scrub(x);
         let [all, low, square, cube] = recipe(self.now);
         let mut h = [0.0; FRAME];
         let h = &mut h[..x.len()];
