@@ -1986,6 +1986,20 @@ mod tests {
     }
 
     #[test]
+    fn a_spectral_band_holds_on_while_it_is_dragged() {
+        // A steady tone stays held down: its piece stays where it is.
+        let mut s = EqState::default();
+        let mut y = tone(3200.0, 0.3, 200);
+        for (i, y) in y.chunks_mut(FRAME).enumerate() {
+            let along = (i as f32 / 50.0 - 2.0).clamp(0.0, 1.0);
+            let b = Band { spectral: true, freq: 2700.0 * 1.4f32.powf(along), ..dynamic(-12.0, -60.0) };
+            s.run(&with(&[b]), None, y, &mut FxMeter::default());
+        }
+        let level: Vec<f32> = y.chunks(FRAME).skip(80).map(|y| 10.0 * (energy(y) / energy(&tone(3200.0, 0.3, 1))).log10()).collect();
+        assert!(level[0] < -9.0 && level.windows(2).all(|l| (l[1] - l[0]).abs() < 0.4), "{level:.1?}");
+    }
+
+    #[test]
     fn density_aims_better() {
         // A narrow ring in noise: denser pieces take more of it, and no more of what's beside it.
         let x = noise(0.3, 300);
@@ -2029,6 +2043,12 @@ mod tests {
             s.run(&Tone { scale: 1.0 + 0.001 * frame as f32, ..with(&all) }, None, &mut [0.0; FRAME], &mut FxMeter::default());
         }
         assert!(s.scale.iter().all(|s| *s > 1.05), "{:?}", s.scale);
+        // And the last change arrives at all of them.
+        let (p, x) = (with(&all), noise(0.1, 100));
+        let mut y = x.clone();
+        s.run(&p, None, &mut y, &mut FxMeter::default());
+        let off = y.iter().zip(run(&p, &x)).skip(80 * FRAME).fold(0.0f32, |m, (y, z)| m.max((y - z).abs()));
+        assert!(off < 1e-3, "{off}");
     }
 
     #[test]
@@ -2042,10 +2062,12 @@ mod tests {
             s.run(&flat, None, &mut y, &mut FxMeter::default());
             assert!(y[..100] == x[..100] && y[100] == 0.0 && y[101..] == x[101..]);
         }
-        // Bands stacked to 720 dB.
-        let bell = Band::new(BandKind::Bell, 1000.0, 1.0, 30.0);
-        s.run(&with(&[bell; BANDS]), None, &mut tone(1000.0, 0.1, 50), &mut FxMeter::default());
-        for (p, want) in [(with(&[bell]), 30.0), (flat, 0.0)] {
+        // Bands stacked to more than a number holds, then only the last of them.
+        let cut = Band::new(BandKind::LowCut, 1000.0, 40.0, 0.0);
+        s.run(&with(&[cut; BANDS]), None, &mut tone(1000.0, 0.1, 50), &mut FxMeter::default());
+        let mut last = flat;
+        last.bands[BANDS - 1] = Some(cut);
+        for (p, want) in [(last, band_response(&cut, &[1000.0])[0]), (flat, 0.0)] {
             let (x, mut y) = (tone(1000.0, 0.01, 100), tone(1000.0, 0.01, 100));
             s.run(&p, None, &mut y, &mut FxMeter::default());
             let got = gain_at(1000.0, &y[50 * FRAME..], &x[50 * FRAME..]);
@@ -2103,6 +2125,7 @@ mod tests {
             (moving, pieces),
             (pieces, moving),
             (pieces, Band { freq: 800.0, ..pieces }),
+            (pieces, Band { freq: 260.0, ..pieces }),
             (pieces, Band { density: 1.0, ..pieces }),
         ];
         // At its peak when the change comes.
@@ -2223,17 +2246,19 @@ mod tests {
 
     #[test]
     fn dragging_a_knob_doesnt_buzz() {
-        let x = tone(440.0, 0.25, 160);
-        let mut s = EqState::default();
-        let mut y = x.clone();
-        for (i, y) in y.chunks_mut(FRAME).enumerate() {
-            let along = (i as f32 / 50.0 - 1.0).clamp(0.0, 1.0);
-            let b = Band::new(BandKind::Bell, 200.0 * 10f32.powf(along), 20.0, 12.0);
-            s.run(&with(&[b]), None, y, &mut FxMeter::default());
+        let above = Band { slope: 96, ..Band::new(BandKind::LowCut, 4000.0, 0.7, 0.0) }.design(0.0);
+        let freq = |along: f32| Band::new(BandKind::Bell, 200.0 * 10f32.powf(along), 20.0, 12.0);
+        let gain = |along: f32| Band::new(BandKind::Bell, 440.0, 1.0, 12.0 - 24.0 * along);
+        for drag in [&freq as &dyn Fn(f32) -> Band, &gain] {
+            let mut s = EqState::default();
+            let mut y = tone(440.0, 0.25, 160);
+            for (i, y) in y.chunks_mut(FRAME).enumerate() {
+                let along = (i as f32 / 50.0 - 1.0).clamp(0.0, 1.0);
+                s.run(&with(&[drag(along)]), None, y, &mut FxMeter::default());
+            }
+            let buzz = plain(&above, &y)[40 * FRAME..].iter().fold(0.0f32, |p, y| p.max(y.abs()));
+            assert!(buzz < db2lin(-106.0), "{} dB", lin2db(buzz));
         }
-        let above = Band { slope: 48, ..Band::new(BandKind::LowCut, 5000.0, 0.7, 0.0) }.design(0.0);
-        let buzz = plain(&above, &y)[40 * FRAME..].iter().fold(0.0f32, |p, y| p.max(y.abs()));
-        assert!(buzz < db2lin(-106.0), "{} dB", lin2db(buzz));
     }
 
     #[test]
