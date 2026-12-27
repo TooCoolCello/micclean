@@ -9,21 +9,21 @@ use eframe::egui::{self, Align2, CursorIcon, FontId, Pos2, Rect, RichText, Sense
 
 /// The quick starts: speed, tolerance, most boost, most cut and whether it goes by loudness.
 type Style = (f32, f32, f32, f32, bool);
-const STYLES: [(Style, &str); 4] = [
-    ((3.0, 3.0, 10.0, 8.0, true), "Natural"),
-    ((5.0, 0.0, 15.0, 12.0, false), "Steady"),
-    ((60.0, 0.0, 20.0, 20.0, true), "Ride"),
-    ((15.0, 0.0, 24.0, 20.0, false), "Strong"),
+const STYLES: [(Style, &str, &str); 4] = [
+    ((3.0, 3.0, 10.0, 8.0, true), "Natural", "Only brings you back when you drift off. Keeps your own louds and softs."),
+    ((5.0, 0.0, 15.0, 12.0, false), "Steady", "Slowly brings you to the target and holds you there."),
+    ((60.0, 0.0, 20.0, 20.0, true), "Ride", "Evens out whole phrases, like a hand on the fader. For moving around the mic; too flat for a song with louds and softs."),
+    ((15.0, 0.0, 24.0, 20.0, false), "Strong", "Evens out single words. The most you hear it work."),
 ];
 
 pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f32, N>, cx: &mut Cx) {
     let (p, m) = (ui::pal(ui), cx.m);
     ui.horizontal(|ui| {
         let mut style = (pr.agc_speed_db_s, pr.agc_tolerance_db, pr.agc_max_gain_db, pr.agc_max_cut_db, pr.agc_loudness);
-        if ui::seg_choice(ui, &mut style, &STYLES) {
+        if ui::seg_choice_tips(ui, &mut style, &STYLES) {
             (pr.agc_speed_db_s, pr.agc_tolerance_db, pr.agc_max_gain_db, pr.agc_max_cut_db, pr.agc_loudness) = style;
         }
-        let what = "Quick starts: they set everything but the target. Ride evens out whole phrases, like a hand on the fader.";
+        let what = "Quick starts: they set everything but the target.";
         ui.add(egui::Label::new(RichText::new(what).small().color(p.text_mu)).wrap());
     });
     ui.add_space(6.0);
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn a_quick_start_leaves_the_target() {
         let mut s = open(Tab::CleanUp, 3, Params { agc: true, agc_target_db: -19.5, ..Params::default() }, Vec::new(), [1320, 820]);
-        for (style, name) in STYLES {
+        for (style, name, _) in STYLES {
             let at = s.find(name).unwrap().center();
             s.act(&format!("click {},{}", at.x, at.y));
             let p = &s.app.saved.params;

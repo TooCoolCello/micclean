@@ -117,7 +117,7 @@ fn main() -> eframe::Result {
         persistence_path: Some(os::settings_dir().join("app.ron")),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 820.0])
-            .with_min_inner_size([720.0, 520.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_decorations(false)
             .with_title(app_title)
             .with_icon(Arc::new(egui::IconData { rgba: icon_rgba(true), width: ICON, height: ICON }))
@@ -2449,11 +2449,12 @@ impl App {
                     row += byp_resp.rect.width();
 
                     // Hear myself switch
-                    row += ui.label(RichText::new("Hear myself").color(p.text_mu)).rect.width();
+                    // Labels here go to the next line whole: one broken over two counts as a full row.
+                    row += ui.add(egui::Label::new(RichText::new("Hear myself").color(p.text_mu)).extend()).rect.width();
                     row += ui::toggle(ui, &mut hear_on).rect.width();
 
                     // Loudness - value +
-                    row += ui.label(RichText::new("Loudness").color(p.text_mu)).rect.width();
+                    row += ui.add(egui::Label::new(RichText::new("Loudness").color(p.text_mu)).extend()).rect.width();
                     let minus = ui.add_sized([30.0, 28.0], egui::Button::new("−").corner_radius(4));
                     if minus.clicked() {
                         loud_delta -= 1.0;
@@ -2523,7 +2524,7 @@ impl App {
         let p = ui::pal(ui);
         let running = self.running();
         let (cap, out) = (self.latency_us.0 as f32 / 1000.0, self.latency_us.1 as f32 / 1000.0);
-        let total_ms = cap + 10.0 + out;
+        let total_ms = cap + 10.0 + self.saved.params.latency_ms() + out;
         let current_preset = self
             .saved
             .presets
@@ -2575,10 +2576,20 @@ impl App {
                         restart = true;
                     }
 
+                    if ui.available_size_before_wrap().x < 200.0 {
+                        ui.end_row();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(status_tail).small().color(p.text2)).truncate());
+                        // One label, so a narrow window cuts its end and never the "On".
                         let (st_txt, st_col) = if running { ("On", p.accent) } else { ("Off", p.warn) };
-                        ui.label(RichText::new(st_txt).font(ui::semibold(12.0)).color(st_col));
+                        let mut job = egui::text::LayoutJob::default();
+                        for part in [
+                            RichText::new(st_txt).font(ui::semibold(12.0)).color(st_col),
+                            RichText::new(status_tail).small().color(p.text2),
+                        ] {
+                            part.append_to(&mut job, ui.style(), egui::FontSelection::Default, Align::Center);
+                        }
+                        ui.add(egui::Label::new(job).truncate());
                     });
                 });
             });

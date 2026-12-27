@@ -94,7 +94,7 @@ pub fn bays(ui: &mut egui::Ui, of: &[(&str, f32)], mut add: impl FnMut(&mut egui
         }
         let spare = (width - used).max(0.0) / (i - first) as f32;
         // The tallest bay of the row a frame ago; the row settles on its second frame.
-        let id = ui.id().with((of[first].0, "row", first, i));
+        let id = ui.scope_id().with((of[first].0, "row", first, i));
         let tall = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
         let mut next = 0.0_f32;
         ui.horizontal_top(|ui| {
@@ -123,7 +123,7 @@ pub fn bays(ui: &mut egui::Ui, of: &[(&str, f32)], mut add: impl FnMut(&mut egui
 /// Controls most people never need, behind a line that opens them; stays as left while the app
 /// runs. `changed`: something in there isn't at its default, said on the line while it's closed.
 pub fn fold(ui: &mut egui::Ui, label: &str, changed: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let id = ui.id().with(label);
+    let id = ui.scope_id().with(label);
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let arrow = if open { ui::icon::CHEVRON_DOWN } else { ui::icon::CHEVRON_RIGHT };
     let note = if changed && !open { format!("{label} (in use)") } else { label.to_string() };

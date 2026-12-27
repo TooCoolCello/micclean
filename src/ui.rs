@@ -1112,7 +1112,7 @@ impl<'a> Knob<'a> {
     fn typed(&mut self, ui: &mut Ui, id: egui::Id) -> bool {
         let id = id.with("typing");
         let Some(mut text) = ui.data(|d| d.get_temp::<String>(id)) else { return false };
-        let edit = egui::TextEdit::singleline(&mut text).id(id.with("box")).font(semibold(12.0)).horizontal_align(Align::Center);
+        let edit = egui::TextEdit::singleline(&mut text).id(id.with("box")).font(semibold(12.0)).align(egui::Align2::CENTER_TOP);
         ui.spacing_mut().interact_size.y = 0.0; // as tall as the value it stands in for
         let r = ui.add(edit.margin(Margin::symmetric(7, 3)).desired_width(self.size.col_width()));
         if !r.has_focus() && !r.lost_focus() {

@@ -24,54 +24,6 @@ pub fn band_fill(top: impl Iterator<Item = (Pos2, Pos2)>, color: Color32) -> Sha
     Shape::mesh(mesh)
 }
 
-/// Square input -> output level graph shared by the compressor and the gate. `curve` maps a
-/// steady input level to the output, `dot` is the live (input, output) and `close` an extra
-/// dashed threshold. Dragging across it moves the threshold, which is returned.
-pub fn level_graph(
-    ui: &mut egui::Ui,
-    lo: f32,
-    step: f32,
-    thresh: f32,
-    close: Option<f32>,
-    curve: impl Fn(f32) -> f32,
-    dot: Option<(f32, f32, Color32)>,
-) -> Option<f32> {
-    let pal = ui::pal(ui);
-    let live = ui.is_enabled();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(200.0), Sense::drag());
-    let resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let x_of = |db: f32| rect.left() + rect.width() * ((db - lo) / -lo).clamp(0.0, 1.0);
-    let y_of = |db: f32| rect.bottom() - rect.height() * ((db - lo) / -lo).clamp(0.0, 1.0);
-    let painter = ui.painter_at(rect);
-    painter.rect(rect, 6.0, pal.bg, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
-    let mut g = lo + step;
-    while g < 0.0 {
-        painter.vline(x_of(g), rect.y_range(), Stroke::new(1.0, pal.divider));
-        painter.hline(rect.x_range(), y_of(g), Stroke::new(1.0, pal.divider));
-        let t = format!("{g:.0}");
-        painter.text(Pos2::new(x_of(g) + 2.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, &t, FontId::proportional(10.0), pal.text2);
-        painter.text(Pos2::new(rect.left() + 3.0, y_of(g) - 1.0), Align2::LEFT_BOTTOM, t, FontId::proportional(10.0), pal.text2);
-        g += step;
-    }
-    painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, "in", FontId::proportional(10.0), pal.text2);
-    painter.text(rect.left_top() + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "out", FontId::proportional(10.0), pal.text2);
-    let dash = |db: f32, color: Color32| {
-        painter.extend(Shape::dashed_line(&[Pos2::new(x_of(db), rect.top()), Pos2::new(x_of(db), rect.bottom())], Stroke::new(1.5, color), 5.0, 4.0));
-    };
-    painter.extend(Shape::dashed_line(&[rect.left_bottom(), rect.right_top()], Stroke::new(1.0, pal.seg), 3.0, 3.0));
-    if let Some(c) = close {
-        dash(c, pal.text2);
-    }
-    dash(thresh, pal.warn);
-    let pts: Vec<Pos2> = (0..=(-lo as i32)).map(|k| lo + k as f32).map(|i| Pos2::new(x_of(i), y_of(curve(i)))).collect();
-    painter.add(Shape::line(pts, Stroke::new(2.5, if live { pal.accent } else { pal.accent.gamma_multiply(0.3) })));
-    if let Some((i, o, color)) = dot.filter(|&(i, ..)| live && i > lo) {
-        painter.circle(Pos2::new(x_of(i), y_of(o)), 5.0, color, Stroke::new(1.5, pal.bg));
-    }
-    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged())?;
-    Some((lo + (pos.x - rect.left()) / rect.width() * -lo).round())
-}
-
 /// Scrolling history sampled every `every`, kept GUI-side in a fixed array (no allocation, and
 /// the audio thread never sees it).
 pub struct History<T: Copy, const N: usize> {
