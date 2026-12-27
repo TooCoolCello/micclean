@@ -1,7 +1,8 @@
 //! What the chain hears: spectra, pitch, and the sounds it has learned.
 
+use super::filter::Biquad;
 use super::math::log2;
-use super::{FRAME, MATCH_BARS, Meters, NB, SPEC_BINS, SPEC_LO, SPEC_SPAN, SR, Spec, band_edge};
+use super::{BandKind, FRAME, MATCH_BARS, Meters, NB, SPEC_BINS, SPEC_LO, SPEC_SPAN, SR, Spec, band_edge};
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,9 @@ pub struct Pitch {
     pub(super) costs: Costs,
     pub(super) dip: Option<usize>,
     pub(super) upto: usize,
+    /// Listens between 300 Hz and 3 kHz only, where a voice stands out of a room's noise.
+    pub(super) narrow: bool,
+    band: [Biquad; 2],
     last_f0: Option<f32>,
     streak: u32,
     miss: u32,
@@ -133,7 +137,9 @@ pub struct Pitch {
 
 impl Default for Pitch {
     fn default() -> Self {
-        Self { hist: [0.0; YIN_N], costs: [1.0; YIN_TMAX + 1], dip: None, upto: 0, last_f0: None, streak: 0, miss: 0, latched: false }
+        // the filters run on 16 kHz sound, so for them everything is three times as high
+        let band = [Biquad::new(BandKind::LowCut, 3.0 * 300.0, 0.71, 0.0), Biquad::new(BandKind::HighCut, 3.0 * 3000.0, 0.71, 0.0)];
+        Self { hist: [0.0; YIN_N], costs: [1.0; YIN_TMAX + 1], dip: None, upto: 0, narrow: false, band, last_f0: None, streak: 0, miss: 0, latched: false }
     }
 }
 
@@ -143,6 +149,10 @@ impl Pitch {
         self.hist.copy_within(FRAME / 3.., 0);
         let new = &mut self.hist[YIN_N - FRAME / 3..];
         new.iter_mut().zip(x.as_chunks::<3>().0).for_each(|(h, c)| *h = (c[0] + c[1] + c[2]) / 3.0);
+        if self.narrow {
+            let [lo, hi] = &mut self.band;
+            new.iter_mut().for_each(|h| *h = hi.run(lo.run(*h)));
+        }
         self.dip = yin(&self.hist, self.upto, &mut self.costs);
         self.dip.map(|t| 16_000.0 / t as f32)
     }

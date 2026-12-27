@@ -283,6 +283,8 @@ pub struct Dfn {
     /// How much louder than it is the model hears the sound. It works best on a voice at about
     /// -10 dBFS; what comes out keeps the level of what went in. Can change any time.
     pub level: f32,
+    /// EXPERIMENT: 1 = the running means stand still.
+    pub hold: f32,
     /// `level` one frame ago, which the running means are at. 0 = no frame yet.
     heard: f32,
     net: Net,
@@ -333,6 +335,7 @@ impl Dfn {
         let net = Net::new();
         Dfn {
             skip: true,
+            hold: 0.0,
             level: 1.0,
             heard: 0.0,
             st: Box::new(State::new(&net)),
@@ -424,6 +427,7 @@ impl Dfn {
     /// running means.
     fn features(&mut self) {
         let st = &mut *self.st;
+        let mean = 1.0 - (1.0 - MEAN) * (1.0 - self.hold);
         if self.heard != self.level {
             // the means come along, so a new level is no news to the model
             let moved = if self.heard > 0.0 { self.level / self.heard } else { 1.0 };
@@ -437,13 +441,13 @@ impl Dfn {
             let band = &self.spec[self.edge[b]..self.edge[b + 1]];
             let db = (band.iter().map(|c| c.norm_sqr()).sum::<f32>() * self.level.powi(2) / band.len() as f32 + 1e-10).log10() * 10.0;
             let m = &mut st.mean_erb[b];
-            *m = db * (1.0 - MEAN) + *m * MEAN;
+            *m = db * (1.0 - mean) + *m * mean;
             st.erb[2][b + 1] = (db - *m) / 40.0;
         }
         let [re, im] = &mut st.bins[2];
         for (k, (c, m)) in self.spec.iter().zip(&mut st.mean_bin).enumerate() {
             // the floor (libDF has none) keeps a bin that stays at zero from dividing by zero
-            *m = (c.norm_sqr().sqrt() * self.level * (1.0 - MEAN) + *m * MEAN).max(1e-12);
+            *m = (c.norm_sqr().sqrt() * self.level * (1.0 - mean) + *m * mean).max(1e-12);
             let g = self.level / m.sqrt();
             (re[k + 1], im[k + 1]) = (c.re * g, c.im * g);
         }
