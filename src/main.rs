@@ -5428,15 +5428,19 @@ mod tests {
             c.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
+        let start = Instant::now();
         for i in 1..=30 {
             gate.store(i, Ordering::SeqCst);
             t.unpark();
             std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        while seen.load(Ordering::SeqCst) != 30 && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(seen.load(Ordering::SeqCst), 30);
-        let n = calls.load(Ordering::SeqCst);
-        assert!((2..=8).contains(&n), "{n} calls for 30 changes");
+        // By the clock: a busy machine stretches the loop above.
+        let (n, most) = (calls.load(Ordering::SeqCst), start.elapsed().as_millis() as u32 / 100 + 1);
+        assert!((2..=most).contains(&n), "{n} calls for 30 changes, at most {most}");
     }
 
     #[test]

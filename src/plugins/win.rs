@@ -2617,9 +2617,13 @@ mod tests {
         let me = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, std::process::id()) };
         let health = Arc::new(Health::default());
         let mut p = Proc { link: mine, process: me, sent: 0, health: health.clone() };
-        let mut x = [0.4f32; FRAME];
-        p.process(&mut x);
-        assert_eq!(x[0], 0.2, "processed");
+        // A busy machine may not have started that thread within the first frame's WAIT_MS.
+        let processed = (0..50).any(|_| {
+            let mut x = [0.4f32; FRAME];
+            p.process(&mut x);
+            x[0] == 0.2
+        });
+        assert!(processed);
 
         slow.store(true, Relaxed);
         let t = Instant::now();

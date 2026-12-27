@@ -1715,7 +1715,7 @@ impl Loopback {
             if info.flags.silent {
                 bytes.fill(0);
             }
-            ring.push_iter(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            ring.push_iter(bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)));
         }
         Ok(())
     }
