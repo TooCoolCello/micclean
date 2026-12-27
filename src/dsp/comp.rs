@@ -648,6 +648,7 @@ mod tests {
     #[test]
     fn a_steady_level_lands_on_the_curve() {
         let mut worst = 0.0f32;
+        let tones = [-66.0, -52.0, -40.0, -31.0, -28.0, -20.0, -8.0, -1.0].map(|db| (db, sine(1000.0, &[(db, 3.0)])));
         for style in STYLES {
             let c = plain(style);
             let others = [
@@ -659,13 +660,13 @@ mod tests {
                 Comp { rms: 1.0, auto_release: true, hold_ms: 20.0, lookahead_ms: 3.0, ..c },
             ];
             for (n, c) in others.into_iter().enumerate() {
-                for db in [-66.0, -52.0, -40.0, -31.0, -28.0, -20.0, -8.0, -1.0] {
-                    // Clean rides a sine. A square wave has one level (and an average 3 dB over its sine's).
-                    let square = style == CompStyle::Clean && c.rms == 0.0;
-                    if style == CompStyle::Clean && !square {
-                        continue;
-                    }
-                    let mut x = sine(1000.0, &[(db, 8.0)]);
+                // Clean rides a sine. A square wave has one level (and an average 3 dB over its sine's).
+                let square = style == CompStyle::Clean && c.rms == 0.0;
+                if style == CompStyle::Clean && !square {
+                    continue;
+                }
+                for (db, x) in &tones {
+                    let (db, mut x) = (*db, x.clone());
                     if square {
                         x.iter_mut().for_each(|s| *s = db2lin(db).copysign(*s + 1e-9));
                     }
@@ -823,20 +824,21 @@ mod tests {
 
     #[test]
     fn moving_a_control_does_not_click() {
-        let (tone, note) = (sine(220.0, &[(-8.0, 1.2)]), sung(1.2));
+        let (tone, note) = (sine(220.0, &[(-8.0, 1.0)]), sung(1.0));
         for style in STYLES {
             for (soft, x) in [(false, &tone), (true, &tone), (true, &note)] {
                 let a = Comp { attack_ms: if soft { 5.0 } else { 0.1 }, ..plain(style) };
+                let as_is = fizz(&just(x, a));
                 for (what, b) in moves(a) {
                     // There and back, off the frame of a zero crossing.
                     let y = run(x, |i| (if (41..83).contains(&i) { b } else { a }, None)).0;
-                    let still = fizz(&just(x, a)).max(fizz(&just(x, b)));
+                    let still = as_is.max(fizz(&just(x, b)));
                     let moved = fizz(&y);
                     assert!(moved < still.max(-60.0) + 3.0, "{style:?} attack {} {what}: {moved:.1} dB above 10 kHz, {still:.1} when still", a.attack_ms);
                 }
                 for part in [Part::Detector, Part::Removed] {
                     let y = run(x, |i| (a, (41..83).contains(&i).then_some(part))).0;
-                    let still = fizz(&just(x, a)).max(fizz(&run(x, |_| (a, Some(part))).0));
+                    let still = as_is.max(fizz(&run(x, |_| (a, Some(part))).0));
                     assert!(fizz(&y) < still.max(-60.0) + 3.0, "{style:?} {part:?}");
                 }
             }
