@@ -128,7 +128,7 @@ fn sample(([w, h], px): &Texture, u: f32, v: f32) -> [f32; 4] {
 /// The app, the recording playing through it, and the picture of its window.
 pub struct Shot {
     pub app: App,
-    ctx: egui::Context,
+    pub ctx: egui::Context,
     canvas: Canvas,
     chain: dsp::Chain,
     clip: Vec<f32>,

@@ -1054,6 +1054,7 @@ impl<'a> Knob<'a> {
         };
         match self.unit {
             "" => format!("{sign}{num}"),
+            ":1" if v >= 99.95 => "∞:1".into(),
             ":1" => format!("{num}:1"),
             "Q" => format!("Q {num}"),
             u => format!("{sign}{num} {u}"),
@@ -1097,6 +1098,9 @@ impl<'a> Knob<'a> {
     fn parse(&self, text: &str) -> Option<f32> {
         let t = text.trim().to_lowercase().replace('−', "-").replace(',', ".");
         let t = t.trim_start_matches('q').trim_start();
+        if t.starts_with('∞') || t.starts_with("inf") {
+            return Some(self.max);
+        }
         let end = t.find(|c: char| !(c.is_ascii_digit() || "+-.".contains(c))).unwrap_or(t.len());
         let v: f32 = t[..end].parse().ok()?;
         let k = if t[end..].trim_start().starts_with('k') { 1000.0 } else { 1.0 };
@@ -1344,6 +1348,7 @@ fn a_typed_value_is_read_in_the_knobs_unit() {
     assert_eq!(read(20.0, 20000.0, "Hz", "1,2k"), Some(1200.0));
     assert_eq!(read(20.0, 20000.0, "Hz", "3.40 kHz"), Some(3400.0));
     assert_eq!(read(1.0, 100.0, ":1", "4:1"), Some(4.0));
+    assert_eq!(read(1.0, 100.0, ":1", "∞:1"), Some(100.0));
     assert_eq!(read(0.1, 18.0, "Q", "Q 0.7"), Some(0.7));
     assert_eq!(read(-60.0, 0.0, "dB", "99"), Some(0.0));
     assert_eq!(read(-60.0, 0.0, "dB", "loud"), None);
@@ -1371,6 +1376,11 @@ pub fn faceplate_bay<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> 
 
 /// Segmented mode selector (e.g. RNNoise / DeepFilterNet, Left / Right / Both, Stay in tray / Quit).
 pub fn seg_choice<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T, &str)]) -> bool {
+    seg_choice_tips(ui, val, &choices.iter().map(|&(v, label)| (v, label, "")).collect::<Vec<_>>())
+}
+
+/// `seg_choice` with a word on each choice while the mouse is on it.
+pub fn seg_choice_tips<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T, &str, &str)]) -> bool {
     let p = pal(ui);
     let mut changed = false;
     egui::Frame::new()
@@ -1381,7 +1391,7 @@ pub fn seg_choice<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T, 
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                for &(opt, label) in choices {
+                for &(opt, label, tip) in choices {
                     let sel = *val == opt;
                     let text = if sel {
                         RichText::new(label).font(semibold(12.0)).color(p.on_accent)
@@ -1395,6 +1405,7 @@ pub fn seg_choice<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T, 
                         .min_size(Vec2::new(0.0, 26.0));
                     let resp = ui.add(btn);
                     focus_ring(ui, &resp, 4.0);
+                    let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
                     if resp.clicked() && !sel {
                         *val = opt;
                         changed = true;
