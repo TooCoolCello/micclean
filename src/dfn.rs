@@ -15,6 +15,8 @@ use simd::*;
 use std::sync::Arc;
 
 mod simd;
+#[cfg(test)]
+mod tests;
 
 const HOP: usize = 480;
 const BINS: usize = HOP + 1;
@@ -24,13 +26,14 @@ pub const BANDS: usize = 32;
 const DF: usize = 96;
 /// How far the running means move per frame (libDF's norm_tau of 1 s, rounded the way it does).
 const MEAN: f32 = 0.99;
-/// Frames whose mean square is under this come out silent.
-const QUIET: f32 = 1e-7;
+/// Frames whose mean square is under this come out silent: -70 dBFS, or -120 with `skip` off.
+const QUIET: [f32; 2] = [1e-7, 1e-12];
 
 /// What one frame told us.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Info {
-    /// The model's guess at speech over noise, -15 to 35 dB. Over about 0 there's a voice.
+    /// The model's guess at speech over noise, -15 to 35 dB. Finds speech better than RNNoise's
+    /// voice detector does, but misses singing: a held note can read under -10.
     pub lsnr_db: f32,
     /// What each band was turned down by (1 = untouched). Below 4.8 kHz the time filter takes over
     /// while `lsnr_db` is under 20.
@@ -76,7 +79,7 @@ struct Conv<const T: usize> {
 }
 
 /// Per-channel scale and offset of a skip connection.
-struct Skip(&'static Row, &'static Row);
+struct Link(&'static Row, &'static Row);
 
 struct Gru {
     /// What the running sums start from, their bias. Rows: 512 each of the input's part of the new
@@ -108,13 +111,13 @@ struct Net {
     erb_in: &'static [Mat<16, 32>; 16],
     erb: [Gru; 2],
     erb_out: &'static [Mat<16, 32>; 16],
-    s3: Skip,
+    s3: Link,
     d3: Conv<6>,
-    s2: Skip,
+    s2: Link,
     d2: Conv<3>,
-    s1: Skip,
+    s1: Link,
     d1: Conv<3>,
-    s0: Skip,
+    s0: Link,
     mask: (&'static [Row; 6], &'static f32),
     df_in: &'static [Mat<32, 64>; 8],
     df: [Gru; 3],
@@ -146,13 +149,13 @@ impl Net {
             erb_in: t.next(),
             erb: [gru(t), gru(t)],
             erb_out: t.next(),
-            s3: Skip(t.next(), t.next()),
+            s3: Link(t.next(), t.next()),
             d3: conv(t),
-            s2: Skip(t.next(), t.next()),
+            s2: Link(t.next(), t.next()),
             d2: conv(t),
-            s1: Skip(t.next(), t.next()),
+            s1: Link(t.next(), t.next()),
             d1: conv(t),
-            s0: Skip(t.next(), t.next()),
+            s0: Link(t.next(), t.next()),
             mask: (t.next(), t.next()),
             df_in: t.next(),
             df: [gru(t), gru(t), gru(t)],
@@ -269,6 +272,11 @@ impl Set {
 }
 
 pub struct Dfn {
+    /// Leaves work out where `lsnr_db` says it won't matter, as libDF does: both decoders (and all
+    /// sound) under -10 dB, both decoders over 30, the time filter over 20, and everything under
+    /// -70 dBFS. Off, only digital silence is skipped: it costs more, but a held note, which the
+    /// model takes for noise after a second or two, is turned down less abruptly. Can change any time.
+    pub skip: bool,
     net: Net,
     st: Box<State>,
     set: Set,
@@ -306,6 +314,7 @@ impl Dfn {
         use std::f64::consts::FRAC_PI_2;
         let net = Net::new();
         Dfn {
+            skip: true,
             st: Box::new(State::new(&net)),
             net,
             set,
@@ -326,7 +335,7 @@ impl Dfn {
 
     /// Back to how `new` left it. Allocates: not for the audio thread.
     pub fn reset(&mut self) {
-        *self = Self::with(self.set);
+        *self = Dfn { skip: self.skip, ..Self::with(self.set) };
     }
 
     /// One frame. `wet[k]` is how much of bin k (50 Hz each) is the cleaned sound: 1 all of it, 0 the
@@ -349,9 +358,9 @@ impl Dfn {
 
         let mut info = Info { lsnr_db: -15.0, gain: [0.0; BANDS] };
         let mut taps = false;
-        if x.iter().map(|v| v * v).sum::<f32>() >= QUIET * HOP as f32 {
+        if x.iter().map(|v| v * v).sum::<f32>() >= QUIET[!self.skip as usize] * HOP as f32 {
             self.features();
-            let (lsnr, stage) = run(self.set, &self.net, &mut self.st);
+            let (lsnr, stage) = run(self.set, &self.net, &mut self.st, self.skip);
             info.lsnr_db = lsnr;
             info.gain = match stage {
                 Stage::Mute => [0.0; BANDS],
@@ -435,37 +444,37 @@ enum Stage {
     Filter,
 }
 
-fn run(set: Set, net: &Net, st: &mut State) -> (f32, Stage) {
+fn run(set: Set, net: &Net, st: &mut State, skip: bool) -> (f32, Stage) {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma")]
-        fn avx512(net: &Net, st: &mut State) -> (f32, Stage) {
-            nets::<Avx512>(net, st)
+        fn avx512(net: &Net, st: &mut State, skip: bool) -> (f32, Stage) {
+            nets::<Avx512>(net, st, skip)
         }
         #[target_feature(enable = "avx2,fma")]
-        fn avx2(net: &Net, st: &mut State) -> (f32, Stage) {
-            nets::<Avx2>(net, st)
+        fn avx2(net: &Net, st: &mut State, skip: bool) -> (f32, Stage) {
+            nets::<Avx2>(net, st, skip)
         }
         match set {
             // SAFETY: Set::all only lists what the CPU has
-            Set::Avx512 => return unsafe { avx512(net, st) },
+            Set::Avx512 => return unsafe { avx512(net, st, skip) },
             // SAFETY: same
-            Set::Avx2 => return unsafe { avx2(net, st) },
+            Set::Avx2 => return unsafe { avx2(net, st, skip) },
             Set::Plain => (),
         }
     }
     #[cfg(target_arch = "aarch64")]
     if set == Set::Neon {
-        return nets::<Neon>(net, st);
+        return nets::<Neon>(net, st, skip);
     }
     let _ = set;
-    nets::<Plain>(net, st)
+    nets::<Plain>(net, st, skip)
 }
 
 /// Everything below is inlined into `run`'s functions: that's what compiles it for their
 /// instruction sets.
 #[inline(always)]
-fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
+fn nets<S: Simd>(net: &Net, st: &mut State, skip: bool) -> (f32, Stage) {
     // encoder, band side: 32 bands, then 16, 8 and 8 wide
     let (e0_last, e0) = st.e0.step();
     for (f, y) in e0.iter_mut().enumerate() {
@@ -507,6 +516,7 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     let lsnr = 50.0 / (1.0 + (-total::<S>(sum) - net.lsnr.1).exp()) - 15.0;
     // the same limits and order as libDF's apply_stages
     let stage = match lsnr {
+        _ if !skip => Stage::Filter,
         l if l < -10.0 => return (lsnr, Stage::Mute),
         l if l > 30.0 => return (lsnr, Stage::Keep),
         l if l > 20.0 => Stage::Mask,
@@ -523,16 +533,16 @@ fn nets<S: Simd>(net: &Net, st: &mut State) -> (f32, Stage) {
     let mut d = Al([ZERO; 8]);
     groups::<S, 16, 16, 32>(&st.erb_gru[1].h, net.erb_out, Act::Relu, d.0.as_flattened_mut());
     let (d3_last, d3) = st.d3.step();
-    skip::<S, 8>(&net.s3, &e3.0, &d.0, d3);
+    link::<S, 8>(&net.s3, &e3.0, &d.0, d3);
     conv::<S, 8, 8>(&net.d3, 1, d3_last, d3, &mut d.0);
     let (mut t, mut d2) = (Al([ZERO; 8]), Al([ZERO; 16]));
-    skip::<S, 8>(&net.s2, e2, &d.0, &mut t.0);
+    link::<S, 8>(&net.s2, e2, &d.0, &mut t.0);
     up::<S, 8, 16>(&net.d2, &t.0, &mut d2.0);
     let (mut t, mut d1) = (Al([ZERO; 16]), Al([ZERO; 32]));
-    skip::<S, 16>(&net.s1, e1, &d2.0, &mut t.0);
+    link::<S, 16>(&net.s1, e1, &d2.0, &mut t.0);
     up::<S, 16, 32>(&net.d1, &t.0, &mut d1.0);
     let (d0_last, d0) = st.d0.step();
-    skip::<S, 32>(&net.s0, e0, &d1.0, d0);
+    link::<S, 32>(&net.s0, e0, &d1.0, d0);
     let mut y = Al([0.0; BANDS]);
     for (f, y) in y.0.iter_mut().enumerate() {
         let x: [&Row; 6] = std::array::from_fn(|i| near(if i < 3 { d0_last } else { d0 }, f + i % 3));
@@ -664,7 +674,7 @@ fn up<S: Simd, const F: usize, const G: usize>(c: &Conv<3>, x: &[Row; F], y: &mu
 
 /// y = max(x * scale + bias, 0) + d
 #[inline(always)]
-fn skip<S: Simd, const F: usize>(s: &Skip, x: &[Row; F], d: &[Row; F], y: &mut [Row; F]) {
+fn link<S: Simd, const F: usize>(s: &Link, x: &[Row; F], d: &[Row; F], y: &mut [Row; F]) {
     for ((x, d), y) in x.iter().zip(d).zip(y) {
         for k in (0..64).step_by(S::N) {
             let v = S::fma(S::load(&x[k..]), S::load(&s.0[k..]), S::load(&s.1[k..]));
@@ -686,8 +696,8 @@ fn tanh<S: Simd>(x: S::V) -> S::V {
     let x = S::max(S::min(x, S::splat(7.905_331_6)), S::splat(-7.905_331_6));
     let q = S::mul(x, x);
     let poly = |c: &[f32]| c[1..].iter().fold(S::splat(c[0]), |a, c| S::fma(a, q, S::splat(*c)));
-    let a = poly(&[-2.760_768_5e-16, 2.000_188e-13, -8.604_671_5e-11, 5.122_297e-8, 1.485_722_4e-5, 6.372_619_3e-4, 4.893_524_6e-3]);
-    let b = poly(&[1.198_258_4e-6, 1.185_347_1e-4, 2.268_434_6e-3, 4.893_525_2e-3]);
+    let a = poly(&[-2.760_768_5e-16, 2.000_188e-13, -8.604_672e-11, 5.122_297e-8, 1.485_722_4e-5, 6.372_619_3e-4, 4.893_524_6e-3]);
+    let b = poly(&[1.198_258_4e-6, 1.185_347_1e-4, 2.268_434_6e-3, 4.893_525e-3]);
     S::div(S::mul(x, a), b)
 }
 
@@ -703,21 +713,17 @@ fn moved<S: Simd, const B: usize>(cols: &Cols<B>, steps: &[f32; 512], wait: &[i1
     loop {
         let (mut by, mut more) = (Al([0i16; 512]), 0);
         for i in 0..512 {
+            #[expect(clippy::manual_clamp, reason = "clamp's NaN rule takes more than one instruction each way")]
             let d = nearest((x[i] * steps[i]).max(-16383.0).min(16383.0)) as i16 - at[i];
             let go = if d > wait[i] || d < -wait[i] { d } else { 0 };
-            by.0[i] = go.max(-255).min(255);
+            by.0[i] = go.clamp(-MOST, MOST);
             more |= by.0[i] ^ go;
             at[i] += by.0[i];
         }
-        let (mut up, mut down, mut u, mut d) = ([(0, 0); 512], [(0, 0); 512], 0, 0);
-        for (i, &by) in by.0.iter().enumerate() {
-            up[u % 512] = (i as u16, by);
-            u += (by > 0) as usize;
-            down[d % 512] = (i as u16, -by);
-            d += (by < 0) as usize;
-        }
-        S::columns::<B, false>(cols, sums, &up[..u]);
-        S::columns::<B, true>(cols, sums, &down[..d]);
+        let mut list = List([0; 2050]);
+        let (up, down) = S::list(&by.0, &mut list);
+        S::columns::<B, false>(cols, sums, &list.0[..up]);
+        S::columns::<B, true>(cols, sums, &list.0[down..]);
         if more == 0 {
             break;
         }

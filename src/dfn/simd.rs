@@ -7,8 +7,13 @@ pub const ROWS: usize = 1536;
 /// (`B` = ROWS), or the 4 below them plus 8 (`B` = ROWS / 2): 32 bytes are 64 rows, the first 32
 /// in the low halves.
 pub type Cols<const B: usize> = [[u8; B]; 512];
-/// A column to add, times this.
-pub type Entry = (u16, i16);
+/// A column to add, and above bit 16 how many times: 1 to 255. A bigger move is several entries, up
+/// to `MOST` in one list.
+type Entry = u32;
+pub const MOST: i16 = 4 * 255;
+/// From the front the columns to add, from the back those to take away.
+#[repr(C, align(64))]
+pub struct List(pub [Entry; 2050]);
 
 pub trait Simd {
     /// Floats in a vector.
@@ -37,24 +42,54 @@ pub trait Simd {
         }
     }
 
-    /// acc += every listed column times its number, or minus with `NEG`. Numbers are 1..=255.
+    /// Lists what isn't 0: (where the first part ends, where the last starts).
+    #[inline(always)]
+    fn list(by: &[i16; 512], list: &mut List) -> (usize, usize) {
+        let (mut up, mut down) = (0, list.0.len());
+        for (i, &by) in by.iter().enumerate() {
+            let mut left = by.unsigned_abs() as u32;
+            loop {
+                // both ends written every time, and kept or not: nothing for the CPU to guess wrong
+                let e = i as u32 | left.min(255) << 16;
+                list.0[up] = e;
+                list.0[down - 1] = e;
+                up += (by > 0) as usize;
+                down -= (by < 0) as usize;
+                if left <= 255 {
+                    break;
+                }
+                left -= 255;
+            }
+        }
+        (up, down)
+    }
+
+    /// acc += every listed column times its number, or minus with `NEG`.
     #[inline(always)]
     fn columns<const B: usize, const NEG: bool>(w: &Cols<B>, acc: &mut [i32; ROWS], list: &[Entry]) {
         let mut rest = list;
         while !rest.is_empty() {
-            let (now, later) = rest.split_at(budget::<B>(rest, usize::MAX));
-            for r in (0..ROWS).step_by(16) {
+            let (now, later) = rest.split_at(budget::<B>(rest));
+            // the lower bits' 8, times everything in this round
+            let eights: i32 = if B == ROWS { 0 } else { now.iter().map(|e| (e >> 16) as i32 * 8).sum() };
+            for (r, acc) in acc.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                 let mut sum = [0i16; 16];
-                for &(c, d) in now {
-                    let w = &w[c as usize];
-                    let w: [i8; 16] = std::array::from_fn(|i| if B == ROWS { w[r + i] as i8 } else { (w[r / 64 * 32 + r % 32 + i] >> (r / 32 % 2 * 4) & 15) as i8 - 8 });
-                    for i in 0..16 {
-                        sum[i] += w[i] as i16 * d;
+                for &e in now {
+                    let (w, d) = (&w[e as u16 as usize], (e >> 16) as i16);
+                    if B == ROWS {
+                        for (s, w) in sum.iter_mut().zip(&w[r * 16..][..16]) {
+                            *s += *w as i8 as i16 * d;
+                        }
+                    } else {
+                        let half = r / 2 % 2 * 4;
+                        for (s, w) in sum.iter_mut().zip(&w[r / 4 * 32 + r % 2 * 16..][..16]) {
+                            *s += (*w >> half & 15) as i16 * d;
+                        }
                     }
                 }
-                for (a, s) in acc[r..r + 16].iter_mut().zip(sum) {
-                    let s = (s as i32) << shift(B);
-                    *a = a.wrapping_add(if NEG { -s } else { s });
+                for (a, s) in acc.iter_mut().zip(sum) {
+                    let s = (s as i32 - eights) << shift(B);
+                    *a = if NEG { *a - s } else { *a + s };
                 }
             }
             rest = later;
@@ -69,10 +104,10 @@ const fn shift(b: usize) -> u32 {
 
 /// How many entries from the front fit 16-bit sums: an i16 holds 127 * 258, and 15 * 2184.
 #[inline(always)]
-fn budget<const B: usize>(list: &[Entry], most: usize) -> usize {
+fn budget<const B: usize>(list: &[Entry]) -> usize {
     let (mut n, mut sum) = (0, 0);
-    while n < list.len().min(most) && sum + list[n].1 <= if B == ROWS { 258 } else { 2184 } {
-        sum += list[n].1;
+    while n < list.len() && sum + (list[n] >> 16) <= if B == ROWS { 258 } else { 2184 } {
+        sum += list[n] >> 16;
         n += 1;
     }
     n
@@ -289,7 +324,7 @@ mod x86 {
                 return _mm256_loadu_si256(col.add(r).cast());
             }
             let v = _mm256_loadu_si256(col.add(r / 64 * 32).cast());
-            _mm256_and_si256(if r % 64 == 0 { v } else { _mm256_srli_epi16::<4>(v) }, _mm256_set1_epi8(15))
+            _mm256_and_si256(if r.is_multiple_of(64) { v } else { _mm256_srli_epi16::<4>(v) }, _mm256_set1_epi8(15))
         }
     }
     /// The same, 64 rows.
@@ -307,21 +342,20 @@ mod x86 {
     }
     /// What the 8 on top of the lower bits made of a list's sums.
     fn eights<const B: usize>(list: &[Entry]) -> i32 {
-        if B == ROWS { 0 } else { list.iter().map(|e| e.1 as i32 * 8).sum() }
+        if B == ROWS { 0 } else { list.iter().map(|e| (e >> 16) as i32 * 8).sum() }
     }
 
     /// Two columns at a time through vpmaddubsw, summed in 16 bits for as long as that's safe.
     #[target_feature(enable = "avx2")]
     fn columns_avx2<const B: usize, const NEG: bool>(w: &Cols<B>, acc: &mut [i32; ROWS], list: &[Entry]) {
-        const MOST: usize = 32;
         let up = _mm_cvtsi32_si128(shift(B) as i32);
         let mut rest = list;
         while !rest.is_empty() {
-            let (now, later) = rest.split_at(budget::<B>(rest, MOST));
-            let mut cols = [(w[0].as_ptr(), w[0].as_ptr(), _mm256_setzero_si256()); MOST / 2];
+            let (now, later) = rest.split_at(budget::<B>(rest).min(32));
+            let mut cols = [(w[0].as_ptr(), w[0].as_ptr(), _mm256_setzero_si256()); 16];
             for (o, p) in cols.iter_mut().zip(now.chunks(2)) {
-                let b = p.get(1).copied().unwrap_or((p[0].0, 0)); // odd one out: beside itself, times 0
-                *o = (w[p[0].0 as usize].as_ptr(), w[b.0 as usize].as_ptr(), _mm256_set1_epi16(p[0].1 | b.1 << 8));
+                let (a, b) = (p[0], p.get(1).copied().unwrap_or(p[0] & 0xFFFF)); // odd one out: beside itself, times 0
+                *o = (w[a as u16 as usize].as_ptr(), w[b as u16 as usize].as_ptr(), _mm256_set1_epi16((a >> 16 | b >> 16 << 8) as i16));
             }
             let cols = &cols[..now.len().div_ceil(2)];
             let eights = _mm256_set1_epi32(eights::<B>(now));
@@ -357,7 +391,7 @@ mod x86 {
             for (o, four) in cols.iter_mut().zip(now.chunks(4)) {
                 let mut d = [0u8; 4];
                 for (i, e) in four.iter().enumerate() {
-                    (o.0[i], d[i]) = (w[e.0 as usize].as_ptr(), e.1 as u8);
+                    (o.0[i], d[i]) = (w[*e as u16 as usize].as_ptr(), (e >> 16) as u8);
                 }
                 o.1 = _mm512_set1_epi32(i32::from_le_bytes(d));
             }

@@ -4,6 +4,7 @@ mod appicon;
 mod audio;
 mod backup;
 mod clips;
+mod dfn;
 mod dsp;
 mod graphs;
 #[cfg(windows)]
