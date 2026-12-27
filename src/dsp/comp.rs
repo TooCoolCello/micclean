@@ -40,6 +40,8 @@ pub struct CompState {
     /// Peak and mean power over 200 ms: how peaky the sound is, for Vocal's timing.
     crest: [f32; 2],
     filters: [Biquad; 3],
+    /// The filters up to now, for the frame in which the new ones fade in.
+    was: Option<([Biquad; 3], [bool; 3])>,
     delay: Delay,
     /// The lookahead now, in samples, and whether the delay line holds the last frame.
     late: usize,
@@ -175,14 +177,25 @@ fn rate(ms: f32) -> f32 {
 fn most(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
     let mut a = [f32::MIN; 8];
     x.as_chunks::<8>().0.iter().for_each(|x| a.iter_mut().zip(x).for_each(|(a, x)| *a = hi(f(*x), *a)));
-    a.iter().fold(f32::MIN, |a, x| hi(*x, a))
+    fold(a, hi)
+}
+
+/// By halves: one after the other, each would wait for the last.
+#[inline(always)]
+fn fold(mut a: [f32; 8], f: impl Fn(f32, f32) -> f32) -> f32 {
+    for n in [4, 2, 1] {
+        for i in 0..n {
+            a[i] = f(a[i], a[i + n]);
+        }
+    }
+    a[0]
 }
 
 #[inline(always)]
 fn mean_square(x: &[f32]) -> f32 {
     let mut a = [0.0; 8];
     x.as_chunks::<8>().0.iter().for_each(|x| a.iter_mut().zip(x).for_each(|(a, x)| *a += x * x));
-    a.iter().sum::<f32>() / x.len() as f32
+    fold(a, |a, b| a + b) / x.len() as f32
 }
 
 /// The loudest of the last `ms` (up to a frame) at each step.
@@ -209,6 +222,29 @@ fn lines(from_db: f32, points: &[f32; STEPS], gain: &mut [f32]) {
     for (g, b) in gain.as_chunks_mut::<STEP>().0.iter_mut().zip(to) {
         g.iter_mut().enumerate().for_each(|(i, g)| *g *= ramp::<STEP>(a, b, i));
         a = b;
+    }
+}
+
+/// The side chain's filters that do something: low cut, high cut, bell.
+fn filters_on(c: &Comp) -> [bool; 3] {
+    [c.sc_lo_hz > 20.0, c.sc_hi_hz < 20_000.0, c.sc_bell_db != 0.0]
+}
+
+fn filter(filters: &mut [Biquad; 3], on: [bool; 3], x: &mut [f32]) {
+    if on == [false; 3] {
+        return;
+    }
+    // In one loop: each waits only for its own last sample, so three take little longer than one.
+    for s in x {
+        for (f, on) in filters.iter_mut().zip(on) {
+            if on {
+                *s = f.run(*s);
+            }
+        }
+    }
+    for (f, on) in filters.iter_mut().zip(on) {
+        // In silence it has to reach 0: numbers next to it are slow.
+        f.z = f.z.map(|z| if on && z.abs() > 1e-15 { z } else { 0.0 });
     }
 }
 
@@ -241,14 +277,22 @@ impl CompState {
 
         // What it hears.
         let listening = listen.is_some() || self.listen.is_some();
-        let filters = [c.sc_lo_hz > 20.0, c.sc_hi_hz < 20_000.0, c.sc_bell_db != 0.0];
         let mut level = [0.0; FRAME];
         level.iter_mut().zip(&*x).for_each(|(l, s)| *l = sound(*s));
-        if filters.contains(&true) {
-            self.filter(filters, &mut level);
+        let was = self.was.take().map(|(mut filters, on)| {
+            let mut was = level;
+            filter(&mut filters, on, &mut was);
+            was
+        });
+        filter(&mut self.filters, filters_on(&c), &mut level);
+        if let Some(was) = was {
+            level.iter_mut().zip(was).enumerate().for_each(|(i, (l, was))| *l = ramp::<FRAME>(was, *l, i));
         }
         let heard = listening.then_some(level);
         level.iter_mut().for_each(|l| *l = l.abs());
+        if c.style == CompStyle::Vocal {
+            self.vocal(&mut shape, &level);
+        }
         if shape.rms > 0.0 {
             self.average(shape.rms, &mut level);
         } else {
@@ -265,12 +309,9 @@ impl CompState {
             peaks[STEPS..].iter_mut().zip(level.as_chunks::<STEP>().0.iter()).for_each(|(p, l)| *p = most(l, |l| l));
         }
         self.peaks.copy_from_slice(&peaks[STEPS..]);
-        if c.style == CompStyle::Vocal && (lifting || working) {
-            self.vocal(&mut shape, &level);
-        }
         if self.calm > 0 {
             self.calm -= 1;
-            (shape.attack, shape.release) = (shape.attack.max(3.0), shape.release.max(3.0));
+            (shape.attack, shape.release, shape.feedback) = (shape.attack.max(3.0), shape.release.max(3.0), false);
         }
         if working {
             // With lookahead the cut also holds until the peak it was made for has come out.
@@ -289,7 +330,7 @@ impl CompState {
             self.lift(&law, &shape, c.lift_db, &peaks, &mut gain);
         }
 
-        self.look_ahead(c.lookahead_ms, fresh, x);
+        self.look_ahead(c.lookahead_ms, x);
 
         let auto = if c.auto_gain { auto_gain_db(&c) } else { 0.0 };
         let least = if working || lifting { -most(&gain, |g| -g) } else { 1.0 };
@@ -308,19 +349,19 @@ impl CompState {
         }
         x.iter_mut().zip(&gain).for_each(|(s, g)| *s *= g);
         self.color.run(c.character, x);
-        if let Some(dry) = &dry && mixing {
+        if let Some(dry) = &dry {
             for (i, (s, d)) in x.iter_mut().zip(dry).enumerate() {
-                *s = d + (*s - d) * ramp::<FRAME>(self.mix, c.mix, i);
-            }
-        }
-        if let (Some(heard), Some(dry)) = (&heard, &dry) {
-            let hear = |part, i: usize, out: f32| match part {
-                Some(Part::Detector) => heard[i],
-                Some(Part::Removed) => dry[i] * (1.0 - gain[i] / ramp::<FRAME>(self.gain, to, i)) * c.mix,
-                _ => out,
-            };
-            for (i, s) in x.iter_mut().enumerate() {
-                *s = ramp::<FRAME>(hear(self.listen, i, *s), hear(listen, i, *s), i);
+                let mix = ramp::<FRAME>(self.mix, c.mix, i);
+                let wet = *s;
+                *s = d + (wet - d) * mix;
+                if let Some(heard) = &heard {
+                    let hear = |part| match part {
+                        Some(Part::Detector) => heard[i],
+                        Some(Part::Removed) => (d - wet / ramp::<FRAME>(self.gain, to, i)) * mix,
+                        _ => *s,
+                    };
+                    *s = ramp::<FRAME>(hear(self.listen), hear(listen), i);
+                }
             }
         }
         (self.gain, self.mix, self.listen) = (to, c.mix, listen);
@@ -333,30 +374,18 @@ impl CompState {
         fx.sanitize();
         let Fx::Comp(c) = fx else { return };
         self.calm = if fresh { 0 } else { 2 };
-        self.held = 0;
         if c.style != self.set.style {
             self.first_db = self.gr_db;
+        }
+        let sc = |c: &Comp| (c.sc_lo_hz, c.sc_hi_hz, c.sc_bell_hz, c.sc_bell_db, c.sc_bell_q);
+        if !fresh && sc(&c) != sc(&self.set) {
+            self.was = Some((self.filters, filters_on(&self.set)));
         }
         let q = std::f32::consts::FRAC_1_SQRT_2;
         self.filters[0].set(BandKind::LowCut, c.sc_lo_hz, q, 0.0);
         self.filters[1].set(BandKind::HighCut, c.sc_hi_hz, q, 0.0);
         self.filters[2].set(BandKind::Bell, c.sc_bell_hz, c.sc_bell_q, c.sc_bell_db);
         self.set = c;
-    }
-
-    fn filter(&mut self, on: [bool; 3], x: &mut [f32]) {
-        // In one loop: each waits only for its own last sample, so three take little longer than one.
-        for s in x {
-            for (f, on) in self.filters.iter_mut().zip(on) {
-                if on {
-                    *s = f.run(*s);
-                }
-            }
-        }
-        for (f, on) in self.filters.iter_mut().zip(on) {
-            // In silence it has to reach 0: numbers next to it are slow.
-            f.z = f.z.map(|z| if on && z.abs() > 1e-15 { z } else { 0.0 });
-        }
     }
 
     /// Mixes `by` of the average level into the peaks. A sine reads the same either way.
@@ -376,12 +405,14 @@ impl CompState {
     }
 
     /// Vocal's timing: quick while the sound is peaky (consonants), slow while it's dense (a held note). After
-    /// Giannoulis, Massberg and Reiss, "Parameter automation in a dynamic range compressor", JAES 61(10), 2013.
+    /// Giannoulis, Massberg and Reiss, "Parameter automation in a dynamic range compressor", JAES 61(10), 2013, with
+    /// half its times: at most 40 ms and 460 ms.
     fn vocal(&mut self, s: &mut Shape, level: &[f32]) {
         let k = rate(200.0);
         let [mut peak, mut mean] = self.crest;
-        for (p, x) in self.peaks.iter().zip(level.as_chunks::<STEP>().0.iter()) {
-            peak = hi(p * p, peak + k * (p * p - peak));
+        for x in level.as_chunks::<STEP>().0 {
+            let p = most(x, |x| x * x);
+            peak = hi(p, peak + k * (p - peak));
             mean += k * (mean_square(x) - mean);
         }
         self.crest = [hi(peak, 1e-12), hi(mean, 1e-12)];
@@ -405,8 +436,13 @@ impl CompState {
     #[inline(always)]
     fn ride(&mut self, law: &Law, s: &Shape, hold: u32, level: &[f32], gain: &mut [f32]) {
         gain.iter_mut().zip(level).for_each(|(g, l)| *g = law.cut(lin2db(*l)));
-        let (att, rel) = (coef(s.attack), coef(s.release));
+        // math's coef stops at 0.1 ms.
+        let (att, rel) = ((-1.0 / (s.attack * 0.001 * SR)).exp(), coef(s.release));
         let (fill, drain) = (rate(s.fill), rate(s.drain));
+        self.held = self.held.min(hold);
+        if s.floor == 0.0 {
+            self.slow_db = 0.0;
+        }
         // As good as there: rounding mustn't let the hold run out under a steady tone.
         let near = if hold > 0 { 0.01 } else { 0.0 };
         let mut y = self.gr_db;
@@ -451,6 +487,7 @@ impl CompState {
         let (att2, rel2) = (second(s.attack2), second(s.release2));
         let (fill, drain) = (rate(s.fill), rate(s.drain));
         let hold = hold.div_ceil(STEP as u32);
+        self.held = self.held.min(hold);
         let from = -self.gr_db;
         let mut points = [0.0; STEPS];
         for ((p, cut), db) in points.iter_mut().zip(cuts).zip(db) {
@@ -484,14 +521,11 @@ impl CompState {
         }
     }
 
-    fn look_ahead(&mut self, ms: f32, fresh: bool, x: &mut [f32]) {
+    fn look_ahead(&mut self, ms: f32, x: &mut [f32]) {
         let want = (ms * 0.001 * SR).round() as usize;
         if want + self.late == 0 {
             self.filled = false;
             return;
-        }
-        if fresh {
-            (self.late, self.filled) = (want, true);
         }
         // Just switched on, there's no last frame to play yet: this one only goes into the line.
         let to = if self.filled { want } else { 0 };
@@ -742,6 +776,20 @@ mod tests {
             let c = Comp { auto_release: true, ..plain(s) };
             assert!(back(c, 3.0) > 2.0 * back(c, 0.03), "{s:?}");
         }
+        // Feedback: the more it takes off, the quicker. Two release stages: slowly at first.
+        let soon = |s: CompStyle, ratio: f32| cut(Comp { ratio, ..plain(s) }, 1.0)[2] / (20.0 * (1.0 - 1.0 / ratio));
+        assert!(soon(CompStyle::Classic, 50.0) > 1.5 * soon(CompStyle::Classic, 2.0) && soon(CompStyle::Mastering, 50.0) < 1.1 * soon(CompStyle::Mastering, 2.0));
+        let kept = |s: CompStyle| cut(plain(s), 1.0)[2040] / cut(plain(s), 1.0)[1999];
+        assert!(kept(CompStyle::Pumping) > 0.95 && kept(CompStyle::Punch) < 0.93, "{} {}", kept(CompStyle::Pumping), kept(CompStyle::Punch));
+        // The release takes its time at any ratio.
+        let fall = |ratio: f32| back(Comp { ratio, ..plain(CompStyle::Classic) }, 0.03);
+        assert!((fall(50.0) / fall(2.0) - 1.0).abs() < 0.2, "{} {}", fall(50.0), fall(2.0));
+        // These go half by the average, which short peaks hardly move.
+        let ticks: Vec<f32> = sine(1000.0, &[(-10.0, 1.0)]).iter().enumerate().map(|(i, s)| if i % 480 < 48 { *s } else { 0.0 }).collect();
+        let heard = |s: CompStyle| run(&ticks, |_| (plain(s), None)).1[99].level_db;
+        for s in [CompStyle::Opto, CompStyle::Bus] {
+            assert!(heard(s) < heard(CompStyle::Mastering) - 2.0, "{s:?}: {} {}", heard(s), heard(CompStyle::Mastering));
+        }
         // Hold keeps the cut for its time, then lets go.
         for s in STYLES {
             let left = |hold_ms: f32, ms: usize| {
@@ -786,6 +834,11 @@ mod tests {
             let over = |ms: f32| just(&x, Comp { lookahead_ms: ms, ..c })[4800..].iter().fold(0.0f32, |a, s| a.max(s.abs()));
             println!("{style:?}: loudest sample {:.1} dB, with lookahead {:.1} dB", 20.0 * over(0.0).log10(), 20.0 * over(5.0).log10());
             assert!(over(5.0) < 0.5 * over(0.0) || over(0.0) < db2lin(-24.0), "{style:?}");
+            // A peak that's over before it comes out still meets the cut made for it.
+            let x: Vec<f32> = sine(1000.0, &[(-90.0, 0.1), (-1.0, 0.001), (-90.0, 0.1)]);
+            let y = just(&x, Comp { ratio: 100.0, attack_ms: 0.5, release_ms: 5.0, lookahead_ms: 10.0, ..plain(style) });
+            let peak = y.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+            assert!(peak < db2lin(-20.0), "{style:?}: {} dB", 20.0 * peak.log10());
         }
     }
 
@@ -810,6 +863,7 @@ mod tests {
             ("side chain high", Comp { sc_hi_hz: 1000.0, ..c }),
             ("side chain bell", Comp { sc_bell_db: 24.0, sc_bell_hz: 300.0, ..c }),
             ("character", Comp { character: Character::Warm, ..c }),
+            ("many", Comp { threshold_db: -58.0, ratio: 100.0, auto_gain: true, range_db: 48.0, hold_ms: 400.0, ..c }),
         ];
         v.extend(STYLES.map(|style| ("style", Comp { style, ..c })));
         v
@@ -837,11 +891,94 @@ mod tests {
                     assert!(moved < still.max(-60.0) + 3.0, "{style:?} attack {} {what}: {moved:.1} dB above 10 kHz, {still:.1} when still", a.attack_ms);
                 }
                 for part in [Part::Detector, Part::Removed] {
-                    let y = run(x, |i| (a, (41..83).contains(&i).then_some(part))).0;
-                    let still = as_is.max(fizz(&run(x, |_| (a, Some(part))).0));
+                    let alone = |c: Comp| fizz(&run(x, |_| (c, Some(part))).0);
+                    let (y, still) = (run(x, |i| (a, (41..83).contains(&i).then_some(part))).0, as_is.max(alone(a)));
                     assert!(fizz(&y) < still.max(-60.0) + 3.0, "{style:?} {part:?}");
+                    for (what, b) in moves(a) {
+                        let moved = fizz(&run(x, |i| (if (41..83).contains(&i) { b } else { a }, Some(part))).0);
+                        let still = still.max(alone(b));
+                        assert!(moved < still.max(-60.0) + 3.0, "{style:?} {part:?} {what}: {moved:.1} dB above 10 kHz, {still:.1} when still");
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_new_one_with_lookahead_starts_smoothly() {
+        // From the top of the wave.
+        let x = &sine(200.0, &[(-20.0, 0.1)])[60..][..9 * FRAME];
+        let y = just(x, Comp { lookahead_ms: 8.0, threshold_db: 0.0, ..plain(CompStyle::Clean) });
+        let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(y[0] > 0.09 && step(&y) < 1.1 * step(x), "starts at {}, steps of {}", y[0], step(&y));
+        assert_eq!(y[2 * FRAME..], x[2 * FRAME - 384..y.len() - 384]);
+    }
+
+    #[test]
+    fn a_switched_on_release_forgets_the_past() {
+        // Loud, then under the threshold's reach with it off, then on again: nothing got louder, so nothing goes down.
+        let x = sine(1000.0, &[(-4.0, 3.0), (-28.0, 2.0)]);
+        for style in STYLES {
+            let c = Comp { auto_release: true, release_ms: 300.0, ..plain(style) };
+            let m = run(&x, |i| (Comp { style: if i > 480 { style } else { CompStyle::Clean }, auto_release: !(290..=480).contains(&i), ..c }, None)).1;
+            let least = m[481..].iter().fold(0.0f32, |a, m| a.min(m.change_db));
+            println!("{style:?} {:.1} then {least:.1}", m[480].change_db);
+            assert!(least > m[480].change_db - 4.0, "{style:?}: {least} after {}", m[480].change_db);
+        }
+    }
+
+    #[test]
+    fn the_shortest_attack_is_its_own() {
+        let first = |attack_ms: f32| rms(&just(&sine(6000.0, &[(-90.0, 0.1), (-1.0, 0.1)]), Comp { attack_ms, ..plain(CompStyle::Clean) })[4800..4824]);
+        assert!(first(0.05) < 0.9 * first(0.1), "{} {}", first(0.05), first(0.1));
+    }
+
+    #[test]
+    fn hold_lasts_while_another_control_moves() {
+        let x = sine(1000.0, &[(-10.0, 1.0), (-70.0, 0.3)]);
+        for style in STYLES {
+            let c = Comp { hold_ms: 200.0, release_ms: 20.0, ..plain(style) };
+            let m = run(&x, |i| (Comp { makeup_db: i as f32 * 0.01, ..c }, None)).1;
+            assert!(m[118].change_db < 0.95 * m[99].change_db && m[129].change_db > 0.9 * m[99].change_db, "{style:?}: {} {} {}", m[99].change_db, m[118].change_db, m[129].change_db);
+        }
+    }
+
+    #[test]
+    fn hold_keeps_the_gain_still_through_a_wave() {
+        for style in STYLES {
+            for k in 0..20 {
+                let (db, hz) = (-3.0 - 0.37 * k as f32, 100.0 + 20.0 * (k % 7) as f32);
+                let c = Comp { attack_ms: 1.0, release_ms: 20.0, hold_ms: 10.0 + 7.0 * (k % 5) as f32, ..plain(style) };
+                let left = residue(&just(&sine(hz, &[(db, 4.0)]), c)[96_000..], hz);
+                assert!(left < -110.0, "{style:?} {hz} Hz at {db}: {left} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn vocals_timing_goes_by_the_sound_alone() {
+        let crest = |c: Comp| {
+            let mut st = CompState::default();
+            voice(1.2).as_chunks_mut::<FRAME>().0.iter_mut().for_each(|x| st.run(&c, None, x, &mut FxMeter::default()));
+            st.crest[0] / st.crest[1]
+        };
+        let c = plain(CompStyle::Vocal);
+        let all = [c, Comp { rms: 1.0, ..c }, Comp { threshold_db: 0.0, ..c }].map(crest);
+        assert!(all[0] > 4.0 && all == [all[0]; 3], "{all:?}");
+    }
+
+    #[test]
+    fn far_settings_ease_in() {
+        // From doing nothing to a lot, at the top of a wave.
+        let x = sine(220.0, &[(-8.0, 0.6)]);
+        for style in STYLES {
+            let to = Comp { threshold_db: -58.0, ratio: 100.0, attack_ms: 0.05, ..plain(style) };
+            let y = run(&x, |i| (if i < 41 { Comp { threshold_db: 0.0, ..to } } else { to }, None)).0;
+            assert!(fizz(&y) < -66.0, "{style:?}: {} dB above 10 kHz", fizz(&y));
+            // And half way through Punch's two stages into another style.
+            let punch = Comp { attack_ms: 100.0, ..plain(CompStyle::Punch) };
+            let y = run(&sine(220.0, &[(-50.0, 0.37), (-8.0, 0.6)]), |i| (Comp { style: if i < 41 { CompStyle::Punch } else { style }, ..punch }, None)).0;
+            assert!(fizz(&y[14_000..]) < -78.0, "Punch to {style:?}: {} dB above 10 kHz", fizz(&y[14_000..]));
         }
     }
 
@@ -860,15 +997,34 @@ mod tests {
     fn listening_plays_the_parts() {
         let x = voice(2.0);
         for style in STYLES {
-            let c = Comp { lookahead_ms: 2.0, mix: 0.7, ..plain(style) };
+            let c = Comp { lookahead_ms: 2.0, mix: 0.7, character: Character::Warm, ..plain(style) };
             let (out, gone) = (just(&x, c), run(&x, |_| (c, Some(Part::Removed))).0);
             // What it does and what it took off add up to the (late) input.
-            let left: Vec<f32> = (96..x.len()).map(|i| out[i] + gone[i] - x[i - 96]).collect();
+            let left: Vec<f32> = (2 * FRAME..x.len()).map(|i| out[i] + gone[i] - x[i - 96]).collect();
             assert!(rms(&left) < 1e-6 && rms(&gone) > 0.01, "{style:?}: {} {}", rms(&left), rms(&gone));
         }
         let c = Comp { sc_lo_hz: 1000.0, lookahead_ms: 2.0, ..plain(CompStyle::Clean) };
         let heard = run(&sine(100.0, &[(-10.0, 1.0)]), |_| (c, Some(Part::Detector))).0;
         assert!((20.0 * rms(&heard[24_000..]).log10() + 53.0).abs() < 1.0, "a 100 Hz tone 40 dB down");
+    }
+
+    #[test]
+    fn its_filters_decide_what_it_hears() {
+        let c = plain(CompStyle::Mastering);
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        for (c, f) in [
+            (Comp { sc_lo_hz: 300.0, ..c }, Biquad::new(BandKind::LowCut, 300.0, q, 0.0)),
+            (Comp { sc_hi_hz: 2000.0, ..c }, Biquad::new(BandKind::HighCut, 2000.0, q, 0.0)),
+            (Comp { sc_bell_hz: 1000.0, sc_bell_db: -9.0, sc_bell_q: 2.0, ..c }, Biquad::new(BandKind::Bell, 1000.0, 2.0, -9.0)),
+        ] {
+            for hz in [100.0, 1000.0, 4000.0] {
+                let (y, m) = run(&sine(hz, &[(-6.0, 1.0)]), |_| (c, None));
+                let level = -6.0 + f.gain_db(hz);
+                let out = 20.0 * (rms(&y[43_200..]) * 2f32.sqrt()).log10();
+                // At 4 kHz the samples can miss the top of the wave by 0.3 dB.
+                assert!((m[99].level_db - level).abs() < 0.3 && (out + 6.0 + (0.75 * (level + 30.0)).max(0.0)).abs() < 0.3, "{hz} Hz: hears {} dB, not {level}, {out} dB out", m[99].level_db);
+            }
+        }
     }
 
     #[test]
