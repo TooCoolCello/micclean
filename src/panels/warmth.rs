@@ -5,13 +5,16 @@ use crate::dsp::{Drive, Fx, Part, Warmth, warmth_curve, warmth_harmonics};
 use crate::ui::{self, Knob, KnobSize};
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
+/// What a window has besides the pictures: see `tone::height`.
+const REST: f32 = 618.0;
+
 /// Why the rest is grey without any drive.
 const OFF: &str = "Does nothing while Drive is at 0";
 
 pub fn show(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
-    super::bays(ui, &[("How it bends the sound", 320.0), ("Harmonics it adds", 320.0)], |ui, i| if i == 0 { curve(ui, w, cx) } else { harmonics(ui, w, cx) });
+    super::bays(ui, &[("How it bends the sound", 320.0), ("Harmonics it adds to a 200 Hz note", 320.0)], |ui, i| if i == 0 { curve(ui, w, cx) } else { harmonics(ui, w, cx) });
     let on = w.amount > 0.0;
-    super::bays(ui, &[("Drive", 326.0), ("What gets driven", 212.0), ("What comes out", 212.0)], |ui, i| match i {
+    super::bays(ui, &[("Drive", 352.0), ("What gets driven", 212.0), ("What comes out", 212.0)], |ui, i| match i {
         0 => drive(ui, w),
         1 => {
             ui.add_enabled_ui(on, |ui| driven(ui, w));
@@ -38,10 +41,17 @@ fn drive(ui: &mut egui::Ui, w: &mut Warmth) {
             .on_hover_text("How hard your voice is pushed into the curve. More drive, more harmonics.");
         ui.add_enabled_ui(w.amount > 0.0, |ui| {
             Knob::new("Even", &mut w.even, 0.0, 1.0, 0.01, 0.3, "%")
+                .beside(KnobSize::Large)
                 .percent()
                 .show(ui)
                 .on_hover_text("Bends one side of the wave more than the other. That adds even harmonics, above all the octave over your note: fuller rather than edgier.")
                 .on_disabled_hover_text(OFF);
+        });
+        // Its delay is there at any drive, so it can always be turned off.
+        let late = Fx::Warmth(*w).latency_ms();
+        tone::beside(ui, 94.0, |ui| {
+            super::switch(ui, &mut w.smooth, "Smooth").on_hover_text("Works at twice the rate, so nothing folds back down as grit. For high drive and bright voices.");
+            tone::note(ui, &if late > 0.0 { format!("Adds {late:.2} ms of delay") } else { "Adds no delay".into() });
         });
     });
 }
@@ -86,10 +96,6 @@ fn result(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
                 .on_disabled_hover_text(OFF);
         });
     });
-    // Its delay is there at any drive, so it can always be turned off.
-    super::switch(ui, &mut w.smooth, "Smooth").on_hover_text("Works at twice the rate, so nothing folds back down as grit. For high drive and bright voices.");
-    let late = Fx::Warmth(*w).latency_ms();
-    tone::note(ui, &if late > 0.0 { format!("Adds {late:.2} ms of delay") } else { "Adds no delay".into() });
     cx.listen_button(ui, "Hear what's added", Part::Removed);
 }
 
@@ -99,19 +105,18 @@ fn result(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
 fn curve(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
     const N: usize = 96;
     let pal = ui::pal(ui);
-    let (rect, resp, painter) = tone::picture(ui);
+    let (rect, resp, painter) = tone::picture(ui, REST);
     let resp = resp.on_hover_text("The dashed line is an unchanged sound. The further the curve leaves it, the more harmonics it makes.");
     let at = |x: f32, y: f32| rect.center() + Vec2::new(x * rect.width(), -y.clamp(-1.0, 1.0) * rect.height()) / 2.0;
-    let small = FontId::proportional(10.0);
-    for (v, label) in [(0.0, ""), (0.25, "−12"), (0.5, "−6")] {
-        for v in [v, -v] {
-            painter.vline(at(v, 0.0).x, rect.y_range(), Stroke::new(1.0, pal.divider));
-            painter.hline(rect.x_range(), at(0.0, v).y, Stroke::new(1.0, pal.divider));
-        }
-        painter.text(Pos2::new(at(v, 0.0).x + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, label, small.clone(), pal.text2);
+    for (v, db) in [(-0.5, "−6"), (-0.25, "−12"), (0.0, ""), (0.25, "−12"), (0.5, "−6")] {
+        let (x, y) = (at(v, 0.0).x, at(0.0, v).y);
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, pal.divider));
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, pal.divider));
+        tone::label(&painter, &pal, Pos2::new(x + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, db);
+        tone::label(&painter, &pal, Pos2::new(rect.left() + 5.0, y - 1.0), Align2::LEFT_BOTTOM, db);
     }
-    painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, "in, dB", small.clone(), pal.text2);
-    painter.text(rect.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "out", small, pal.text2);
+    tone::label(&painter, &pal, rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, "in, dB");
+    tone::label(&painter, &pal, rect.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "out, dB");
     painter.extend(Shape::dashed_line(&[at(-1.0, -1.0), at(1.0, 1.0)], Stroke::new(1.0, pal.text2.gamma_multiply(0.6)), 3.0, 3.0));
 
     let line = tone::once(ui, "Warmth's curve", *w, || (0..=N).map(|i| i as f32 / N as f32 * 2.0 - 1.0).map(|x| (x, warmth_curve(w, x))).collect::<Vec<_>>());
@@ -133,14 +138,14 @@ fn curve(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
 fn harmonics(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
     const LOWEST: f32 = -90.0;
     let pal = ui::pal(ui);
-    let (rect, resp, painter) = tone::picture(ui);
+    let (rect, resp, painter) = tone::picture(ui, REST);
+    let resp = resp.on_hover_text("For a steady note at −14 dB, measured against it. The even ones sound full, the odd ones edgy.");
     let y = |db: f32| rect.top() + 18.0 + (rect.height() - 36.0) * (db / LOWEST).clamp(0.0, 1.0);
     let small = FontId::proportional(10.0);
     for db in [0.0, -20.0, -40.0, -60.0, -80.0] {
         painter.hline(rect.x_range(), y(db), Stroke::new(1.0, pal.divider));
         painter.text(Pos2::new(rect.right() - 4.0, y(db) - 1.0), Align2::RIGHT_BOTTOM, tone::signed(db, 0), small.clone(), pal.text2);
     }
-    painter.text(rect.left_top() + Vec2::new(5.0, 3.0), Align2::LEFT_TOP, "of a steady 200 Hz note at −14 dB", small.clone(), pal.text2);
     let made = tone::once(ui, "Warmth's harmonics", *w, || warmth_harmonics(w));
     let step = (rect.width() - 30.0) / 6.0;
     for (i, &db) in made.iter().enumerate() {
@@ -154,8 +159,12 @@ fn harmonics(ui: &mut egui::Ui, w: &Warmth, cx: &Cx) {
         painter.text(Pos2::new(x, rect.bottom() - 3.0), Align2::CENTER_BOTTOM, ["2nd", "3rd", "4th", "5th", "6th", "7th"][i], small.clone(), pal.text2);
     }
     let added = ui::eased(ui, resp.id.with("added"), cx.fx.level_db.max(-90.0), 0.25);
-    let now = if cx.on && added > -89.0 { format!("your voice now: {} dB in all", tone::signed(added, 0)) } else { "your voice now: none".into() };
-    tone::legend(ui, &[(pal.warn, "even"), (pal.accent, "odd"), (pal.seg, &now)]);
+    let now = if cx.on && added > -89.0 {
+        format!("now {:.0} dB {} your voice", added.abs(), if added > 0.0 { "over" } else { "under" })
+    } else {
+        "now none".into()
+    };
+    tone::legend(ui, &[(pal.warn, "even"), (pal.accent, "odd"), (egui::Color32::TRANSPARENT, &now)]);
 }
 
 #[cfg(test)]
