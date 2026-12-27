@@ -176,11 +176,11 @@ struct GruState {
 }
 
 /// This frame and the one before, for the convolutions that look back.
-struct Two<const F: usize>(Box<Al<[[Row; F]; 2]>>, usize);
+struct Two<const F: usize>(Al<[[Row; F]; 2]>, usize);
 
 impl<const F: usize> Two<F> {
     fn new() -> Self {
-        Two(Box::new(Al([[ZERO; F]; 2])), 0)
+        Two(Al([[ZERO; F]; 2]), 0)
     }
     /// (last frame's rows, this frame's to fill)
     #[inline(always)]
@@ -303,6 +303,7 @@ impl Default for Dfn {
 }
 
 impl Dfn {
+    /// Takes the best instruction set this CPU has. Not for the audio thread.
     pub fn new() -> Self {
         Self::with(Set::all()[0])
     }
@@ -313,6 +314,9 @@ impl Dfn {
         let zero = Complex::default();
         use std::f64::consts::FRAC_PI_2;
         let net = Net::new();
+        // the weights are a part of the exe that Windows reads in when it's touched: do that here,
+        // not in the middle of a frame
+        std::hint::black_box(FILE.0.iter().step_by(4096).fold(0, |a: u8, b| a.wrapping_add(*b)));
         Dfn {
             skip: true,
             st: Box::new(State::new(&net)),
@@ -333,9 +337,12 @@ impl Dfn {
         }
     }
 
-    /// Back to how `new` left it. Allocates: not for the audio thread.
+    /// Forgets everything it heard.
+    #[allow(dead_code)] // nothing in the app needs it yet
     pub fn reset(&mut self) {
-        *self = Dfn { skip: self.skip, ..Self::with(self.set) };
+        *self.st = State::new(&self.net);
+        (self.last, self.tail) = ([0.0; HOP], [0.0; HOP]);
+        self.past = [[Complex::default(); DF]; 5];
     }
 
     /// One frame. `wet[k]` is how much of bin k (50 Hz each) is the cleaned sound: 1 all of it, 0 the

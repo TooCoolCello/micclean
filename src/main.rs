@@ -3611,7 +3611,7 @@ impl App {
                             ui.add_space(6.0);
                             let note = match (pr.denoiser, &deep_state) {
                                 (Denoiser::RNNoise, _) => "Light on CPU and gentle on held sung notes.".to_string(),
-                                (Denoiser::DeepFilterNet, (true, _)) => "Cleaner voice in loud rooms (~10% of one CPU core).".to_string(),
+                                (Denoiser::DeepFilterNet, (true, _)) => "Cleaner voice in loud rooms (~3% of one CPU core).".to_string(),
                                 (Denoiser::DeepFilterNet, (_, Some(e))) => format!("DeepFilterNet failed ({e}); running RNNoise."),
                                 (Denoiser::DeepFilterNet, _) => "Loading DeepFilterNet… RNNoise runs until ready.".to_string(),
                             };

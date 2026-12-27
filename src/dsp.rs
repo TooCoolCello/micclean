@@ -2,6 +2,7 @@
 //! hop): denoise -> voice gate -> auto level -> EQ -> de-esser -> compressor -> limiter.
 //! Echo cancellation runs before this, in audio.rs, because it needs the speaker signal.
 
+use crate::dfn::Dfn;
 use nnnoiseless::DenoiseState;
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
@@ -58,32 +59,18 @@ pub enum Denoiser {
     /// RNNoise: light on the CPU.
     #[default]
     RNNoise,
-    /// DeepFilterNet 3, its low-latency model: a cleaner voice in loud rooms for about 10% of
+    /// DeepFilterNet 3, its low-latency model: a cleaner voice in loud rooms for about 3% of
     /// one CPU core. Same 10 ms delay as RNNoise.
     DeepFilterNet,
 }
 
 /// DeepFilterNet with its model loaded. The GUI loads it and keeps a handle until it exits,
 /// so the audio thread never frees it, and never waits on the lock: the GUI never takes it.
-pub type Deep = Arc<Mutex<DeepFilter>>;
+pub type Deep = Arc<Mutex<Dfn>>;
 
-/// DeepFilterNet's model and running state, made movable to the thread that runs it.
-pub struct DeepFilter(df::tract::DfTract);
-
-// SAFETY: what isn't Send inside (tract's Rc'd tensors and op states) is all made by
-// DfTract::new and kept inside it: its Rc clones only ever go into its own models' states.
-// Nothing outside holds one, so moving the whole thing moves every clone with it, and the
-// Mutex in `Deep` keeps it to one thread at a time.
-unsafe impl Send for DeepFilter {}
-
-/// Loads DeepFilterNet (about a third of a second: never on the audio thread).
+/// Loads DeepFilterNet: a few milliseconds, more when the exe has to come from the disk.
 pub fn load_deep() -> Result<Deep, String> {
-    use df::tract::{DfParams, DfTract, RuntimeParams};
-    let d = DfTract::new(DfParams::default(), &RuntimeParams::default_with_ch(1)).map_err(|e| e.to_string())?;
-    if d.hop_size != FRAME || d.sr != SR as usize {
-        return Err(format!("DeepFilterNet runs {} samples at {} Hz", d.hop_size, d.sr));
-    }
-    Ok(Arc::new(Mutex::new(DeepFilter(d))))
+    Ok(Arc::new(Mutex::new(Dfn::new())))
 }
 
 /// Most effects the rack holds.
@@ -622,11 +609,10 @@ pub struct Chain {
     rnn: Box<DenoiseState<'static>>,
     dry: [f32; FRAME], // raw frame delayed by RNNoise's one-frame latency
     mix: f32,
-    /// DeepFilterNet once the GUI has it loaded (render loads its own), with its in and out
-    /// buffers, how much of its output is in the denoised sound (it fades in and out over a
-    /// frame) and how many frames it has run in a row.
+    /// DeepFilterNet once the GUI has it loaded (render loads its own), how much of its output is
+    /// in the denoised sound (it fades in and out over a frame) and how many frames it has run in
+    /// a row.
     pub deep: Option<Deep>,
-    deep_io: (ndarray::Array2<f32>, ndarray::Array2<f32>),
     deep_mix: f32,
     deep_run: u32,
     pitch: Pitch,
@@ -660,7 +646,6 @@ impl Default for Chain {
             dry: [0.0; FRAME],
             mix: 1.0,
             deep: None,
-            deep_io: (ndarray::Array2::zeros((1, FRAME)), ndarray::Array2::zeros((1, FRAME))),
             deep_mix: 0.0,
             deep_run: 0,
             pitch: Pitch::default(),
@@ -772,8 +757,7 @@ impl Chain {
 
     /// DeepFilterNet, when it's picked and loaded, in place of RNNoise's output in `wet`. Both
     /// are one frame late, so they line up. Its first frames after a pause still carry what it
-    /// heard before it, so they're left out. ponytail: it allocates a little each frame
-    /// (inside the library); a worker thread if that ever shows up as dropouts.
+    /// heard before it, so they're left out.
     fn deep_step(&mut self, p: &Params, x: &[f32], wet: &mut [f32; FRAME]) {
         let want = p.denoiser == Denoiser::DeepFilterNet && p.denoise && !p.bypass;
         let lock = self.deep.as_ref().filter(|_| want || self.deep_mix > 0.0).and_then(|d| d.try_lock().ok());
@@ -781,12 +765,8 @@ impl Chain {
             (self.deep_mix, self.deep_run) = (0.0, 0);
             return;
         };
-        let (inp, out) = &mut self.deep_io;
-        inp.iter_mut().zip(x).for_each(|(a, b)| *a = *b);
-        if d.0.process(inp.view(), out.view_mut()).is_err() {
-            (self.deep_mix, self.deep_run) = (0.0, 0);
-            return;
-        }
+        let mut out = [0.0; FRAME];
+        d.process(x.first_chunk().expect("a whole frame"), &[1.0; FRAME + 1], &mut out);
         self.deep_run = self.deep_run.saturating_add(1);
         let target = if want && self.deep_run > 10 { 1.0 } else { 0.0 };
         for (i, (w, o)) in wet.iter_mut().zip(out.iter()).enumerate() {

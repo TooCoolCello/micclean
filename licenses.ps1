@@ -31,6 +31,8 @@ foreach ($platform in 'x86_64-pc-windows-msvc', 'aarch64-apple-darwin', 'x86_64-
     }
 }
 $shipped.Remove($root)
+# Only the tests use DeepFilterNet's library, but the weights in assets\dfn3.bin are its model.
+$pkgs.Values | Where-Object name -eq 'deep_filter' | ForEach-Object { $shipped[$_.id] = $true }
 $list = $shipped.Keys | ForEach-Object { $pkgs[$_] } | Sort-Object name, version
 
 function LicenseFiles($p) {

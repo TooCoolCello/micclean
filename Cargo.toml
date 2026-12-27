@@ -19,11 +19,7 @@ winresource = "0.1"
 [dependencies]
 clap-sys = "0.5"
 cpal = "0.18"
-# DeepFilterNet's noise removal with its low-latency model built in. Not on crates.io (the
-# model is too big for it), so straight from its repo at the release tag.
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract", "default-model-ll"] }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
-ndarray = "0.15" # DeepFilterNet takes its frames as these
 nnnoiseless = "0.5"
 raw-window-handle = "0.6"
 realfft = "3.5.1"
@@ -48,7 +44,11 @@ egui = { version = "0.37", default-features = false, features = ["monochrome_emo
 libc = "0.2" # local time, thread priority, user id
 
 [dev-dependencies]
+# The original DeepFilterNet, which src/dfn.rs is tested against. Not on crates.io (the model is
+# too big for it), so straight from its repo at the release tag.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract", "default-model-ll"] }
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] } # the Mac icon test
+ndarray = "0.15" # deep_filter takes its frames as these
 png = "0.18" # writes the Mac app icon (assets/micclean.icns), in a test like the .ico
 
 # sonora with one change: AudioProcessingBuilder::aec3_config, so MicClean can tune the echo

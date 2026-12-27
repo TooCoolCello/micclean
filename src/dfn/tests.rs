@@ -178,8 +178,18 @@ fn never_allocates() {
                 x.as_chunks::<HOP>().0.iter().for_each(|h| _ = d.process(h, &WET, &mut o));
             }
         }
+        d.reset();
         assert_eq!(ALLOCATED.get(), before, "{set:?}");
     }
+}
+
+#[test]
+fn reset_is_like_new() {
+    let x = &signals(60)[0].1;
+    let mut d = Dfn::new();
+    let first = ours(&mut d, x);
+    d.reset();
+    assert!(ours(&mut d, x) == first);
 }
 
 /// NaN, infinity, the loudest input there is (debug builds panic if a sum overflows), denormals and
