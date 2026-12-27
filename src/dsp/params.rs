@@ -30,7 +30,7 @@ pub struct Params {
     /// How steeply it turns down what's under the threshold: 100 is a gate (straight to the
     /// floor), 2 an expander (1 dB under the threshold comes out 2 dB under).
     pub gate_ratio: f32,
-    /// Width of the soft corner around the threshold.
+    /// Width of the soft corner under the threshold (what's over it is never touched).
     pub gate_knee_db: f32,
     /// How long before a word it starts to open.
     pub gate_lookahead_ms: f32,
@@ -88,7 +88,8 @@ pub struct Limiter {
     /// How far ahead it sees a peak coming, so it can turn down smoothly instead of at once.
     /// Adds that much delay.
     pub lookahead_ms: f32,
-    /// Also catch peaks between samples, that only appear once the sound is played.
+    /// Also catch peaks between samples, that only appear once the sound is played. Needs a
+    /// third of a millisecond of delay at least.
     pub true_peak: bool,
     /// The release follows the sound: quick after a click, slow under steady loudness.
     pub auto_release: bool,
@@ -655,7 +656,9 @@ impl Params {
     /// The delay the settings add on top of noise removal's 10 ms.
     pub fn latency_ms(&self) -> f32 {
         let rack = self.rack.iter().flatten().filter(|s| s.on).map(|s| s.fx.latency_ms()).sum::<f32>();
-        if self.bypass { 0.0 } else { rack + self.limiter.lookahead_ms }
+        // Whole samples, as the gate and the clip guard count them.
+        let gate = if self.gate { (self.gate_lookahead_ms * 48.0).round() / 48.0 } else { 0.0 };
+        if self.bypass { 0.0 } else { gate + rack + self.limiter.delay() as f32 / 48.0 }
     }
 
     /// An id no effect in the rack has.

@@ -19,6 +19,8 @@ pub(crate) mod tests;
 pub use analysis::{Analyzer, Kind, Learner, NoiseProfile, Profile, Profiles, Scope, Side};
 pub use comp::{comp_curve_db, comp_out_db};
 pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, match_bands};
+pub use gate::{NOT_VOICE_DB, gate_curve_db};
+pub use level::limit_curve_db;
 pub use math::db2lin;
 pub use params::*;
 pub use sat::AIR_MAX_DB;
@@ -131,6 +133,8 @@ pub enum Listen {
     Off,
     /// What noise removal takes out.
     Denoise,
+    /// Part of the gate. Everything after it is skipped.
+    Gate(Part),
     /// Part of the effect with this Slot::id. The effects after it are skipped.
     Fx(u32, Part),
 }
@@ -356,8 +360,9 @@ impl Chain {
             // Your mic at your input gain, nothing cleaned, but still through the clip guard:
             // a quiet mic turned up 30 dB mustn't clip hard into Discord.
             (self.class, self.meters.noise_match) = (None, None);
-            self.gate.bypass();
-            (self.meters.gate_open, self.meters.reason) = (true, "bypassed");
+            self.gate.bypass(x);
+            self.agc.bypass(x);
+            (self.meters.gate_open, self.meters.gate_gain_db, self.meters.reason) = (true, 0.0, "bypassed");
             self.meters.fx = Default::default();
             self.limit(x, p);
             return;
@@ -376,12 +381,18 @@ impl Chain {
             return;
         }
 
+        self.gate.listen = match self.listen {
+            Listen::Gate(part) => Some(part),
+            _ => None,
+        };
         let voice = self.gate.run(p, class, vad, self.pitch.singing(), x, &mut self.meters);
-        if p.agc {
-            self.agc.run(p, voice, self.meters.gate_level_db, x);
+        if self.gate.listen.is_some() {
+            self.agc.bypass(x);
+            self.limit(x, p);
+            return;
         }
         // Off keeps its gain for later: holding "hear it off" mustn't make it climb again from 0.
-        // ponytail: switching back on jumps straight to that gain; ramp it if anyone hears a step.
+        self.agc.run(p, voice, x);
         self.meters.agc_db = if p.agc { self.agc.gain_db } else { 0.0 };
 
         // The rack, in order. Its effects' state follows them when they move.
@@ -448,8 +459,10 @@ impl Chain {
 
     /// Output gain (none in bypass) and the clip guard.
     fn limit(&mut self, x: &mut [f32], p: &Params) {
-        self.meters.lim_db = self.lim.run(&p.limiter, if p.bypass { 0.0 } else { p.output_gain_db }, x);
-        self.meters.out_db = peak_db(x);
+        // Bypass adds no delay either.
+        let l = if p.bypass { Limiter { lookahead_ms: 0.0, true_peak: false, ..p.limiter } } else { p.limiter };
+        self.meters.lim_db = self.lim.run(&l, if p.bypass { 0.0 } else { p.output_gain_db }, x);
+        self.meters.out_db = 20.0 * level::peak(x).max(1e-6).log10();
         if self.viz {
             self.an_out.push(x);
             self.an_out.run();
