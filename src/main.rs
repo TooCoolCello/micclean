@@ -1986,6 +1986,13 @@ impl App {
         if ctx.cumulative_frame_nr() < 2 {
             ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(false));
         }
+        // Closed and set up, it only has to exist: an immediate one is cleared and swapped with
+        // each frame of the main window. When that goes to the tray it's immediate again, so that
+        // a click there draws it at once.
+        if !self.tray_popup_open && !self.hidden && self.tray_popup_dark == Some(ctx.theme() == egui::Theme::Dark) {
+            ctx.show_viewport_deferred(id, builder, |_, _| {});
+            return;
+        }
 
         let (mut open_main, mut quit_app, mut start_close) = (false, false, false);
         let mut loud_delta: f32 = 0.0;
