@@ -978,6 +978,7 @@ pub struct Knob<'a> {
     pub default: f32,
     pub unit: &'a str,
     pub size: KnobSize,
+    pub beside: KnobSize,
     pub log: bool,
     pub bipolar: bool,
     pub percent: bool,
@@ -995,6 +996,7 @@ impl<'a> Knob<'a> {
             default,
             unit,
             size: KnobSize::Medium,
+            beside: KnobSize::Small,
             log: false,
             bipolar: min < 0.0 && max > 0.0,
             percent: false,
@@ -1004,6 +1006,12 @@ impl<'a> Knob<'a> {
 
     pub fn size(mut self, size: KnobSize) -> Self {
         self.size = size;
+        self
+    }
+
+    /// The biggest knob in its row, to line up with its dial and value.
+    pub fn beside(mut self, size: KnobSize) -> Self {
+        self.beside = size;
         self
     }
 
@@ -1105,7 +1113,8 @@ impl<'a> Knob<'a> {
         let id = id.with("typing");
         let Some(mut text) = ui.data(|d| d.get_temp::<String>(id)) else { return false };
         let edit = egui::TextEdit::singleline(&mut text).id(id.with("box")).font(semibold(12.0)).horizontal_align(Align::Center);
-        let r = ui.add(edit.desired_width(self.size.col_width() - 16.0));
+        ui.spacing_mut().interact_size.y = 0.0; // as tall as the value it stands in for
+        let r = ui.add(edit.margin(Margin::symmetric(7, 3)).desired_width(self.size.col_width()));
         if !r.has_focus() && !r.lost_focus() {
             r.request_focus();
             let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
@@ -1114,7 +1123,9 @@ impl<'a> Knob<'a> {
             state.store(ui.ctx(), r.id);
         }
         if r.lost_focus() {
+            // Left as it was it stays exact: the text is rounded.
             if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && text != self.format(*self.value).replace('−', "-")
                 && let Some(v) = self.parse(&text)
             {
                 *self.value = v;
@@ -1132,6 +1143,10 @@ impl<'a> Knob<'a> {
         let col_w = self.size.col_width();
         let enabled = ui.is_enabled();
 
+        // A column doesn't wrap by itself: it would run out of the bay.
+        if ui.layout().main_wrap() && ui.available_size_before_wrap().x < col_w {
+            ui.end_row();
+        }
         ui.vertical(|ui| {
             ui.set_width(col_w);
             ui.spacing_mut().item_spacing.y = 5.0;
@@ -1148,6 +1163,8 @@ impl<'a> Knob<'a> {
                 );
 
                 // Rotary dial + segmented LED ring
+                let pad = ((self.beside.px() - d) / 2.0).max(0.0);
+                ui.add_space(pad);
                 let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(d), Sense::click_and_drag());
                 let drag_id = resp.id.with("knob_drag");
                 let mut changed = false;
@@ -1283,8 +1300,12 @@ impl<'a> Knob<'a> {
                 }
 
                 // Value badge underneath: click it to type a value
+                ui.add_space(pad);
+                let was = *self.value;
                 if enabled && self.typed(ui, resp.id) {
-                    resp.mark_changed();
+                    if *self.value != was {
+                        resp.mark_changed();
+                    }
                     return resp;
                 }
                 let badge = egui::Frame::new()
