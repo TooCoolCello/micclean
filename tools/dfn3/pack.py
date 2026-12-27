@@ -13,9 +13,10 @@ from onnx import numpy_helper
 # Whole-number steps per unit of a GRU's input and state: encoder, band decoder (2), filter decoder (3).
 STEPS = [1024, 512, 512, 512, 512, 512]
 # An input waits until its column would move the gates by this much (rms), per GRU: upper bits for the
-# input and the state, then the lower bits. Tuned on noisy speech and singing for the error against the
-# original model per byte read. Times 10 reads a third less and matches the original about 17 dB worse,
-# times 30 half and about 25 dB; neither moved SI-SDR or PESQ on the 15 clips tried.
+# input and the state, then the lower bits. The table is tuned on noisy speech and singing for the error
+# against the original model per byte read. The factors under it are how far that can be stretched before
+# it can be heard: on 315 clips of talking and singing they cost no more than 0.02 PESQ and no notes, for
+# 30% less time. Past them it breaks: the band decoder at 60 (hiss stays), the filter decoder at 300.
 WAIT = np.array([
     [1.51e-5, 2.01e-5, 7.25e-5, 1.79e-5],
     [3.38e-4, 1.45e-3, 3.22e-4, 6.89e-4],
@@ -23,7 +24,7 @@ WAIT = np.array([
     [3.46e-5, 7.49e-5, 8.84e-6, 7.50e-5],
     [1.07e-4, 1.36e-4, 1.09e-4, 1.21e-4],
     [8.41e-5, 1.04e-4, 6.02e-5, 8.32e-5],
-])
+]) * np.array([[50], [15], [15], [100], [100], [100]])
 
 def load(archive):
     """Every weight by graph and by the output it's used for: .w and .b, a GRU's W, R and B."""

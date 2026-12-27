@@ -24,6 +24,7 @@ pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_respons
 pub use gate::gate_curve_db;
 pub use level::limit_curve_db;
 pub use math::db2lin;
+pub use noise::NOISE_BANDS;
 pub use params::*;
 pub use sat::{AIR_MAX_DB, air_response_db, warmth_curve, warmth_harmonics};
 
@@ -296,7 +297,7 @@ impl Chain {
         assert_eq!(x.len(), FRAME);
         self.meters.frames += 1;
         let g = db2lin(p.input_gain_db);
-        x.iter_mut().for_each(|s| *s *= g);
+        x.iter_mut().for_each(|s| *s = if s.is_finite() { *s * g } else { 0.0 });
         self.meters.in_db = peak_db(x);
 
         self.an_in.push(x);

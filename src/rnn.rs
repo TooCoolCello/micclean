@@ -313,9 +313,6 @@ impl State {
 }
 
 pub struct Rnn {
-    /// How much louder than it is the network hears the sound; what comes out keeps its level. Can
-    /// change any time.
-    pub level: f32,
     set: Set,
     t: Box<Tables>,
     st: Box<State>,
@@ -328,7 +325,7 @@ impl Rnn {
     }
 
     fn with(set: Set) -> Self {
-        Rnn { level: 1.0, set, t: Box::new(Tables::new()), st: Box::new(State::new()) }
+        Rnn { set, t: Box::new(Tables::new()), st: Box::new(State::new()) }
     }
 
     /// Forgets everything it heard.
@@ -347,7 +344,7 @@ impl Rnn {
         if first {
             (st.noise, st.denoise, st.gain) = ([0.0; 48], [0.0; 96], [0.0; 32]);
         }
-        let voice = run(self.set, &self.t, st, Job::Clean(self.level));
+        let voice = run(self.set, &self.t, st, Job::Clean);
         shape(&st.raw, &mut st.made, voice);
         if first {
             // something else made the last sound: what this one fades in over is the input, as much
@@ -368,7 +365,7 @@ impl Rnn {
     pub fn voice(&mut self, x: &[f32; HOP]) -> f32 {
         self.take(x);
         self.st.idle = true;
-        run(self.set, &self.t, &mut self.st, Job::Listen(self.level))
+        run(self.set, &self.t, &mut self.st, Job::Listen)
     }
 
     fn take(&mut self, x: &[f32; HOP]) {
@@ -381,9 +378,8 @@ impl Rnn {
 }
 
 enum Job<'a> {
-    /// At this `Rnn::level`.
-    Listen(f32),
-    Clean(f32),
+    Listen,
+    Clean,
     Sound(&'a mut [f32; HOP]),
 }
 
@@ -418,17 +414,13 @@ fn run(set: Set, t: &Tables, st: &mut State, job: Job) -> f32 {
 /// instruction sets.
 #[inline(always)]
 fn work<S: Simd>(t: &Tables, st: &mut State, job: Job) -> f32 {
-    let (level, made) = match job {
-        Job::Listen(level) => (level, false),
-        Job::Clean(level) => (level, true),
-        Job::Sound(out) => {
-            sound::<S>(t, st, out);
-            return 0.0;
-        }
-    };
-    let heard = listen::<S>(t, st, level * level);
+    if let Job::Sound(out) = job {
+        sound::<S>(t, st, out);
+        return 0.0;
+    }
+    let heard = listen::<S>(t, st);
     let voice = if heard { probability::<S>(t, st) } else { 0.0 };
-    if made {
+    if let Job::Clean = job {
         if heard {
             clean::<S>(t, st);
         } else {
@@ -439,10 +431,9 @@ fn work<S: Simd>(t: &Tables, st: &mut State, job: Job) -> f32 {
     voice
 }
 
-/// The input's features, its energy taken `louder` times, and the spectra they come from. False when
-/// there's as good as nothing to hear.
+/// The input's features, and the spectra they come from. False when there's as good as nothing to hear.
 #[inline(always)]
-fn listen<S: Simd>(t: &Tables, st: &mut State, louder: f32) -> bool {
+fn listen<S: Simd>(t: &Tables, st: &mut State) -> bool {
     high_pass(t, st);
     let lag = st.pitch.find::<S>(&st.past, &mut st.half, &mut st.time, &mut st.freq);
 
@@ -472,9 +463,9 @@ fn listen<S: Simd>(t: &Tables, st: &mut State, louder: f32) -> bool {
     let mut loud = e[0];
     for b in 0..32 {
         st.alike[b] = alike[b] / (0.001 + e[0][b] * e[1][b]).sqrt();
-        loud[b] = loud[b] * louder + 0.01;
+        loud[b] += 0.01;
     }
-    if e[0].iter().sum::<f32>() * louder < 0.04 {
+    if e[0].iter().sum::<f32>() < 0.04 {
         return false;
     }
 

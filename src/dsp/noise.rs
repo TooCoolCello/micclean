@@ -16,12 +16,11 @@ const BIN: f32 = 50.0;
 type Bins = [Complex32; BINS];
 /// Frames DeepFilterNet runs unheard after a pause: they still carry what it heard before it.
 const WARM: u32 = 10;
-
-/// EXPERIMENTS ONLY.
-pub fn knob(i: usize, d: f32) -> f32 {
-    static T: std::sync::LazyLock<Vec<Option<f32>>> = std::sync::LazyLock::new(|| (0..40).map(|i| std::env::var(format!("T{i}")).ok().map(|v| v.parse().unwrap())).collect());
-    T[i].unwrap_or(d)
-}
+/// Frames without a voice or a note until DeepFilterNet may leave out work on what it takes for noise:
+/// any sooner and soft notes start late.
+const IDLE: u32 = 100;
+/// How far down an empty room goes at least, dB.
+const EMPTY_DB: f32 = 30.0;
 
 pub struct Noise {
     rnn: Rnn,
@@ -93,14 +92,12 @@ impl Noise {
         let now = Now { p, pitch: &self.pitch, keep: class == Some(Match::Keep), viz };
 
         let mut wet = [0.0; FRAME];
-        self.rnn.level = if knob(0, 0.0) > 0.0 { gain } else { 1.0 };
         let vad = if light { self.rnn.process(&input, |x, y, vad| guard.run(&now, true, vad, x, y, meters), &mut wet) } else { self.rnn.voice(&input) };
 
         if heard && (deep || self.deep_mix > 0.0) {
             self.dfn.level = gain;
             self.dfn.hold = guard.age <= 5;
-            guard.busy = if vad >= knob(2, 0.3) || f0.is_some() || guard.miss <= 5 { 0 } else { guard.busy + 1 };
-            self.dfn.skip = guard.busy > knob(1, 1e9) as u32;
+            self.dfn.skip = guard.idle > IDLE && vad < 0.3 && f0.is_none();
             let used = self.deep_mix.max(deep_to) > 0.0;
             let mut full = [0.0; FRAME];
             self.dfn.process(&input, |x, y, _| if used { guard.run(&now, !light, vad, x, y, meters) }, &mut full);
@@ -169,16 +166,14 @@ impl Level {
         let now = x.iter().map(|s| s * s).sum::<f32>() / FRAME as f32;
         if voiced && now.is_finite() {
             self.frames = (self.frames + 1.0).min(MEMORY);
-            // far quieter than the voice so far: someone else's, or the end of a note
-            let far = self.frames == MEMORY && now < 0.06 * self.voice;
-            self.voice += (now - self.voice) / self.frames * if far { 0.1 } else { 1.0 };
+            self.voice += (now - self.voice) / self.frames;
         }
     }
 
     fn gain(&mut self, p: &Params) -> f32 {
         let want = if p.denoise_auto_level { (VOICE_DB - 10.0 * (self.voice + 1e-12).log10()).clamp(-10.0, 40.0) } else { p.denoise_level_db };
-        let speed = knob(3, 0.05);
-        self.gain_db += (want - self.gain_db).clamp(-speed, speed);
+        // 10 dB a second
+        self.gain_db += (want - self.gain_db).clamp(-0.1, 0.1);
         db2lin(self.gain_db)
     }
 }
@@ -192,6 +187,8 @@ struct Now<'a> {
     viz: bool,
 }
 
+/// How long a pitch has to last to be a held note, frames.
+const HELD: u32 = 12;
 /// Most harmonics a note has: 70 Hz is the lowest, 20 kHz the highest looked at.
 const HARMONICS: usize = 288;
 const TOP: usize = 400;
@@ -219,14 +216,15 @@ struct Guard {
     age: u32,
     /// How loud each harmonic of it came out last.
     was: [f32; HARMONICS],
-    /// 0 to 1 while nobody has said or sung anything for a moment.
-    quiet: f32,
-    /// What `denoise_smooth` last left of each bin.
-    left: [f32; BINS],
+    /// For how many frames nobody has said or sung anything, and how much this is only the room,
+    /// 0 to 1.
+    idle: u32,
+    empty: f32,
+    /// The voice detector's last peak, falling: a whisper keeps it jumping, clicks and hum don't.
+    hint: f32,
     /// How much of the noise removal each bin gets, and the settings it was worked out from.
     amount: [f32; BINS],
     amount_for: [f32; 6],
-    busy: u32,
 }
 
 impl Default for Guard {
@@ -243,11 +241,11 @@ impl Default for Guard {
             f0: 0.0,
             age: 99,
             was: [0.0; HARMONICS],
-            quiet: 0.0,
-            left: [0.0; BINS],
+            idle: 0,
+            empty: 0.0,
+            hint: 0.0,
             amount: [1.0; BINS],
             amount_for: [1.0; 6],
-            busy: 0,
         }
     }
 }
@@ -307,7 +305,6 @@ impl Guard {
         if self.seen == 0 && self.room[1] == 0.0 {
             self.room = self.power;
         }
-        let start = (now.p.denoise_note_ms / 10.0).round() as u32;
         let f0 = self.follow(now.pitch);
         if let Some(f0) = f0 {
             let (mut loud, mut room) = (0.0, 0.0);
@@ -319,15 +316,16 @@ impl Guard {
             }
             self.latched |= vad >= 0.5 || loud > 10.0 * room;
             // one that rings out clearly counts almost at once
-            if self.cost < 0.06 && loud > 30.0 * room && self.run + 11 >= start {
-                self.run = self.run.max(start);
+            if self.cost < 0.06 && loud > 30.0 * room {
+                self.run = self.run.max(HELD);
             }
         }
-        let held = self.miss <= 5 && self.run >= start && self.latched;
+        self.hint = vad.max(self.hint * 0.97);
+        let held = self.miss <= 5 && self.run >= HELD && self.latched;
         if vad < 0.3 && !held {
             self.seen = self.seen.saturating_add(1);
             // half a second or so, and slower while something has a pitch
-            let step = (1.0 / self.seen as f32).max(0.02) * if f0.is_some() && self.seen > 20 { 0.1 } else { 1.0 };
+            let step = (1.0 / self.seen as f32).max(0.02) * if (f0.is_some() || self.hint > 0.15) && self.seen > 20 { 0.1 } else { 1.0 };
             for (r, p) in self.room.iter_mut().zip(&self.power) {
                 // a noise's mean in dB is 2.5 dB under its mean
                 *r *= exp2(step * log2((p + 1e-18) * 1.78 / (*r + 1e-18)));
@@ -335,7 +333,29 @@ impl Guard {
         }
         self.age = if held && f0.is_some() { 0 } else { self.age.saturating_add(1) };
         self.f0 = f0.filter(|_| held).unwrap_or(0.0);
-        self.quiet = if vad < 0.3 && self.miss > 5 { (self.quiet + 0.1).min(1.0) } else { 0.0 };
+        self.idle = if vad < 0.3 && self.miss > 5 { self.idle.saturating_add(1) } else { 0 };
+        let empty = if self.idle > IDLE { 1.0 - self.stands_out(now.pitch) } else { 0.0 };
+        self.empty = (self.empty + 0.1).min(empty).max(0.0);
+    }
+
+    /// How far something stands out of the room's noise: 0 not at all, 1 clearly.
+    fn stands_out(&self, pitch: &Pitch) -> f32 {
+        // the pitch of a soft note shows before the note does
+        if pitch.costs[YIN_TMIN..=YIN_TMAX].iter().any(|c| *c < 0.5) {
+            return 1.0;
+        }
+        let (now, room) = (&self.power, &self.room);
+        let mut most = 0.0f32;
+        let mut from = 3;
+        for to in PARTS {
+            let over: f32 = now[from..to].iter().zip(&room[from..to]).map(|(p, r)| p / (r + 1e-18)).sum();
+            most = most.max(over / (to - from) as f32 / 1.6);
+            from = to;
+        }
+        for (p, r) in now[3..TOP].windows(3).zip(room[3..TOP].windows(3)) {
+            most = most.max((p[0] + p[1] + p[2]) / (r[0] + r[1] + r[2] + 1e-18) / 5.0);
+        }
+        (most - 1.0).clamp(0.0, 1.0)
     }
 
     /// What a Wiener filter would leave of a bin.
@@ -412,18 +432,19 @@ impl Guard {
         if fresh {
             self.hear(now, vad, x);
         }
-        // what's left of a bin's power: twice as many dB off, slowly down
-        let (strict, slow) = (p.denoise_strict * self.quiet, p.denoise_smooth);
-        if strict > 0.0 || slow > 0.0 {
-            let fall = if slow > 0.0 { exp2(-knob(4, 1.0) / slow) } else { 0.0 };
-            for i in 0..BINS {
-                let is = y[i].norm_sqr() / (self.power[i] + 1e-18) + 1e-12;
-                let mut to = is.min(1.0) * exp2(strict * log2(is.min(1.0)));
-                to = to.max(self.left[i] * fall);
-                self.left[i] = to;
-                if to < is || slow > 0.0 {
-                    y[i] *= (to / is).sqrt();
-                }
+        // between words, what the engine turned down goes down as many times over again
+        let strict = p.denoise_strict * (self.idle as f32 / 10.0).min(1.0);
+        if strict > 0.0 {
+            for (y, x) in y.iter_mut().zip(&self.power) {
+                let left = (y.norm_sqr() / (x + 1e-18) + 1e-12).min(1.0);
+                *y *= exp2(0.5 * strict * log2(left));
+            }
+        }
+        // an engine now and then takes a swelling fan for something
+        if self.empty > 0.0 {
+            let most = db2lin(-2.0 * EMPTY_DB * self.empty);
+            for (y, x) in y.iter_mut().zip(&self.power) {
+                *y *= (most * x / (y.norm_sqr() + 1e-18)).min(1.0).sqrt();
             }
         }
         let limit = if p.denoise_limit_db < 60.0 { db2lin(-p.denoise_limit_db) } else { 0.0 };
@@ -433,12 +454,15 @@ impl Guard {
         } else {
             self.was.fill(0.0);
         }
-        if now.keep {
+        // a second without a pitch, and still something like a voice
+        let whisper = if self.miss > 100 { ((self.hint - 0.2) / 0.3).clamp(0.0, 1.0) } else { 0.0 };
+        let all = p.denoise_guard * if now.keep { 1.0 } else { whisper };
+        if all > 0.0 {
             for (i, f) in floor.iter_mut().enumerate() {
-                *f = f.max(p.denoise_guard * self.wiener(i));
+                *f = f.max(all * self.wiener(i));
             }
         }
-        if limit > 0.0 || self.f0 > 0.0 || now.keep {
+        if limit > 0.0 || self.f0 > 0.0 || all > 0.0 {
             for i in 0..BINS {
                 if y[i].norm_sqr() < floor[i] * floor[i] * self.power[i] {
                     y[i] = x[i] * floor[i];
@@ -472,7 +496,8 @@ impl Guard {
             let sum = |v: &mut dyn Iterator<Item = f32>| v.sum::<f32>() + 1e-14;
             let (before, after) = (sum(&mut self.power[from..to].iter().copied()), sum(&mut y[from..to].iter().map(|c| c.norm_sqr())));
             let cut = (10.0 * (before / after).log10()).clamp(0.0, 60.0);
-            meters.cut.0[i] += (cut - meters.cut.0[i]) * 0.2;
+            let was = meters.cut.0[i].max(0.0);
+            meters.cut.0[i] = was + (cut - was) * 0.2;
             let loudest = self.room[from..to].iter().fold(0.0f32, |m, r| m.max(*r));
             meters.room.0[i] = 10.0 * (loudest + 1e-14).log10() + ROOM_DB;
         }
@@ -480,7 +505,7 @@ impl Guard {
 }
 
 /// From the engines' spectra to the scale of `Meters::spec_in`, for noise.
-const ROOM_DB: f32 = 0.0;
+const ROOM_DB: f32 = 11.5;
 
 /// Where `Params::denoise_bands` sit, Hz: rumble, lows, mids, presence, hiss.
 pub const NOISE_BANDS: [f32; 5] = [80.0, 300.0, 1000.0, 4000.0, 12_000.0];
