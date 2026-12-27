@@ -116,7 +116,6 @@ pub fn bays(ui: &mut egui::Ui, of: &[(&str, f32)], mut add: impl FnMut(&mut egui
             ui.data_mut(|d| d.insert_temp(id, next));
             ui.ctx().request_repaint();
         }
-        ui.add_space(GAP);
     }
 }
 

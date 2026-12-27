@@ -82,7 +82,7 @@ impl Spectrum {
     /// Once per painted frame; `dt` is how long ago the last one was.
     pub fn update(&mut self, scope: &Scope, id: u32, dt: f32) {
         if self.id != id {
-            self.id = id;
+            (self.id, self.freeze) = (id, false);
             for v in [&mut self.before, &mut self.after, &mut self.top, &mut self.calm] {
                 v.fill(SILENT);
             }
@@ -111,10 +111,8 @@ impl Spectrum {
             Speed::Fast => (150.0, 1.0),
         };
         let half = (HI / LO).powf(0.5 / (POINTS - 1) as f32);
-        for (side, show, out) in [(Side::In, Show::Before, &mut self.before), (Side::Out, Show::After, &mut self.after)] {
-            if self.show != show && self.show != Show::Both {
-                continue;
-            }
+        // Both, also when one is hidden, so it's there once that's shown again.
+        for (side, out) in [(Side::In, &mut self.before), (Side::Out, &mut self.after)] {
             if new {
                 self.an.load(scope, side);
                 self.an.run();

@@ -109,6 +109,8 @@ pub struct Meters {
     pub bands_db: [f32; NB],
     /// How far each band of the EQ in `Chain::watch` has moved its gain.
     pub eq_moved_db: [f32; BANDS],
+    /// How loud the sound is that moves it, and what it starts to move at, where it moves as a whole.
+    pub eq_level_db: [Option<(f32, f32)>; BANDS],
 }
 
 /// A rack effect's meters. `change_db`: what it does to the level (Soften S sounds and Tame
@@ -441,7 +443,7 @@ impl Chain {
             let watched = self.watch == slot.id;
             if now == 0 && was < HEARD {
                 if watched {
-                    self.meters.eq_moved_db = [0.0; BANDS];
+                    (self.meters.eq_moved_db, self.meters.eq_level_db) = Default::default();
                 }
                 continue;
             }
@@ -456,7 +458,7 @@ impl Chain {
                 Fx::Eq(t) => {
                     st.eq.run(t, listen, x, m);
                     if watched {
-                        self.meters.eq_moved_db = st.eq.moved_db();
+                        (self.meters.eq_moved_db, self.meters.eq_level_db) = (st.eq.moved_db(), st.eq.level_db());
                     }
                 }
                 Fx::Deess(d) => st.deess.run(d, listen, x, m),

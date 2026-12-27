@@ -67,11 +67,6 @@ impl BandKind {
         matches!(self, Self::Bell | Self::LowShelf | Self::HighShelf | Self::Tilt | Self::FlatTilt)
     }
 
-    /// Shapes that come in steeper and gentler slopes.
-    pub fn has_slope(self) -> bool {
-        !matches!(self, Self::FlatTilt | Self::AllPass)
-    }
-
     /// The values of `Band::slope` that sound different, for a menu. A bell, notch or band pass has
     /// two sides, so its steps are twice as far apart.
     pub fn slopes(self) -> &'static [u8] {
@@ -283,7 +278,7 @@ impl Band {
     /// With u = f / freq, G the gain and n the order: cuts are Butterworth. A low shelf is
     /// |H|^2 = (u^2n + G) / (u^2n + 1/G), half the gain at `freq` whatever the slope. A bell is that
     /// shelf with q (u - 1/u) for u, a notch and a band pass are cuts made the same way (n = 1 per
-    /// 12 dB there). Q only sharpens the last section of a cut or shelf. All as Pro-Q 4 does it.
+    /// 12 dB there). Q only sharpens the last section of a cut or shelf.
     fn analog(&self, gain_db: f64) -> Few<Analog, SECS> {
         use BandKind::*;
         let mut out = Few::new(Analog { n: [1.0, 2.0, 1.0], d: [1.0, 2.0, 1.0] });
@@ -431,8 +426,8 @@ const BLOCKS: usize = FRAME / BLOCK;
 /// from one to the next.
 const KNOTS: usize = 8;
 
-/// Turns a dynamic band's threshold into a gentle bend, this many dB wide for a range: Pro-Q 4's,
-/// measured from 1 to 30 dB.
+/// Turns a dynamic band's threshold into a gentle bend, this many dB wide for a range (made for
+/// ranges of 1 to 30 dB).
 fn knee(range: f32) -> f32 {
     4.0 + range * range / 21.7
 }
@@ -872,7 +867,7 @@ fn region(b: &Band, free: bool) -> [Svf; 2] {
         LowShelf | LowCut => [below(b.freq), pass],
         HighShelf | HighCut => [above(b.freq), pass],
         kind => {
-            // Pro-Q 4 listens about this wide too.
+            // Half as wide again as the band.
             let k = 1.0 / (1.5 * if kind == FlatTilt { 0.707 } else { b.q });
             [at(b.freq, k, [0.0, k as f64, 0.0]), pass]
         }
@@ -1206,6 +1201,14 @@ impl EqState {
         let mut moved = [0.0; BANDS];
         bits(self.live).for_each(|i| moved[i] = self.bands[i].moved());
         moved
+    }
+
+    /// How loud what each band that moves as a whole listens to is, and what its gain starts to move
+    /// at, dB. None for the others: every piece of a spectral band has its own.
+    pub fn level_db(&self) -> [Option<(f32, f32)>; BANDS] {
+        let mut out = [None; BANDS];
+        bits(self.whole).for_each(|i| out[i] = Some((self.bands[i].level, self.bands[i].threshold())));
+        out
     }
 
     #[inline(always)]

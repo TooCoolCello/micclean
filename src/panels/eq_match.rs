@@ -1,6 +1,6 @@
 //! EQ match: bands that give what's heard the tone of a recording.
 
-use super::eq::knob;
+use super::eq::{KNOB, column, knob};
 use crate::dsp::{self, Analyzer, BANDS, Band, SR, Scope, Side, Tone};
 use crate::{plugins, ui};
 use eframe::egui::{self, RichText, Vec2};
@@ -142,15 +142,17 @@ pub struct Match {
     secs: f32,
     strength: f32,
     count: f32,
-    /// What `target` and `fit` were worked out from.
+    /// What `want` and `fit` were worked out from.
     of: (usize, usize),
-    target: Vec<f32>,
+    want: Vec<f32>,
     fit: Vec<Band>,
     /// What the bands leave over, dB.
     level: f32,
-    /// The middle of the button that adds the bands.
-    #[cfg(test)]
-    pub add_at: egui::Pos2,
+    /// For the graph, at the strength it was last drawn for: Hz with the dB that's wanted there, and
+    /// what the bands make of it.
+    drawn: f32,
+    pub target: Vec<(f32, f32)>,
+    pub curve: Vec<(f32, f32)>,
 }
 
 impl Match {
@@ -166,11 +168,12 @@ impl Match {
             strength: 1.0,
             count: 6.0,
             of: (0, 0),
-            target: Vec::new(),
+            want: Vec::new(),
             fit: Vec::new(),
             level: 0.0,
-            #[cfg(test)]
-            add_at: egui::Pos2::ZERO,
+            drawn: f32::NAN,
+            target: Vec::new(),
+            curve: Vec::new(),
         }
     }
 
@@ -215,7 +218,16 @@ impl Match {
             self.of = of;
             let (freqs, want): (Vec<f32>, Tones) = ((0..POINTS).map(freq).collect(), difference(wanted, &own));
             (self.fit, self.level) = dsp::match_bands(&freqs, &want, of.1);
-            self.target = want.iter().map(|w| w - self.level).collect();
+            self.want = want.iter().map(|w| w - self.level).collect();
+            self.drawn = f32::NAN;
+        }
+        if self.drawn != self.strength {
+            self.drawn = self.strength;
+            self.target = self.want.iter().enumerate().filter(|(_, d)| d.is_finite()).map(|(i, d)| (freq(i), d * self.strength)).collect();
+            let mut t = Tone::default();
+            t.bands.iter_mut().zip(self.bands()).for_each(|(slot, b)| *slot = Some(b));
+            let freqs: Vec<f32> = (0..=240).map(|i| 20.0 * 1000f32.powf(i as f32 / 240.0)).collect();
+            self.curve = if self.fit.is_empty() { Vec::new() } else { freqs.iter().copied().zip(dsp::eq_curve(&t, &[0.0; BANDS], &freqs)).collect() };
         }
     }
 
@@ -229,71 +241,62 @@ impl Match {
         self.level * self.strength
     }
 
-    /// For the graph: Hz with the dB that's wanted there.
-    pub fn target(&self) -> Vec<(f32, f32)> {
-        self.target.iter().enumerate().filter(|(_, d)| d.is_finite()).map(|(i, d)| (freq(i), d * self.strength)).collect()
-    }
-
-    /// And what its bands make of it at `freqs`, dB.
-    pub fn curve(&self, freqs: &[f32]) -> Option<Vec<f32>> {
-        let mut t = Tone::default();
-        t.bands.iter_mut().zip(self.bands()).for_each(|(slot, b)| *slot = Some(b));
-        (!self.fit.is_empty()).then(|| dsp::eq_curve(&t, &[0.0; BANDS], freqs))
-    }
-
     pub fn show(&mut self, ui: &mut egui::Ui, owner: Option<isize>, max: usize) -> Option<Done> {
         let p = ui::pal(ui);
         let mut done = None;
         ui::faceplate_bay(ui, "Match a recording", |ui| {
             let small = |text: &str| RichText::new(text).size(12.0);
-            ui.label(small("Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.").color(p.text_mu));
-            ui.add_space(4.0);
+            // Beside the knobs, or above them all.
+            let width = if ui.available_width() < 720.0 { ui.available_width() } else { 400.0 };
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
-                let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
-                if pick.clicked()
-                    && let Some(path) = plugins::pick_wav(owner)
-                {
-                    self.open(&path);
-                }
-                match (&self.wanted, &self.error) {
-                    (_, Some(why)) => ui.label(small(why).color(p.warn)),
-                    (Some((name, _)), _) => ui.label(small(name)),
-                    _ => ui.label(small("No recording yet").color(p.text2)),
-                };
-                let again = ui::icon_button(ui, true, ui::icon::MIC, "Listen again").on_hover_text("Takes in your voice anew, as it comes out of this EQ now");
-                if again.clicked() {
-                    (self.own, self.secs, self.at) = (Vec::new(), 0.0, 0);
-                }
-                let enough = self.secs >= SECS;
-                let text = if enough { "Your voice: heard enough".into() } else { format!("Talk or sing: {:.0} of {SECS:.0} s heard", self.secs) };
-                ui.label(small(&text).color(if enough { p.good } else { p.text }));
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 8.0);
+                column(ui, width, |ui| {
+                    ui.label(small("Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.").color(p.text_mu));
+                    ui.horizontal(|ui| {
+                        let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
+                        if pick.clicked()
+                            && let Some(path) = plugins::pick_wav(owner)
+                        {
+                            self.open(&path);
+                        }
+                        let (text, color) = match (&self.wanted, &self.error) {
+                            (_, Some(why)) => (why.as_str(), p.warn),
+                            (Some((name, _)), _) => (name.as_str(), p.text),
+                            _ => ("No recording yet", p.text2),
+                        };
+                        ui.add(egui::Label::new(small(text).color(color)).truncate());
+                    });
+                    ui.horizontal(|ui| {
+                        let again = ui::icon_button(ui, true, ui::icon::MIC, "Listen again").on_hover_text("Takes in your voice anew, as it comes out of this EQ now");
+                        if again.clicked() {
+                            (self.own, self.secs, self.at) = (Vec::new(), 0.0, 0);
+                        }
+                        let enough = self.secs >= SECS;
+                        let text = if enough { "Your voice: heard enough".into() } else { format!("Talk or sing: {:.0} of {SECS:.0} s heard", self.secs) };
+                        ui.label(small(&text).color(if enough { p.good } else { p.text }));
+                    });
+                });
                 knob(ui, ui::Knob::new("Strength", &mut self.strength, 0.0, 1.0, 0.01, 1.0, "").percent(), None, "How far to go. Half is often enough.");
                 knob(ui, ui::Knob::new("Bands", &mut self.count, 1.0, 10.0, 1.0, 6.0, ""), None, "The most bands it may use. Fewer only do the broad strokes.");
-                let same = self.fit.is_empty() && !self.target.is_empty();
-                let add = ui::accent_button(ui, !self.fit.is_empty(), "Add these bands")
-                    .on_hover_text("Adds them to the ones you have, and sets Output so your voice stays as loud. The dashed line is what's wanted, the thin one what they do.")
-                    .on_disabled_hover_text(if max == 0 {
-                        "All bands are in use. Remove some first."
-                    } else if same {
-                        "They sound alike already"
-                    } else {
-                        "It needs a recording and a few seconds of your voice"
-                    });
-                #[cfg(test)]
-                {
-                    self.add_at = add.rect.center();
-                }
-                if add.clicked() {
-                    done = Some(Done::Apply);
-                }
-                if ui::button(ui, true, "Cancel").clicked() {
-                    done = Some(Done::Cancel);
-                }
+                column(ui, 140.0, |ui| {
+                    ui.add_space((KNOB.y - 2.0 * 30.0 - 5.0) / 2.0);
+                    let same = self.fit.is_empty() && !self.want.is_empty();
+                    let add = ui::accent_button(ui, !self.fit.is_empty(), "Add these bands")
+                        .on_hover_text("Adds them to the ones you have, and sets Output so your voice stays as loud. The dashed line is what's wanted, the thin one what they do.")
+                        .on_disabled_hover_text(if max == 0 {
+                            "All bands are in use. Remove some first."
+                        } else if same {
+                            "They sound alike already"
+                        } else {
+                            "It needs a recording and a few seconds of your voice"
+                        });
+                    if add.clicked() {
+                        done = Some(Done::Apply);
+                    }
+                    if ui::button(ui, true, "Cancel").clicked() {
+                        done = Some(Done::Cancel);
+                    }
+                });
             });
         });
         done
