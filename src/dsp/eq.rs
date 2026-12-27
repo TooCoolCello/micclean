@@ -431,8 +431,11 @@ const BLOCKS: usize = FRAME / BLOCK;
 /// from one to the next.
 const KNOTS: usize = 8;
 
-/// Turns a dynamic band's threshold into a gentle bend this many dB wide (Pro-Q 4's).
-const KNEE: f32 = 10.64;
+/// Turns a dynamic band's threshold into a gentle bend, this many dB wide for a range: Pro-Q 4's,
+/// measured from 1 to 30 dB.
+fn knee(range: f32) -> f32 {
+    4.0 + range * range / 21.7
+}
 
 /// Louder than any sound: a broken sample.
 const LOUD: f32 = 1e4;
@@ -1020,6 +1023,7 @@ impl Runner {
     /// Where the gain goes in each block, from how loud its range got there.
     fn follow(&mut self, loud: &[f32; BLOCKS]) {
         let range = self.range.abs();
+        let knee = knee(range);
         self.path[0] = self.path[BLOCKS];
         for (b, l) in loud.iter().enumerate() {
             let l = lin2db(*l);
@@ -1032,8 +1036,8 @@ impl Runner {
                 0.0
             };
             self.lately = self.lately.max(QUIET);
-            let over = l - self.threshold() + KNEE / 2.0;
-            let over = if over > KNEE { over - KNEE / 2.0 } else { over.max(0.0).powi(2) / (2.0 * KNEE) };
+            let over = l - self.threshold() + knee / 2.0;
+            let over = if over > knee { over - knee / 2.0 } else { over.max(0.0).powi(2) / (2.0 * knee) };
             let (to, was) = (over.min(range), self.path[b]);
             let now = was + (to - was) * if to > was { self.attack } else { self.release };
             self.path[b + 1] = if to == 0.0 && now < 0.005 { 0.0 } else { now };
@@ -1857,7 +1861,7 @@ mod tests {
 
     #[test]
     fn a_dynamic_band_moves_over_its_threshold() {
-        for (range, over, want) in [(-12.0, -20.0, 0.0), (-12.0, 0.0, -1.33), (-12.0, 8.0, -8.0), (-12.0, 25.0, -12.0), (12.0, 8.0, 8.0), (-30.0, 20.0, -20.0)] {
+        for (range, over, want) in [(-12.0, -20.0, 0.0), (-12.0, 0.0, -1.33), (-12.0, 8.0, -8.0), (-12.0, 25.0, -12.0), (12.0, 8.0, 8.0), (-6.0, 0.0, -0.71), (-30.0, 0.0, -5.69), (-30.0, 26.0, -26.0)] {
             let x = tone(1000.0, 0.1, 100);
             let p = with(&[dynamic(range, -20.0 - over)]);
             let (mut s, mut y, mut m) = (EqState::default(), x.clone(), FxMeter::default());
