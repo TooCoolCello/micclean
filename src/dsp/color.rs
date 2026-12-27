@@ -1,7 +1,7 @@
 //! The harmonics Tone and Tame loud parts can add by themselves (their `Character`).
 
 use super::filter::Biquad;
-use super::math::coef;
+use super::math::{coef, fade_over};
 use super::params::Character;
 use super::FRAME;
 
@@ -22,8 +22,7 @@ const LOWS_HZ: f32 = 200.0;
 /// One effect's running state.
 #[derive(Clone)]
 pub struct ColorState {
-    /// The recipe now: a new one comes in over a frame.
-    now: [f32; 4],
+    now: Character,
     lows: Biquad,
     dc: Biquad,
 }
@@ -32,7 +31,7 @@ impl Default for ColorState {
     fn default() -> Self {
         let keep = coef(1000.0 / (std::f32::consts::TAU * LOWS_HZ));
         Self {
-            now: [0.0; 4],
+            now: Character::Clean,
             lows: Biquad { b: [1.0 - keep, 0.0, 0.0], a: [-keep, 0.0], z: [0.0; 2] },
             dc: Biquad { b: [1.0, -1.0, 0.0], a: [-0.9987, 0.0], z: [0.0; 2] },
         }
@@ -42,33 +41,33 @@ impl Default for ColorState {
 impl ColorState {
     /// Adds the harmonics of `c` to a frame. Clean leaves the sound untouched.
     pub fn run(&mut self, c: Character, x: &mut [f32]) {
-        let to = recipe(c);
-        if self.now == [0.0; 4] {
-            if c == Character::Clean {
-                return;
-            }
+        if self.now == c {
+            return self.frame(x);
+        }
+        let mut old = self.clone();
+        self.now = c;
+        if old.now == Character::Clean {
             (self.lows.z, self.dc.z) = ([0.0; 2], [0.0; 2]);
         }
+        fade_over(x, |x| old.frame(x), |x| self.frame(x));
+    }
+
+    fn frame(&mut self, x: &mut [f32]) {
+        if self.now == Character::Clean {
+            return;
+        }
+        let [all, low, square, cube] = recipe(self.now);
         let mut h = [0.0; FRAME];
         let h = &mut h[..x.len()];
         h.copy_from_slice(x);
         self.lows.run_slice(h);
-        // Levels off on loud sounds, so they keep their level.
-        let bend = |k: [f32; 4], x: f32, lows: f32| {
-            let s = k[0] * x + k[1] * lows;
-            s * s * (k[2] + k[3] * s) / (1.0 + 2.0 * s * s)
-        };
-        let (was, step) = (self.now, 1.0 / x.len() as f32);
-        if was == to {
-            h.iter_mut().zip(x.iter()).for_each(|(h, x)| *h = bend(to, *x, *h));
-        } else {
-            for (i, (h, x)) in h.iter_mut().zip(x.iter()).enumerate() {
-                *h = bend(std::array::from_fn(|j| was[j] + (to[j] - was[j]) * (i + 1) as f32 * step), *x, *h);
-            }
+        for (h, x) in h.iter_mut().zip(x.iter()) {
+            // Levels off on loud sounds, so they keep their level.
+            let s = all * x + low * *h;
+            *h = s * s * (square + cube * s) / (1.0 + 2.0 * s * s);
         }
         self.dc.run_slice(h);
         x.iter_mut().zip(h).for_each(|(x, h)| *x += *h);
-        self.now = to;
     }
 }
 

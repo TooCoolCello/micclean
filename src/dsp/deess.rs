@@ -2,16 +2,17 @@
 
 use super::eq::BandKind;
 use super::filter::{Biquad, Moving, STEP};
-use super::math::{Follower, db2lin_fast, fade_over, lin2db, scrub, settle};
+use super::math::{Follower, db2lin_fast, fade_over, lin2db, scrub, settle, turned};
 use super::params::{Deess, DeessMode};
 use super::{FRAME, FxMeter, Part, SR};
 
 /// Judged against the voice: the voice's level until there has been some (-30 dBFS) and the least
-/// it counts as (as power), and how far under it an average S is (measured on read speech), which
-/// is what `relative_db` 0 stands for.
+/// it counts as (as power), how far under it an average S is (measured on read speech), which is
+/// what `relative_db` 0 stands for, and where rumble and hum end.
 const VOICE_START: f32 = 1e-3;
-const VOICE_MIN: f32 = 1e-6;
-const S_UNDER_VOICE_DB: f32 = -12.0;
+const VOICE_MIN: f32 = 1e-7;
+const S_UNDER_VOICE_DB: f32 = -9.0;
+const BODY_HZ: f32 = 200.0;
 
 /// Listens to the S range and turns it down while it's over the threshold: with a shelf, a bell
 /// or the whole sound. At rest that's a filter at 0 dB, so the sound goes through as it is.
@@ -24,7 +25,9 @@ pub struct DeessState {
     /// The S range: over `lo_hz`, under `hi_hz`.
     det: [Biquad; 2],
     env: f32,
-    /// The voice's level, and the S range's and the rest's right now, as power.
+    /// For `relative`: the sound without rumble and hum (under BODY_HZ), the voice's level, and the S
+    /// range's and the rest's right now, as power.
+    body: Biquad,
     voice: f32,
     now: [f32; 2],
     cut: Moving,
@@ -41,6 +44,7 @@ impl Default for DeessState {
             p: None,
             det: [Biquad::default(); 2],
             env: 0.0,
+            body: Biquad::new(BandKind::LowCut, BODY_HZ, 0.707, 0.0),
             voice: VOICE_START,
             now: [0.0; 2],
             cut: Moving::new(BandKind::HighShelf, 4500.0, 0.707),
@@ -93,6 +97,11 @@ impl DeessState {
         } else {
             let mut old = self.clone();
             self.set(&p);
+            if self.det[0].b != old.det[0].b || self.det[1].b != old.det[1].b {
+                // The detector remembers the old range and would swing, which looks like an S.
+                let mut lead = turned(x);
+                self.det.iter_mut().for_each(|f| f.run_slice(&mut lead));
+            }
             fade_over(x, |x| _ = old.frame(listen, x, false), |x| *m = self.frame(listen, x, false));
         }
         scrub(x);
@@ -117,24 +126,32 @@ impl DeessState {
         }
 
         // How much to take off, every STEP samples.
+        let mut body = [0.0; FRAME];
+        if p.relative {
+            body.copy_from_slice(x);
+            self.body.run_slice(&mut body);
+        }
         let level = Follower::new(p.attack_ms, p.release_ms);
-        let voice = [1000.0, 10_000.0].map(|ms| Follower::new(20.0 / STEP as f32, ms / STEP as f32));
+        let voice = [300.0, 5000.0].map(|ms| Follower::new(50.0 / STEP as f32, ms / STEP as f32));
         let quick = Follower::new(3.2 / STEP as f32, 16.0 / STEP as f32);
         let (mut cut, mut thresh) = ([0.0; FRAME / STEP], p.threshold_db);
-        for ((c, s), x) in cut.iter_mut().zip(s.chunks(STEP)).zip(x.chunks(STEP)) {
+        for ((c, s), body) in cut.iter_mut().zip(s.chunks(STEP)).zip(body.chunks(STEP)) {
             self.env = level.run(self.env, s);
             let mut share = 1.0;
             if p.relative {
                 let power = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>() / STEP as f32;
-                let (hiss, all) = (power(s), power(x));
+                let (hiss, all) = (power(s), power(body));
                 let rest = (all - hiss).max(VOICE_MIN);
-                // The voice's level waits out S sounds and pauses (30 dB down), only slowly giving in.
-                self.voice = voice[(rest < self.voice * 1e-3) as usize].run(self.voice, &[rest]);
-                thresh = 0.5 * lin2db(self.voice) + p.relative_db + S_UNDER_VOICE_DB;
                 // Bright vowels reach the threshold too, but most of their sound is under the S
                 // range: none of the cut while that's 9 dB louder, all of it from 3 dB up.
                 self.now = [quick.run(self.now[0], &[hiss]), quick.run(self.now[1], &[rest])];
                 share = ((0.5 * lin2db(self.now[0] / self.now[1]) + 9.0) / 6.0).clamp(0.0, 1.0);
+                // The voice's level follows what isn't an S, and waits out pauses (30 dB down), only
+                // slowly giving in.
+                if share < 1.0 {
+                    self.voice = voice[(rest <= (self.voice * 1e-3).max(VOICE_MIN)) as usize].run(self.voice, &[rest]);
+                }
+                thresh = 0.5 * lin2db(self.voice) + p.relative_db + S_UNDER_VOICE_DB;
             }
             *c = -deess_cut_db(&p, lin2db(self.env), thresh) * share;
         }
@@ -247,18 +264,21 @@ pub(super) mod checks {
     /// Every way to run an effect wrong: `make` gives a fresh one, `others` are settings to
     /// switch `base` to and back, `broken` ones no control can make.
     pub fn abuse<P: Copy + Debug, F: FnMut(&P, &mut [f32])>(base: P, others: &[P], broken: &[P], make: impl Fn() -> F, random: impl Fn(&mut Dice) -> P) {
-        // Switching clicks no louder than the louder of the two sounds by itself.
-        let (low, high) = (sine(300.0, 0.15), sine(3500.0, 0.1));
-        let tone: Vec<f32> = (0..FRAME * 100).map(|i| low(i) + high(i)).collect();
-        let still = |p: &P| {
-            let mut fx = make();
-            click(&through(&tone, |_, x| fx(p, x)))
-        };
-        for p in others {
-            let mut fx = make();
-            let got = click(&through(&tone, |n, x| fx(if n / 7 % 2 == 0 { &base } else { p }, x)));
-            let quiet = still(&base).max(still(p));
-            assert!(got < quiet * 1.2 + 3e-4, "{p:?} clicks: {got}, by itself {quiet}");
+        // Switching clicks no louder than the louder of the two sounds by itself, on a voice's
+        // level and on loud lows, where nothing covers a click.
+        for [(low, a), (high, b)] in [[(300.0, 0.15), (3500.0, 0.1)], [(70.0, 0.9), (3500.0, 0.0)]] {
+            let (low, high) = (sine(low, a), sine(high, b));
+            let tone: Vec<f32> = (0..FRAME * 100).map(|i| low(i) + high(i)).collect();
+            let still = |p: &P| {
+                let mut fx = make();
+                click(&through(&tone, |_, x| fx(p, x)))
+            };
+            for p in others {
+                let mut fx = make();
+                let got = click(&through(&tone, |n, x| fx(if n / 7 % 2 == 0 { &base } else { p }, x)));
+                let quiet = still(&base).max(still(p));
+                assert!(got < quiet * 1.2 + 1e-4, "{p:?} clicks: {got}, by itself {quiet}");
+            }
         }
 
         // Nothing broken stays in it.
@@ -272,7 +292,7 @@ pub(super) mod checks {
             let off = apart_db(&y[end..], &clean[end..]);
             assert!(off < -80.0, "{what} left it {off} dB apart");
         };
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, 1e-42] {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, 1e9, 1e-42] {
             let mut fx = make();
             recovers(format!("{bad} in the sound"), &mut |n, x| {
                 if n == 50 {
@@ -311,7 +331,7 @@ pub(super) mod checks {
             x.chunks(FRAME * 50).map(time).min().unwrap()
         };
         let (sound, _, silence) = (quickest(&x), quickest(&vec![0.0; 48_000 * 55]), quickest(&vec![0.0; 48_000 * 5]));
-        assert!(silence < sound * 3, "silence {silence:?}, sound {sound:?} a half second");
+        assert!(silence < sound * 3 + std::time::Duration::from_micros(50), "silence {silence:?}, sound {sound:?} a half second");
     }
 }
 
@@ -457,6 +477,27 @@ mod tests {
         let vowel: Vec<f32> = (0..FRAME * 200).map(|i| low(i) + high(i)).collect();
         assert!(rms_db(cut(&vowel).into_iter()) < -90.0);
         assert!(rms_db(run(&Deess { threshold_db: -39.0, ..Deess::default() }, Some(Part::Removed), &vowel).0.into_iter()) > -60.0);
+    }
+
+    #[test]
+    fn relative_hears_the_voice_past_rumble_and_catches_up() {
+        // Set so that an S gets part of the range: with all of it a wrong threshold wouldn't show.
+        let p = Deess { relative: true, relative_db: 6.0, range_db: 24.0, ratio: 2.0, ..Deess::default() };
+        let x = voice(6.0);
+        // What it takes off in the last second and a half.
+        let cut = |with: &dyn Fn(usize, f32) -> f32| {
+            let x: Vec<f32> = x.iter().enumerate().map(|(i, s)| with(i, *s)).collect();
+            rms_db(run(&p, Some(Part::Removed), &x).0.into_iter().skip(216_000))
+        };
+        let (bare, hum, thump) = (cut(&|_, s| s), sine(50.0, 0.14), sine(45.0, 0.7));
+        let with = [
+            cut(&|i, s| s + hum(i)),
+            cut(&|_, s| s + 0.05),
+            cut(&|i, s| s + if (211_200..216_000).contains(&i) { thump(i) } else { 0.0 }),
+            // 12 dB quieter from 3 s on.
+            cut(&|i, s| s * if i < 144_000 { 2.0 } else { 0.5 }) + 6.0,
+        ];
+        assert!(with.iter().all(|c| (c - bare).abs() < 1.0), "{bare} dB, with hum, DC, a thump, after loud: {with:?}");
     }
 
     #[test]

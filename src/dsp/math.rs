@@ -111,17 +111,25 @@ pub fn settle(v: f32) -> f32 {
     if (1e-20..1e10).contains(&v.abs()) { v } else { 0.0 }
 }
 
-/// NaN and infinity out of a frame of sound, on its way into an effect and out of it.
+/// NaN, infinity and what can't be sound (60 dB over full scale) out of a frame, on its way into
+/// an effect and out of it.
 pub fn scrub(x: &mut [f32]) {
     // Counting needs no branch per sample, so it's done eight at a time.
-    let bad = |s: &f32| s.is_nan() | (s.abs() >= 1e10);
+    let bad = |s: &f32| s.is_nan() | (s.abs() >= 1e3);
     if x.iter().map(|s| bad(s) as u32).sum::<u32>() > 0 {
         x.iter_mut().filter(|s| bad(s)).for_each(|s| *s = 0.0);
     }
 }
 
+/// The frame turned round its first sample: stands in for the one before it, to run a filter over
+/// that just got a new shape.
+pub fn turned(x: &[f32]) -> [f32; FRAME] {
+    std::array::from_fn(|i| 2.0 * x[0] - x[FRAME - 1 - i])
+}
+
 /// For the frame after a change of settings: the effect as it was and as it is now both run over
-/// it, and the sound fades from one to the other, so no knob or switch clicks.
+/// it, and the sound fades from one to the other, so no knob or switch clicks. The fade starts
+/// flat: filters that just got a new shape swing for a moment, and that has to stay unheard.
 pub fn fade_over(x: &mut [f32], old: impl FnOnce(&mut [f32]), new: impl FnOnce(&mut [f32])) {
     let mut was = [0.0; FRAME];
     let was = &mut was[..x.len()];
@@ -130,7 +138,8 @@ pub fn fade_over(x: &mut [f32], old: impl FnOnce(&mut [f32]), new: impl FnOnce(&
     new(x);
     let step = 1.0 / x.len() as f32;
     for (i, (s, o)) in x.iter_mut().zip(was).enumerate() {
-        *s = *o + (*s - *o) * (i + 1) as f32 * step;
+        let t = (i + 1) as f32 * step;
+        *s = *o + (*s - *o) * t * t * (3.0 - 2.0 * t);
     }
 }
 

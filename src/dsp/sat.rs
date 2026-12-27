@@ -2,7 +2,7 @@
 
 use super::eq::BandKind;
 use super::filter::{Biquad, Moving, STEP};
-use super::math::{Follower, db2lin, exp2, fade_over, lin2db, log2, scrub, settle};
+use super::math::{Follower, db2lin, exp2, fade_over, lin2db, log2, scrub, settle, turned};
 use super::params::{Air, Drive, Warmth};
 use super::{FRAME, FxMeter, Part, SR};
 
@@ -67,15 +67,18 @@ pub fn air_response_db(p: &Air, lift_db: f32, hz: f32) -> f32 {
 impl AirState {
     pub fn run(&mut self, p: &Air, listen: Option<Part>, x: &mut [f32], m: &mut FxMeter) {
         scrub(x);
+        // 0.13's settings keep its sound, steps in the shelf's gain and all. Not while they change:
+        // that step would click.
+        let stepped = *p == Air { amount: p.amount, ..Air::default() };
         if self.p == Some(*p) {
-            *m = self.frame(listen, x);
+            *m = self.frame(listen, x, stepped);
         } else if self.p.is_none() {
             self.set(p);
-            *m = self.frame(listen, x);
+            *m = self.frame(listen, x, stepped);
         } else {
             let mut old = self.clone();
             self.set(p);
-            fade_over(x, |x| _ = old.frame(listen, x), |x| *m = self.frame(listen, x));
+            fade_over(x, |x| _ = old.frame(listen, x, false), |x| *m = self.frame(listen, x, false));
         }
         scrub(x);
     }
@@ -90,7 +93,7 @@ impl AirState {
         self.top.set(BandKind::LowCut, p.freq_hz / 1.5, 0.707, 0.0);
     }
 
-    fn frame(&mut self, listen: Option<Part>, x: &mut [f32]) -> FxMeter {
+    fn frame(&mut self, listen: Option<Part>, x: &mut [f32], stepped: bool) -> FxMeter {
         const N: usize = FRAME / 8;
         let p = self.p.unwrap_or_default();
         let (mut s, mut dry) = ([0.0; FRAME], [0.0; FRAME]);
@@ -129,8 +132,7 @@ impl AirState {
                 self.open = *to;
             }
         }
-        // 0.13's settings keep its sound, steps in the shelf's gain and all.
-        self.shelf.run(x, &lifts, p == Air { amount: p.amount, ..Air::default() });
+        self.shelf.run(x, &lifts, stepped);
         if amount > 0.0 {
             x.iter_mut().zip(&h).for_each(|(x, h)| *x -= h);
         }
@@ -322,6 +324,14 @@ impl WarmthState {
         } else {
             let mut old = self.clone();
             self.set(p);
+            let was = old.p.unwrap_or_default().lo_hz;
+            if was <= 20.0 || p.lo_hz < 0.7 * was {
+                // The low cut comes from far up, or from being off: what it remembers would make it
+                // thump, ten times over full scale at worst. It starts over instead.
+                let (mut lead, low) = (turned(x), &mut self.band[0]);
+                low.z = [-low.b[0] * lead[0], low.b[2] * lead[0]];
+                low.run_slice(&mut lead);
+            }
             fade_over(x, |x| _ = old.frame(listen, x), |x| *m = self.frame(listen, x));
         }
         scrub(x);
@@ -381,8 +391,12 @@ impl WarmthState {
             late(&mut self.dry, x);
             late(&mut self.sound, &mut l);
         } else {
+            // Ready for when `smooth` comes on (to within half a sample).
+            self.up.copy_from_slice(&h[FRAME - 21..]);
+            self.up_mid.copy_from_slice(&h[FRAME - 10..]);
             harmonics(p.drive, bias, &drives, &mut h);
-            // Ready for when `smooth` comes on.
+            self.down.copy_from_slice(&h[FRAME - 31..FRAME - 10]);
+            self.down_mid.copy_from_slice(&h[FRAME - 21..FRAME - 10]);
             self.dry.copy_from_slice(&x[FRAME - SMOOTH_DELAY..]);
             self.sound.copy_from_slice(&l[FRAME - SMOOTH_DELAY..]);
         }
@@ -575,6 +589,19 @@ mod tests {
                 let (a, b) = (level(&got, 200.0 * n as f32), level(&want, 200.0 * n as f32));
                 assert!((a - b).abs() < 0.1 || b < -80.0, "{drive:?} harmonic {n}: {a} dB, the graph says {b}");
             }
+        }
+    }
+
+    #[test]
+    fn the_low_cut_comes_down_without_a_thump() {
+        let x = tones(&[(140.0, 0.3), (700.0, 0.1)]);
+        let p = |lo_hz| Warmth { lo_hz, amount: 0.6, ..Warmth::default() };
+        let there = warmth(&p(30.0), None, &x);
+        for (from, at) in [(1000.0, 50), (20.0, 51), (400.0, 52), (2000.0, 53)] {
+            let mut st = WarmthState::default();
+            let y = through(&x, |n, x| st.run(&p(if n < at { from } else { 30.0 }), None, x, &mut FxMeter::default()));
+            let off = y.iter().zip(&there).skip(at * FRAME).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 0.1, "from {from} Hz: {off} off");
         }
     }
 
