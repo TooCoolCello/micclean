@@ -50,7 +50,6 @@ pub struct Params {
     pub agc_tolerance_db: f32,
     /// Judge loudness as the ear does (K-weighting, as LUFS meters use), not plain RMS.
     pub agc_loudness: bool,
-
     /// The effects between the clean-up steps and the clip guard, in order. Packed to the
     /// front (None = free). A fixed array, so cloning Params on the audio thread never allocates.
     pub rack: [Option<Slot>; RACK],
@@ -601,8 +600,7 @@ impl Default for Params {
             agc_max_cut_db: 12.0,
             agc_speed_db_s: 5.0,
             agc_tolerance_db: 0.0,
-            agc_loudness: false,
-            rack: default_rack(),
+            agc_loudness: false,            rack: default_rack(),
             output_gain_db: 0.0,
             limiter: Limiter::default(),
         }
@@ -635,8 +633,7 @@ impl Params {
         fix(&mut self.agc_target_db, -36.0, -10.0, d.agc_target_db);
         fix(&mut self.agc_max_gain_db, 0.0, 30.0, d.agc_max_gain_db);
         fix(&mut self.agc_max_cut_db, 0.0, 30.0, d.agc_max_cut_db);
-        fix(&mut self.agc_speed_db_s, 0.5, 30.0, d.agc_speed_db_s);
-        fix(&mut self.agc_tolerance_db, 0.0, 6.0, d.agc_tolerance_db);
+        fix(&mut self.agc_speed_db_s, 0.5, 100.0, d.agc_speed_db_s);        fix(&mut self.agc_tolerance_db, 0.0, 6.0, d.agc_tolerance_db);
         fix(&mut self.output_gain_db, -20.0, 30.0, d.output_gain_db);
         let (l, d) = (&mut self.limiter, d.limiter);
         fix(&mut l.ceiling_db, -12.0, 0.0, d.ceiling_db);

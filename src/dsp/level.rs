@@ -43,8 +43,12 @@ const K_WEIGHT: [Biquad; 2] = [
     Biquad { b: [1.0, -2.0, 1.0], a: [-1.990_047_5, 0.990_072_25], z: [0.0; 2] },
 ];
 
-/// Short-term loudness is of 3 s.
+/// Loudness is of the last 3 s ("short-term"). When the last quarter second is over 6 dB from the
+/// rest, you moved or a new phrase began: it goes by that alone and starts over, so it's steady in
+/// a phrase and still quick between them.
 const SHORT_TERM: usize = 300;
+const JUMP: usize = 25;
+const JUMP_RATIO: f32 = 4.0;
 
 /// Auto level: own leveler rather than sonora's AGC2, because that one sits before the
 /// denoiser and would pump the noise up.
@@ -53,15 +57,15 @@ pub struct Leveler {
     /// The gain the last frame ended on. 0 = there was no last frame.
     gain: f32,
     k: [Biquad; 2],
-    /// K-weighted mean squares of the last 3 s of voice, their sum, and how many frames there were.
+    /// K-weighted mean squares of the last 3 s of voice, where the next goes, and how many count.
     loud: [f32; SHORT_TERM],
-    sum: f64,
+    at: usize,
     heard: usize,
 }
 
 impl Default for Leveler {
     fn default() -> Self {
-        Self { gain_db: 0.0, gain: 0.0, k: K_WEIGHT, loud: [0.0; SHORT_TERM], sum: 0.0, heard: 0 }
+        Self { gain_db: 0.0, gain: 0.0, k: K_WEIGHT, loud: [0.0; SHORT_TERM], at: 0, heard: 0 }
     }
 }
 
@@ -112,10 +116,24 @@ impl Leveler {
             return None;
         }
         // No sound is over 4: a broken sample would drown the rest for 3 s.
-        let ms = ms.min(4.0);
-        self.sum += ms as f64 - std::mem::replace(&mut self.loud[self.heard % SHORT_TERM], ms) as f64;
-        self.heard += 1;
-        Some(-0.691 + 10.0 * (self.sum as f32 / self.heard.min(SHORT_TERM) as f32 + 1e-12).log10())
+        self.loud[self.at] = ms.min(4.0);
+        self.at = (self.at + 1) % SHORT_TERM;
+        self.heard = (self.heard + 1).min(SHORT_TERM);
+        // The last n: the start of them may be at the end of the ring.
+        let sum = |n: usize| -> f32 {
+            let (a, b) = (&self.loud[self.at.saturating_sub(n)..self.at], &self.loud[SHORT_TERM - n.saturating_sub(self.at)..]);
+            a.iter().chain(b).sum::<f32>() + 1e-12 * n as f32
+        };
+        let (mut n, mut all) = (self.heard, sum(self.heard));
+        if n > JUMP {
+            let new = sum(JUMP);
+            let ratio = new / JUMP as f32 * (n - JUMP) as f32 / (all - new).max(1e-12);
+            if !(1.0 / JUMP_RATIO..=JUMP_RATIO).contains(&ratio) {
+                (n, all) = (JUMP, new);
+            }
+        }
+        self.heard = n;
+        Some(-0.691 + 10.0 * (all / n as f32).log10())
     }
 }
 
@@ -738,6 +756,29 @@ pub mod tests {
         let p = Params { agc_loudness: true, agc_tolerance_db: 0.0, agc_max_gain_db: 20.0, ..p };
         // At 1 kHz loudness and RMS agree.
         assert!((run(&mut a, &p, -30.0, 60, true) - 10.0).abs() < 0.15, "{}", a.gain_db);
+    }
+
+    #[test]
+    fn loudness_is_quick_between_phrases_and_steady_in_them() {
+        let p = Params { agc: true, agc_loudness: true, agc_target_db: -20.0, agc_speed_db_s: 60.0, agc_max_gain_db: 20.0, agc_max_cut_db: 20.0, ..Default::default() };
+        let mut a = Leveler::default();
+        let mut run = |db: f32, frames: usize| {
+            for f in sine(1000.0, FRAME * frames, db2lin(db + 3.0103)).chunks_mut(FRAME) {
+                a.run(&p, Some(db), f);
+            }
+            a.gain_db
+        };
+        run(-20.0, 500);
+        for db in [-32.0, -12.0, -26.0] {
+            let got = run(db, 75);
+            assert!((got - (-20.0 - db)).abs() < 1.0, "a phrase at {db} dB, 0.75 s in: {got}");
+            run(db, 125);
+        }
+        // Words 3 dB up and down around a level: it hardly stirs.
+        run(-20.0, 500);
+        let gains: Vec<f32> = (0..40).map(|i| run(if i % 2 == 0 { -18.5 } else { -21.5 }, 20)).collect();
+        let (lo, hi) = gains.iter().fold((99.0f32, -99.0f32), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
+        assert!(hi - lo < 1.0, "{lo} to {hi}");
     }
 
     /// What they cost per frame, and what 0.13.0's did:
