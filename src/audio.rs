@@ -664,6 +664,36 @@ pub fn play(name: Option<&str>, clip: Vec<f32>) -> Result<cpal::Stream, String> 
     Ok(stream)
 }
 
+/// Interleaved `ch`-channel samples to mono f32 (one `channel`, or all of them mixed); returns
+/// each channel's peak.
+fn mix_down<T: SizedSample>(d: &[T], ch: usize, channel: Option<usize>, mono: &mut Vec<f32>) -> [f32; MAX_CH]
+where
+    f32: FromSample<T>,
+{
+    #[inline(always)]
+    fn any<T: SizedSample>(d: &[T], ch: usize, channel: Option<usize>, mono: &mut Vec<f32>) -> [f32; MAX_CH]
+    where
+        f32: FromSample<T>,
+    {
+        let mut peaks = [0.0f32; MAX_CH];
+        mono.clear();
+        mono.extend(d.chunks_exact(ch).map(|fr| {
+            peaks.iter_mut().zip(fr).for_each(|(p, s)| *p = p.max(s.to_sample::<f32>().abs()));
+            match channel {
+                Some(c) => fr[c].to_sample::<f32>(),
+                None => fr.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / ch as f32,
+            }
+        }));
+        peaks
+    }
+    // The same loop, compiled for mono and stereo.
+    match ch {
+        1 => any(d, 1, None, mono),
+        2 => any(d, 2, channel, mono),
+        _ => any(d, ch, channel, mono),
+    }
+}
+
 /// Opens a capture stream in the device's native format and hands the callback mono f32 (one
 /// `channel`, or all of them mixed), each channel's peak, and how long ago the device
 /// captured it.
@@ -692,15 +722,7 @@ fn open_input(
         dev.build_input_stream(
             sc,
             move |d: &[T], info: &cpal::InputCallbackInfo| {
-                let mut peaks = [0.0f32; MAX_CH];
-                mono.clear();
-                mono.extend(d.chunks(ch).map(|fr| {
-                    peaks.iter_mut().zip(fr).for_each(|(p, s)| *p = p.max(s.to_sample::<f32>().abs()));
-                    match channel {
-                        Some(c) => fr[c].to_sample::<f32>(),
-                        None => fr.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / ch as f32,
-                    }
-                }));
+                let peaks = mix_down(d, ch, channel, &mut mono);
                 let ts = info.timestamp();
                 f(&mono, &peaks, ts.callback.duration_since(ts.capture));
             },
@@ -1219,6 +1241,34 @@ mod tests {
         assert_eq!(f32::from_le_bytes(out), 0.25);
     }
 
+    /// What MicClean's own code in the I/O threads costs per 10 ms, tight and once every 10 ms:
+    /// `cargo test --release io_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn io_cost() {
+        let x: Vec<f32> = (0..FRAME * 2).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+        for paced in [false, true] {
+            let (mut prod, mut cons) = HeapRb::<f32>::new(SR as usize).split();
+            prod.push_slice(&[0.1; 3 * FRAME]);
+            let mut r = DriftReader { period: FRAME, ..Default::default() };
+            let (mut mono, mut bytes) = (vec![0.0f32; FRAME], vec![0u8; FRAME * 8]);
+            let (mut mixed, mut us) = (Vec::new(), [const { Vec::new() }; 4]);
+            for _ in 0..if paced { 400 } else { 20_000 } {
+                if paced {
+                    std::thread::sleep(Duration::from_millis(9));
+                }
+                let t = [Instant::now(), { mix_down(&x, 2, None, &mut mixed); Instant::now() }, { prod.push_slice(&mixed); Instant::now() }, { r.read(&mut cons, &mut mono); Instant::now() }, { encode(&mono, 2, 4, true, &mut bytes); Instant::now() }];
+                std::hint::black_box(&bytes);
+                t.windows(2).zip(&mut us).for_each(|(t, us)| us.push((t[1] - t[0]).as_secs_f32() * 1e6));
+            }
+            for (name, us) in ["mix down", "push", "drift reader", "encode"].iter().zip(&mut us) {
+                us.sort_by(f32::total_cmp);
+                println!("{name:<14}{} median {:.2} us, p10 {:.2}", if paced { "paced" } else { "tight" }, us[us.len() / 2], us[us.len() / 10]);
+            }
+        }
+    }
+
     /// Needs real devices: `MC_EXCL=<output name> cargo test -- --ignored wasapi_streams --nocapture`.
     /// Opens the echo source (every app but this one) and, if named, an output in exclusive mode
     /// playing silence, for 2 s.
@@ -1382,25 +1432,31 @@ impl DriftReader {
         // ponytail: proportional only. Settles in ~20 s and sits (ppm) samples off target,
         // e.g. 8 ms at 400 ppm. Add an integral term if latency ever matters that much.
         let step = 1.0 + ((self.fill - target as f64) * 1e-6).clamp(-0.005, 0.005);
-        for i in 0..out.len() {
-            let [a, b, c, d] = self.taps;
-            let t = self.t as f32;
+        // The ring's samples as slices, given back in one go: popping them one by one cost more
+        // than the arithmetic.
+        let (first, second) = ring.as_slices();
+        let (mut new, mut used) = (first.iter().chain(second), 0);
+        let ([mut a, mut b, mut c, mut d], mut at) = (self.taps, self.t);
+        'fill: for i in 0..out.len() {
+            let t = at as f32;
             let c1 = 0.5 * (c - a);
             let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d;
             let c3 = 0.5 * (d - a) + 1.5 * (b - c);
             out[i] = ((c3 * t + c2) * t + c1) * t + b;
-            self.t += step;
-            while self.t >= 1.0 {
-                self.t -= 1.0;
-                let Some(x) = ring.try_pop() else {
+            at += step;
+            while at >= 1.0 {
+                at -= 1.0;
+                let Some(&x) = new.next() else {
                     self.primed = false;
                     out[i + 1..].fill(0.0);
-                    return;
+                    break 'fill;
                 };
-                self.taps.rotate_left(1);
-                self.taps[3] = x;
+                used += 1;
+                (a, b, c, d) = (b, c, d, x);
             }
         }
+        (self.taps, self.t) = ([a, b, c, d], at);
+        ring.skip(used);
     }
 }
 
@@ -1495,11 +1551,22 @@ pub(crate) fn pro_audio_priority() {
 /// left-justified, so 24 valid bits in a 32-bit slot come out right too.
 #[cfg(windows)]
 fn encode(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
-    for (s, frame) in mono.iter().zip(out.chunks_exact_mut(ch * width)) {
-        let le = if float { s.to_le_bytes() } else { ((s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32).to_le_bytes() };
-        for slot in frame.chunks_exact_mut(width) {
-            slot.copy_from_slice(&le[4 - width..]);
+    #[inline(always)]
+    fn any(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
+        for (s, frame) in mono.iter().zip(out.chunks_exact_mut(ch * width)) {
+            let le = if float { s.to_le_bytes() } else { ((s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32).to_le_bytes() };
+            for slot in frame.chunks_exact_mut(width) {
+                slot.copy_from_slice(&le[4 - width..]);
+            }
         }
+    }
+    // The same loop, compiled for the formats cables take.
+    match (ch, width, float) {
+        (2, 4, true) => any(mono, 2, 4, true, out),
+        (2, 4, false) => any(mono, 2, 4, false, out),
+        (2, 3, false) => any(mono, 2, 3, false, out),
+        (2, 2, false) => any(mono, 2, 2, false, out),
+        _ => any(mono, ch, width, float, out),
     }
 }
 
