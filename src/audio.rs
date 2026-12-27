@@ -939,6 +939,67 @@ mod tests {
         spoken.iter().filter(|&&g| g < 0.316).count() as f32 / spoken.len().max(1) as f32
     }
 
+    /// What the APM costs per 10 ms frame, back to back and paced like the live mic, and a hash of
+    /// what it put out, to tell whether a change to it changed a single bit. MC_NEAR=<voice wav,
+    /// mono 48 kHz> `cargo test --release -- --ignored apm_cost --nocapture`.
+    #[test]
+    #[ignore]
+    fn apm_cost() {
+        let near = read_wav(&std::env::var("MC_NEAR").expect("MC_NEAR"));
+        let voice: Vec<f32> = at_db(&near, -46.0).into_iter().cycle().take(40 * SR as usize).collect();
+        let pink = at_db(&read_wav("tests/fixtures/pink.wav"), -20.0);
+        let music: Vec<f32> = pink.into_iter().cycle().take(voice.len()).collect();
+        let echo = at_db(&room(&music), -50.0);
+        let both: Vec<f32> = voice.iter().zip(&echo).map(|(a, b)| a + b).collect();
+        // Plays for 10 s, stops for 20, plays again.
+        let gap = |x: &[f32], quiet: f32| -> Vec<f32> { x.iter().enumerate().map(|(i, s)| if (10..30).contains(&(i / SR as usize)) { s * quiet } else { *s }).collect() };
+        let still = vec![0.0; voice.len()];
+        let mut off = both.clone();
+        off[10 * SR as usize..30 * SR as usize].copy_from_slice(&voice[10 * SR as usize..30 * SR as usize]);
+        let cases: [(&str, Option<&[f32]>, &[f32]); 5] = [
+            ("no reference", None, &voice),
+            ("silent reference", Some(&still), &voice),
+            ("music, headphones", Some(&music), &voice),
+            ("music, speakers", Some(&music), &both),
+            ("music, 20 s gap", Some(&gap(&music, 0.0)), &off),
+        ];
+        let cfg = StreamConfig::new(SR as u32, 1);
+        for (name, far, mic) in cases {
+            for paced in [false, true] {
+                let mut apm = new_apm(SR as u32, far.map(|_| SR as u32));
+                let (mut hash, mut scratch, mut out) = (0xcbf29ce484222325u64, [0.0f32; FRAME], [0.0f32; FRAME]);
+                let mut us: Vec<(usize, f64)> = Vec::new();
+                for k in 0..mic.len() / FRAME {
+                    let r = k * FRAME..(k + 1) * FRAME;
+                    let mut m = mic[r.clone()].to_vec();
+                    // Paced: 3 s of it, from the middle of the gap.
+                    if paced && !(2000..2300).contains(&k) {
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    if let Some(far) = far {
+                        apm.process_render_f32_with_config(&[&far[r]], &cfg, &cfg, &mut [&mut scratch]).unwrap();
+                    }
+                    capture(&mut apm, &mut m, if far.is_some() { db2lin(20.0) } else { 1.0 }, &cfg, &cfg, &mut out);
+                    us.push((k, t0.elapsed().as_secs_f64() * 1e6));
+                    for s in out {
+                        hash = (hash ^ s.to_bits() as u64).wrapping_mul(0x100000001b3);
+                    }
+                    if paced {
+                        std::thread::sleep(Duration::from_millis(9));
+                    }
+                }
+                let stat = |r: std::ops::Range<usize>| {
+                    let mut v: Vec<f64> = us.iter().filter(|(k, _)| r.contains(k)).map(|u| u.1).collect();
+                    v.sort_by(f64::total_cmp);
+                    if v.is_empty() { "-".into() } else { format!("{:.1} / {:.1}", v[v.len() / 2], v[v.len() / 10]) }
+                };
+                let what = if paced { "paced" } else { "tight" };
+                println!("{name:<18} {what}  us per frame, median / p10: all {:<15} 13-30 s {:<15} hash {hash:016x}", stat(0..usize::MAX), stat(1300..3000));
+            }
+        }
+    }
+
     /// A real capture through the echo canceller as the app runs it: MC_CAPTURE=<folder with
     /// mic1.wav and ref.wav, as recorded> MC_GAIN=<input gain dB>. Prints voice frames cut per
     /// second against the same mic with nothing in the reference.
