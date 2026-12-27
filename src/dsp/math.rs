@@ -1,6 +1,6 @@
 //! Small maths the whole chain shares.
 
-use super::SR;
+use super::{FRAME, SR};
 
 /// One-pole smoothing coefficient for a time constant in ms.
 pub fn coef(ms: f32) -> f32 {
@@ -56,6 +56,82 @@ pub fn lin2db(x: f32) -> f32 {
 #[inline(always)]
 pub fn db2lin_fast(db: f32) -> f32 {
     exp2(db * 0.166_096_4)
+}
+
+/// A level follower: nears each sample's size, quickly when it's louder, slowly when it's quieter.
+pub struct Follower {
+    up: f32,
+    down: f32,
+    /// What eight falling steps in a row leave of the level, and add of each sample.
+    left: f32,
+    adds: [f32; 8],
+}
+
+impl Follower {
+    pub fn new(up_ms: f32, down_ms: f32) -> Self {
+        let (up, down) = (coef(up_ms), coef(down_ms));
+        let mut adds = [1.0 - down; 8];
+        for i in (0..7).rev() {
+            adds[i] = adds[i + 1] * down;
+        }
+        Self { up, down, left: adds[0] / (1.0 - down) * down, adds }
+    }
+
+    #[inline(always)]
+    fn step(&self, env: f32, v: f32) -> f32 {
+        // Both are worked out and one kept: the same as asking which side `v` is on, without a
+        // branch to mispredict.
+        let (a, b) = (self.up * env + (1.0 - self.up) * v, self.down * env + (1.0 - self.down) * v);
+        if (a > b) == (self.up <= self.down) { a } else { b }
+    }
+
+    /// From `env`, over the samples of `x`.
+    #[inline(always)]
+    pub fn run(&self, mut env: f32, x: &[f32]) -> f32 {
+        let (blocks, rest) = x.as_chunks::<8>();
+        for c in blocks {
+            let v = c.map(f32::abs);
+            // All eight under where it falls to: it only falls, which is one sum. Most are.
+            let low = env * self.left;
+            if v.iter().map(|v| (*v > low) as u32).sum::<u32>() == 0 {
+                let p: [f32; 4] = std::array::from_fn(|i| v[i] * self.adds[i] + v[i + 4] * self.adds[i + 4]);
+                env = low + ((p[0] + p[1]) + (p[2] + p[3]));
+            } else {
+                env = v.iter().fold(env, |e, v| self.step(e, *v));
+            }
+        }
+        rest.iter().fold(env, |e, v| self.step(e, v.abs()))
+    }
+}
+
+/// A filter's or follower's memory between frames: nothing left of it once it has faded to
+/// where the CPU gets slow (denormals), and a fresh start after a NaN or infinity got in.
+#[inline(always)]
+pub fn settle(v: f32) -> f32 {
+    if (1e-20..1e10).contains(&v.abs()) { v } else { 0.0 }
+}
+
+/// NaN and infinity out of a frame of sound, on its way into an effect and out of it.
+pub fn scrub(x: &mut [f32]) {
+    // Counting needs no branch per sample, so it's done eight at a time.
+    let bad = |s: &f32| s.is_nan() | (s.abs() >= 1e10);
+    if x.iter().map(|s| bad(s) as u32).sum::<u32>() > 0 {
+        x.iter_mut().filter(|s| bad(s)).for_each(|s| *s = 0.0);
+    }
+}
+
+/// For the frame after a change of settings: the effect as it was and as it is now both run over
+/// it, and the sound fades from one to the other, so no knob or switch clicks.
+pub fn fade_over(x: &mut [f32], old: impl FnOnce(&mut [f32]), new: impl FnOnce(&mut [f32])) {
+    let mut was = [0.0; FRAME];
+    let was = &mut was[..x.len()];
+    was.copy_from_slice(x);
+    old(was);
+    new(x);
+    let step = 1.0 / x.len() as f32;
+    for (i, (s, o)) in x.iter_mut().zip(was).enumerate() {
+        *s = *o + (*s - *o) * (i + 1) as f32 * step;
+    }
 }
 
 #[cfg(test)]
