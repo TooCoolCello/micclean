@@ -5307,7 +5307,7 @@ fn spectrum_card(ui: &mut egui::Ui, m: &Meters, p: &Params) {
         for s in p.rack.iter().flatten().filter(|s| s.on) {
             if let Fx::Eq(t) = &s.fx {
                 any = true;
-                gains.iter_mut().zip(dsp::eq_curve(&t.bands, &freqs)).for_each(|(g, b)| *g += b);
+                gains.iter_mut().zip(dsp::eq_curve(t, &[0.0; dsp::BANDS], &freqs)).for_each(|(g, b)| *g += b);
             }
         }
         let col = if any { pal.warn } else { pal.warn.gamma_multiply(0.3) };

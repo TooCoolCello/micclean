@@ -18,7 +18,7 @@ mod tests;
 
 pub use analysis::{Kind, Learner, NoiseProfile, Profile, Profiles};
 pub use comp::comp_curve_db;
-pub use eq::{BANDS, Band, BandKind, Bands, band_response, eq_curve};
+pub use eq::{BANDS, BRICKWALL, Band, BandKind, Bands, auto_gain_db, band_response, eq_curve, match_bands};
 pub use math::db2lin;
 pub use params::*;
 pub use sat::AIR_MAX_DB;
@@ -183,8 +183,9 @@ pub struct Chain {
     learned: Option<Learner>,
     gate: gate::GateState,
     agc: level::Leveler,
-    /// The rack effects' running state, kept in rack order (see `arrange`).
-    fx: [FxState; RACK],
+    /// The rack effects' running state, kept in rack order (see `arrange`). On the heap: it's too big
+    /// for the stack a Chain is made on.
+    fx: Box<[FxState]>,
     /// The loaded plugins' audio halves, handed over by the GUI. Empty when rendering a clip:
     /// plugins pass the sound through there.
     pub plugins: crate::plugins::Procs,
@@ -215,7 +216,7 @@ impl Default for Chain {
             learned: None,
             gate: Default::default(),
             agc: Default::default(),
-            fx: std::array::from_fn(|_| FxState::default()),
+            fx: (0..RACK).map(|_| FxState::default()).collect(),
             plugins: Vec::new(),
             lim: Default::default(),
             listen: Listen::Off,
