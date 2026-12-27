@@ -473,7 +473,7 @@ impl Fx {
     }
 
     /// Every value inside what its control allows, and NaN back to the default.
-    fn sanitize(&mut self) {
+    pub(super) fn sanitize(&mut self) {
         match self {
             Fx::Eq(t) => {
                 let d = Tone::default();

@@ -101,6 +101,28 @@ impl Delay {
         self.buf[self.pos] = x;
         self.buf[(self.pos + Self::LEN - n % Self::LEN) % Self::LEN]
     }
+
+    /// `run` for a whole frame (up to `LEN`). The delay fades from `from` to `to` samples over it, so changing it
+    /// doesn't click.
+    pub fn frame(&mut self, x: &mut [f32], from: usize, to: usize) {
+        // Everything in order: what's in the line, then the frame.
+        let mut all = [0.0; 2 * Self::LEN];
+        let (new, old) = self.buf.split_at(self.pos + 1);
+        all[..old.len()].copy_from_slice(old);
+        all[old.len()..Self::LEN].copy_from_slice(new);
+        all[Self::LEN..][..x.len()].copy_from_slice(x);
+        let (a, b) = (&all[Self::LEN - from..][..x.len()], &all[Self::LEN - to..][..x.len()]);
+        if from == to {
+            x.copy_from_slice(b);
+        } else {
+            let step = 1.0 / x.len() as f32;
+            for (i, (s, (a, b))) in x.iter_mut().zip(a.iter().zip(b)).enumerate() {
+                *s = a + (b - a) * ((i + 1) as f32 * step);
+            }
+        }
+        self.buf.copy_from_slice(&all[x.len()..][..Self::LEN]);
+        self.pos = Self::LEN - 1;
+    }
 }
 
 /// A second-order (or first-order: `n[2] = d[2] = 0`) analogue filter around 1 rad/s:
