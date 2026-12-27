@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 /// Input channels with their own level meter.
 pub const MAX_CH: usize = 8;
+/// A raw mic peak this close to full scale (-0.3 dBFS) is clipping before MicClean.
+const CLIP_LEVEL: f32 = 0.966;
 
 /// GUI <-> processing thread mailbox. The thread only ever try_locks it, and never allocates or
 /// frees through it: whatever it lets go of goes back here for the GUI to drop.
@@ -63,11 +65,61 @@ pub struct Shared {
     /// Peak (linear) of each input channel since the GUI last looked, before one is picked,
     /// so Setup can show which input your voice is on.
     pub channel_peak: [f32; MAX_CH],
+    pub stats: Stats,
+    /// Unparked when the gate opens or shuts while the window is hidden, for the tray's dot.
+    pub gate_moved: Option<std::thread::Thread>,
     /// Dropped or late capture buffers (cpal Xrun). The stream keeps running, so these are
     /// only counted, with the device that reported the last one.
     pub glitches: u32,
     pub glitch_dev: String,
     pub error: Option<String>,
+}
+
+/// Your levels while you talk (averaged over about a second, for the Home verdicts and banners)
+/// and when you last did. Kept here, not in the GUI, which sleeps while its window is hidden.
+#[derive(Clone, Copy, Default)]
+pub struct Stats {
+    /// How many talking looks so far (one every 30 ms).
+    pub voiced: u32,
+    /// Typical peak before MicClean's input gain, and at the output (dBFS).
+    pub raw_peak: f32,
+    pub out_peak: f32,
+    /// Share of talking looks the limiter worked on.
+    pub lim_busy: f32,
+    /// Last time you were talking, so an automatic update waits for a pause.
+    pub last_voice: Option<Instant>,
+    /// The mic's last two clips before MicClean, and the last time there were three in 10 s.
+    clips: [Option<Instant>; 2],
+    pub clipping: Option<Instant>,
+}
+
+impl Stats {
+    /// `mic_peak`: the mic's highest sample since the last look, before anything touched it.
+    fn look(&mut self, m: &Meters, p: &Params, mic_peak: f32, now: Instant) {
+        if mic_peak >= CLIP_LEVEL {
+            let [older, last] = self.clips;
+            if older.is_some_and(|t| now - t < Duration::from_secs(10)) {
+                self.clipping = Some(now);
+            }
+            self.clips = [last, Some(now)];
+        }
+        // By the voice detector, not the gate: a mic too quiet to open the gate is exactly the
+        // one the "very quiet" banner is for.
+        if m.vad < 0.5 {
+            return;
+        }
+        if m.gate_level_db > p.gate_threshold_db {
+            self.last_voice = Some(now);
+        }
+        if !p.bypass {
+            // A plain average over the first second, then a moving one over about a second.
+            let k = 1.0 / (self.voiced.min(99) + 1) as f32;
+            self.voiced += 1;
+            self.raw_peak += (m.in_db - p.input_gain_db - self.raw_peak) * k;
+            self.out_peak += (m.out_db - self.out_peak) * k;
+            self.lim_busy += ((m.lim_db > 0.5) as u8 as f32 - self.lim_busy) * k;
+        }
+    }
 }
 
 /// Device-side delays in microseconds, written by the callbacks (atomics: no locking there).
@@ -188,7 +240,10 @@ fn on_error(shared: Arc<Mutex<Shared>>, dev: String) -> impl FnMut(cpal::Error) 
                 s.glitch_dev.clone_from(&dev);
             }
             cpal::ErrorKind::RealtimeDenied => {}
-            _ => s.error = Some(e.to_string()),
+            _ => {
+                s.error = Some(e.to_string());
+                crate::wake();
+            }
         }
     }
 }
@@ -347,6 +402,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     let taps_ok = crate::clips::keep() && rate == SR as u32 && echo.as_ref().is_some_and(|e| e.1 == SR as u32);
     let mut taps = None::<(Vec<f32>, Vec<f32>)>;
     let (mut mute_monitor, mut mute_sent) = (false, false);
+    let channel = dev.input_channel.map(usize::from);
+    let (mut looks, mut mic_peak, mut gate_open) = (0, 0.0f32, false);
+    let gate_moved = shared.lock().map_err(es)?.gate_moved.clone();
     let sh = shared.clone();
     let mic_peaks = peaks.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -400,8 +458,18 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         rec_pos = 0;
                     }
                     // The GUI empties these when it reads them.
-                    for (a, p) in sh.channel_peak.iter_mut().zip(mic_peaks.iter()) {
-                        *a = a.max(f32::from_bits(p.swap(0, Relaxed)));
+                    for (c, (a, p)) in sh.channel_peak.iter_mut().zip(mic_peaks.iter()).enumerate() {
+                        let p = f32::from_bits(p.swap(0, Relaxed));
+                        *a = a.max(p);
+                        // The channel in use, or all of them, mixed.
+                        if channel.is_none_or(|ch| ch == c) {
+                            mic_peak = mic_peak.max(p);
+                        }
+                    }
+                    looks += 1;
+                    if looks >= 3 {
+                        sh.stats.look(&chain.meters, &params, mic_peak, t0);
+                        (looks, mic_peak) = (0, 0.0);
                     }
                     if behind > 0 {
                         sh.glitches += std::mem::take(&mut behind);
@@ -472,6 +540,12 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         _ => {
                             o.push_slice(&frame);
                         }
+                    }
+                }
+                if chain.meters.gate_open != gate_open {
+                    gate_open = chain.meters.gate_open;
+                    if let Some(t) = gate_moved.as_ref().filter(|_| !chain.viz) {
+                        t.unpark();
                     }
                 }
                 let load = t0.elapsed().as_secs_f32() / 0.01;
@@ -650,6 +724,32 @@ fn open_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the GUI used to count on its own ticks, now that it sleeps while hidden.
+    #[test]
+    fn talking_levels_and_clipping_are_kept_without_the_gui() {
+        let p = Params { input_gain_db: 6.0, ..Params::default() };
+        let quiet = Meters { vad: 0.1, in_db: -90.0, out_db: -90.0, gate_level_db: -90.0, ..Default::default() };
+        let talk = Meters { vad: 0.9, in_db: -14.0, out_db: -10.0, gate_level_db: -20.0, lim_db: 1.0, ..Default::default() };
+        let (mut s, t0) = (Stats::default(), Instant::now());
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        s.look(&quiet, &p, 0.1, at(0));
+        assert_eq!((s.voiced, s.last_voice), (0, None));
+        for i in 1..=300 {
+            s.look(&talk, &p, 0.1, at(i * 30));
+        }
+        assert_eq!((s.voiced, s.last_voice, s.clipping), (300, Some(at(9000)), None));
+        assert!((s.raw_peak + 20.0).abs() < 0.01 && (s.out_peak + 10.0).abs() < 0.01 && (s.lim_busy - 1.0).abs() < 0.01);
+        s.look(&talk, &Params { bypass: true, ..p.clone() }, 0.1, at(9030));
+        assert_eq!((s.voiced, s.last_voice), (300, Some(at(9030))), "bypassed: talking, but not a level to judge");
+        // Two clips, and a third too long after the first, aren't a warning; three close ones are.
+        for ms in [10_000, 12_000, 20_500] {
+            s.look(&quiet, &p, 1.0, at(ms));
+        }
+        assert_eq!(s.clipping, None);
+        s.look(&quiet, &p, 1.0, at(21_000));
+        assert_eq!(s.clipping, Some(at(21_000)));
+    }
 
     #[test]
     fn a_test_build_plays_only_into_the_test_cables() {
@@ -1235,6 +1335,7 @@ fn spawn_worker(
                 && let Ok(mut s) = shared.lock()
             {
                 s.error = Some(e);
+                crate::wake();
             }
         })
         .map_err(es)?;

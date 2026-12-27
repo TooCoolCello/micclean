@@ -2160,7 +2160,9 @@ impl Instance {
                 {
                     return;
                 }
+                crate::wake();
             }
+            crate::wake(); // it ended
         });
         let health = Arc::new(Health::default());
         let proc = Arc::new(Mutex::new(Proc { link, process, sent: 0, health: health.clone() }));
@@ -2428,6 +2430,11 @@ impl Host {
             }
         }
         dead
+    }
+
+    /// A plugin is on its way in or out, which takes a few sync() and idle() calls in a row.
+    pub fn settling(&self) -> bool {
+        self.resend || !self.closing.is_empty()
     }
 
     /// Every running plugin's settings into its entry, for saving.

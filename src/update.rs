@@ -117,6 +117,7 @@ impl Updater {
         if let Ok(mut st) = self.state.lock() {
             *st = s;
         }
+        crate::wake();
     }
 
     /// Asks the update feed for the newest release, in the background. No-op while one is in
