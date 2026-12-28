@@ -426,7 +426,7 @@ pub(super) mod tests {
     /// In bypass the engine leaves the meters of these two as they were.
     #[test]
     fn bypass_shows_no_old_sound() {
-        for (page, live) in [(Page::Gate, "level −"), (Page::Level, "turning you up")] {
+        for (page, live) in [(Page::Gate, "level −"), (Page::Level, "Turning you up")] {
             let clip = dsp::tests::read_wav("tests/fixtures/pink.wav");
             let mut s = open(page, Params { gate: true, gate_mode: GateMode::Level, agc: true, ..Params::default() }, clip, [1320, 820]);
             s.run(2.0, vec![]);

@@ -2,7 +2,7 @@
 
 use super::*;
 
-const OUTDATED: &str = "Learned by an older version that took in the room too, so it matched almost anything. Learn it again";
+pub const OUTDATED: &str = "Learned by an older version that took in the room too, so it matched almost anything. Learn it again";
 
 impl App {
     pub fn learn_page(&mut self, ui: &mut egui::Ui) {

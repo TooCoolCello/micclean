@@ -3,6 +3,7 @@
 mod air;
 mod comp;
 mod deess;
+mod echo;
 mod eq;
 mod eq_match;
 mod gate;
@@ -13,11 +14,16 @@ mod spectrum;
 mod tone;
 mod warmth;
 
+pub use air::show as air;
+pub use deess::show as deess;
+pub use echo::show as echo;
 pub use eq::EqEditor;
 pub use gate::show as gate;
 pub use level::show as level;
 pub use limiter::show as limiter;
 pub use noise::show as noise;
+pub use tone::controls;
+pub use warmth::show as warmth;
 
 use crate::dsp::{Fx, FxMeter, Listen, Meters, Part, Scope};
 use crate::ui;
@@ -56,15 +62,13 @@ impl Cx<'_> {
     }
 }
 
-/// A rack effect's controls. Plugins have none of ours: main.rs shows their own window.
+/// The rack effects whose pages scroll as a whole. Plugins have no controls of ours: main.rs shows
+/// their own window.
 pub fn effect(ui: &mut egui::Ui, fx: &mut Fx, eq: &mut EqEditor, cx: &mut Cx) {
     match fx {
         Fx::Eq(t) => eq::show(ui, eq, t, cx),
-        Fx::Deess(d) => deess::show(ui, d, cx),
-        Fx::Warmth(w) => warmth::show(ui, w, cx),
-        Fx::Air(a) => air::show(ui, a, cx),
         Fx::Comp(c) => comp::show(ui, c, cx),
-        Fx::Plugin { .. } => {}
+        Fx::Deess(_) | Fx::Warmth(_) | Fx::Air(_) | Fx::Plugin { .. } => {}
     }
 }
 

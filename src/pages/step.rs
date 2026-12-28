@@ -42,10 +42,25 @@ impl App {
             listen: &mut self.listen_hold,
         };
         let pr = &mut self.saved.params;
+        // These keep their graph in place and scroll only the controls under it.
+        match node {
+            Node::Noise => {
+                if panels::noise(ui, pr, &mut self.saved.profiles.noises, &mut cx) {
+                    self.goto(Page::Learn);
+                }
+                return;
+            }
+            Node::Level => return panels::level(ui, pr, &self.agc_hist, &mut cx),
+            Node::Fx(i) => match pr.rack[i].as_mut().map(|s| &mut s.fx) {
+                Some(Fx::Air(a)) => return panels::air(ui, a, &mut cx),
+                Some(Fx::Deess(d)) => return panels::deess(ui, d, &mut cx),
+                Some(Fx::Warmth(w)) => return panels::warmth(ui, w, &mut cx),
+                _ => {}
+            },
+            _ => {}
+        }
         frame::scroll(ui, |ui| match node {
-            Node::Noise => panels::noise(ui, pr, &mut cx),
             Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
-            Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
             Node::Limiter => panels::limiter(ui, &mut pr.limiter, &mut cx),
             Node::Fx(i) => {
                 if let Some(s) = &mut pr.rack[i] {
@@ -53,7 +68,7 @@ impl App {
                     panels::effect(ui, &mut s.fx, &mut self.eq_ui, &mut cx);
                 }
             }
-            Node::Input | Node::Echo | Node::Output => {}
+            _ => {}
         });
     }
 }

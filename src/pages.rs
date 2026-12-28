@@ -19,6 +19,8 @@ mod tools;
 pub mod tray;
 mod update_popup;
 
+pub use learn::OUTDATED;
+
 impl App {
     pub fn show_page(&mut self, ui: &mut egui::Ui, m: &Meters) {
         // Its effect was removed.

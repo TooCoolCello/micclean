@@ -885,7 +885,9 @@ pub fn hold_button(ui: &mut Ui, btn: Btn, tip: &str) -> bool {
     // Its look follows the press of this very frame, so it is known a frame ago.
     let id = ui.next_auto_id().with("held");
     let was = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let name = btn.text;
     let resp = btn.on(was).show(ui);
+    spot(ui, name, resp.rect);
     let held = resp.is_pointer_button_down_on() || resp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space));
     ui.data_mut(|d| d.insert_temp(id, held));
     if !tip.is_empty() {
@@ -933,6 +935,7 @@ pub struct Slider<'a> {
     percent: bool,
     decimals: usize,
     width: f32,
+    top: Option<&'a str>,
 }
 
 impl<'a> Slider<'a> {
@@ -950,7 +953,14 @@ impl<'a> Slider<'a> {
             percent: false,
             decimals: if step < 1.0 { 1 } else { 0 },
             width: f32::INFINITY,
+            top: None,
         }
+    }
+
+    /// What the highest value is called, like "No limit".
+    pub fn top(mut self, text: &'a str) -> Self {
+        self.top = Some(text);
+        self
     }
 
     pub fn log(mut self) -> Self {
@@ -977,6 +987,9 @@ impl<'a> Slider<'a> {
     }
 
     fn format(&self, v: f32) -> String {
+        if v >= self.max && let Some(top) = self.top {
+            return top.into();
+        }
         if self.percent {
             return format!("{:.0}%", (v * 100.0).round());
         }

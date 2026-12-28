@@ -1,31 +1,50 @@
 //! The de-esser's controls.
 
-use super::tone::{self, Act, Freq};
-use super::{Cx, TRACE, Trace};
+use super::tone::{self, Act, Freq, Past};
+use super::{Cx, Trace};
 use crate::dsp::{Deess, DeessMode, Fx, LOOKAHEAD_MAX_MS, Part, deess_response_db};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, CursorIcon, Pos2, Rect, Sense, Stroke, Vec2};
 
 /// The deepest cut there is (dB).
 const DEPTH: f32 = 24.0;
-/// The moving graph's levels go down to here, a line every 12 dB, and its cuts to half of that, so
-/// a line is 6 dB of cut.
+/// The moving graph's levels go down to here.
 const LEVELS: f32 = -60.0;
-/// What a window has besides the pictures: see `tone::height`.
-const REST: f32 = 668.0;
 
 pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    ui::columns(ui, &["What gets softened", "S sounds against the threshold"], 220.0, |ui, i| if i == 0 { range(ui, d, cx) } else { moving(ui, d, cx) });
-    ui::columns(ui, &["How much", "Where", "How fast"], 220.0, |ui, i| match i {
-        0 => how_much(ui, d, cx),
+    let room = tone::room(ui);
+    let (left, right) = tone::split(room, ((room.width() - tone::GAP) / 2.0).floor());
+    range(ui, left, d, cx);
+    moving(ui, right, d, cx);
+    let p = ui::pal(ui);
+    let (before, after) = tone::before_after(ui, cx.on);
+    let shown = ui::eased(ui, ui.scope_id().with("cut"), cx.fx.change_db, 0.15);
+    tone::legend(
+        ui,
+        &[
+            (Mark::Line, color(ui, cx), "What gets softened"),
+            (Mark::Fill, Freq::voice(ui), "Your voice"),
+            (Mark::Fill, before, "S sounds before"),
+            (Mark::Fill, after, "After"),
+            (Mark::Line, p.text, "Turned down, top scale"),
+            (Mark::Dash, p.text, "Threshold"),
+        ],
+        &[("Right now", 54.0, format!("{} dB", tone::signed(shown, 1)))],
+    );
+    tone::controls(ui, |ui| ui::columns(ui, &["How much", "Where", "How fast"], 220.0, |ui, i| match i {
+        0 => how_much(ui, d),
         1 => place(ui, d, cx),
-        _ => timing(ui, d),
-    });
+        _ => timing(ui, d, cx),
+    }));
 }
 
-fn how_much(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    ui::check(ui, &mut d.relative, "Go by my voice").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
-    ui::caption(ui, if d.relative { "Judged against your voice, vowels left alone" } else { "Judged by a fixed level" });
+/// The colour of what it cuts.
+fn color(ui: &egui::Ui, cx: &Cx) -> egui::Color32 {
+    let p = ui::pal(ui);
+    if cx.on { p.accent } else { p.text3 }
+}
+
+fn how_much(ui: &mut egui::Ui, d: &mut Deess) {
     if d.relative {
         Slider::new("Threshold", &mut d.relative_db, -30.0, 10.0, 0.5, -6.0, "dB")
             .show(ui)
@@ -42,16 +61,17 @@ fn how_much(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
         .log()
         .show(ui)
         .on_hover_text("How firmly it holds an S down once it's over the threshold. At 1:1 nothing happens.");
-    cx.listen_button(ui, "Hear what's cut", Part::Removed);
+    ui::check(ui, &mut d.relative, "Go by my voice").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
+    ui::caption_line(ui, if d.relative { "Judged against your voice, vowels left alone" } else { "Judged by a fixed level" });
 }
 
 fn place(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    ui::choice(ui, &mut d.mode, &[(DeessMode::Shelf, "Shelf"), (DeessMode::Band, "Band"), (DeessMode::Wide, "Wide")]);
-    ui::caption(ui, match d.mode {
+    ui::caption_line(ui, match d.mode {
         DeessMode::Shelf => "Cuts everything above From",
         DeessMode::Band => "Cuts between From and To only",
         DeessMode::Wide => "Turns the whole voice down",
     });
+    ui::choice_with(ui, &mut d.mode, &[(DeessMode::Shelf, "Shelf", ""), (DeessMode::Band, "Band", ""), (DeessMode::Wide, "Wide", "")], true);
     let lo = Slider::new("From", &mut d.lo_hz, 1000.0, 16_000.0, 1.0, 5000.0, "Hz")
         .log()
         .show(ui)
@@ -64,7 +84,7 @@ fn place(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     cx.listen_button(ui, "Hear S sounds", Part::Detector);
 }
 
-fn timing(ui: &mut egui::Ui, d: &mut Deess) {
+fn timing(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     Slider::new("Attack", &mut d.attack_ms, 0.1, 50.0, 0.1, 1.0, "ms")
         .log()
         .show(ui)
@@ -78,7 +98,8 @@ fn timing(ui: &mut egui::Ui, d: &mut Deess) {
         .show(ui)
         .on_hover_text("Gets ready before the S arrives, so not even its start slips through. Everything is late by as much.");
     let late = Fx::Deess(*d).latency_ms();
-    ui::caption(ui, if late > 0.0 { format!("Adds {late:.1} ms of delay") } else { "Adds no delay".into() });
+    ui::caption_line(ui, if late > 0.0 { format!("Adds {late:.1} ms of delay") } else { "Adds no delay".into() });
+    cx.listen_button(ui, "Hear what's cut", Part::Removed);
 }
 
 /// What can be dragged on the picture: either end of the range, or the dot in it, which moves
@@ -90,9 +111,10 @@ enum Grip {
     Dot,
 }
 
-fn range(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
-    let pal = ui::pal(ui);
-    let g = Freq::show(ui, cx, REST, 3.0, -27.0, &[0.0, -6.0, -12.0, -18.0, -24.0]);
+/// The live sound under what it may cut, with both ends of the range and a dot to drag.
+fn range(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
+    let p = ui::pal(ui);
+    let g = Freq::show(ui, cx, room, 3.0, -27.0, 6.0);
     let dot = |d: &Deess| Pos2::new(g.x((d.lo_hz * d.hi_hz).sqrt()), g.y(-d.range_db));
     let (hot, act) = tone::grab(ui, &g.resp, *d, |p| {
         let ends = [(Grip::From, d.lo_hz), (Grip::To, d.hi_hz)].map(|(e, hz)| (e, (g.x(hz) - p.x).abs()));
@@ -142,28 +164,25 @@ fn range(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
         });
     }
 
+    let color = color(ui, cx);
     let inside = Rect::from_x_y_ranges(g.x(d.lo_hz)..=g.x(d.hi_hz), g.rect.y_range());
-    g.painter.rect_filled(inside, 0.0, pal.accent.gamma_multiply(0.07));
+    g.painter.rect_filled(inside, 0.0, color.gamma_multiply(0.07));
     let most = tone::once(ui, "de-esser's most", *d, || tone::response(|hz| deess_response_db(d, d.range_db, hz)));
-    let faint = pal.warn.gamma_multiply(0.5);
-    g.painter.add(Shape::line(g.line(&most), Stroke::new(1.0, faint)));
     // Steps nobody can see, so it's worked out only while it moves.
     let cut = (-cx.fx.change_db * 10.0).round() / 10.0;
     let now = tone::once(ui, "de-esser's cut", (*d, cut), || tone::response(|hz| deess_response_db(d, cut, hz)));
-    g.fill(&now, pal.warn);
+    g.filter(&most, &now, color);
     for (end, hz, says) in [(Grip::From, d.lo_hz, "from"), (Grip::To, d.hi_hz, "up to")] {
         let (x, lit) = (g.x(hz), hot == Some(end));
-        g.painter.vline(x, g.rect.y_range(), Stroke::new(if lit { 2.0 } else { 1.0 }, if lit { pal.text } else { pal.accent }));
+        let color = if lit { p.text } else { color };
+        g.painter.vline(x, g.rect.y_range(), Stroke::new(if lit { 2.0 } else { 1.0 }, color.gamma_multiply(0.7)));
         let grip = Pos2::new(x.clamp(g.rect.left() + 3.0, g.rect.right() - 3.0), g.rect.center().y);
-        g.painter.rect_filled(Rect::from_center_size(grip, Vec2::new(5.0, 24.0)), 2.5, if lit { pal.text } else { pal.accent });
+        g.painter.rect_filled(Rect::from_center_size(grip, Vec2::new(5.0, 24.0)), 2.5, color);
         if lit {
-            tone::tag(&g.painter, g.rect, pal, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
+            tone::tag(&g.painter, g.rect, p, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
         }
     }
-    g.handle(pal, dot(d), pal.warn, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), tone::signed(-d.range_db, 1)));
-    let shown = ui::eased(ui, g.resp.id.with("cut"), cx.fx.change_db, 0.15);
-    let now = format!("cut now {} dB", tone::signed(shown, 1));
-    ui::legend(ui, &[(Mark::Line, pal.text2, "before"), (Mark::Line, pal.accent, "after"), (Mark::Line, faint, "the most it cuts"), (Mark::Line, pal.warn, &now)]);
+    g.handle(p, dot(d), color, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), tone::signed(-d.range_db, 1)));
 }
 
 fn khz(hz: f32) -> String {
@@ -171,17 +190,15 @@ fn khz(hz: f32) -> String {
 }
 
 /// The S range's level over the last seconds, with the threshold through it. Dragging moves that.
-fn moving(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
-    let pal = ui::pal(ui);
-    let tall = tone::height_here(ui, REST);
-    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), tall));
-    cx.trace.graph(ui, tall, LEVELS, -LEVELS / 2.0, (!d.relative).then_some(d.threshold_db));
-    let resp = ui.interact(rect, ui.scope_id().with("threshold"), Sense::drag());
+fn moving(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
+    let p = ui::pal(ui);
+    let g = Past::new(ui, room, cx.trace, LEVELS, if d.range_db > DEPTH / 2.0 { DEPTH } else { DEPTH / 2.0 });
+    let resp = ui.interact(g.plot, ui.scope_id().with("threshold"), Sense::drag());
     let resp = resp.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Drag up or down to move the threshold.");
     let (hot, act) = tone::grab(ui, &resp, *d, |_| Some(()));
     match act {
         Act::Move((), was, by) => {
-            let by = by.y / rect.height() * LEVELS;
+            let by = by.y / g.levels.height() * LEVELS;
             if d.relative {
                 d.relative_db = tone::moved(was.relative_db, by, -30.0, 10.0);
             } else {
@@ -193,8 +210,10 @@ fn moving(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
         Act::Nothing => {}
     }
 
-    let painter = ui.painter_at(rect);
-    let y = |db: f32| rect.bottom() - rect.height() * ((db - LEVELS) / -LEVELS).clamp(0.0, 1.0);
+    let (before, after) = tone::before_after(ui, cx.on);
+    g.fill(|level, _| level, before);
+    g.fill(|level, change| level + change, after);
+    g.changes(if cx.on { p.text } else { p.text4 });
     // Going by the voice the threshold follows it, so it's a line with a past too.
     let kept = tone::keep::<Trace>(ui, "de-esser's threshold");
     let mut past = kept.lock().unwrap();
@@ -203,15 +222,18 @@ fn moving(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
     } else if cx.fx.thresh_db != 0.0 {
         past.push(cx.id, cx.m.frames, cx.fx.thresh_db, 0.0);
     }
-    let x = |frame: u64| rect.right() - rect.width() * cx.m.frames.saturating_sub(frame) as f32 / TRACE as f32;
-    let line: Vec<Pos2> = past.v.iter().map(|&(frame, db, _)| Pos2::new(x(frame), y(db))).collect();
-    painter.extend(Shape::dashed_line(&line, Stroke::new(1.5, pal.warn), 5.0, 4.0));
+    let line: Vec<Pos2> = if d.relative {
+        past.v.iter().map(|&(frame, db, _)| Pos2::new(g.x(frame), g.y(db))).collect()
+    } else {
+        let y = g.y(d.threshold_db).min(g.plot.bottom() - 1.0);
+        vec![Pos2::new(g.plot.left(), y), Pos2::new(g.plot.right(), y)]
+    };
+    tone::dashes(&g.painter, &line, if cx.on { p.text } else { p.text3 }, hot.is_some());
     if hot.is_some() {
-        let (db, at) = if d.relative { (d.relative_db, line.last().map(|p| p.y)) } else { (d.threshold_db, Some(y(d.threshold_db))) };
-        let at = Pos2::new(rect.center().x, at.unwrap_or(rect.center().y));
-        tone::tag(&painter, rect, pal, at + Vec2::new(0.0, 8.0), format!("threshold {} dB", tone::signed(db, 1)));
+        let db = if d.relative { d.relative_db } else { d.threshold_db };
+        let at = Pos2::new(g.plot.center().x, line.last().map_or(g.levels.center().y, |p| p.y));
+        tone::tag(&g.painter, g.levels, p, at + Vec2::new(0.0, 8.0), format!("threshold {} dB", tone::signed(db, 1)));
     }
-    ui::legend(ui, &[(Mark::Line, pal.text2, "S sounds"), (Mark::Line, pal.accent, "softened"), (Mark::Fill, pal.warn, "cut, 6 dB a line")]);
 }
 
 #[cfg(test)]
@@ -249,17 +271,17 @@ mod tests {
             relative_db: -3.21,
             lookahead_ms: 3.33,
         };
-        looking_changes_nothing(Fx::Deess(loaded), "What gets softened");
-        looking_changes_nothing(Fx::Deess(Deess { relative: false, mode: DeessMode::Wide, ..loaded }), "What gets softened");
+        looking_changes_nothing(Fx::Deess(loaded), "5k");
+        looking_changes_nothing(Fx::Deess(Deess { relative: false, mode: DeessMode::Wide, ..loaded }), "5k");
     }
 
     #[test]
     fn the_range_is_dragged_on_the_picture() {
         let d = Deess::default();
         let mut s = open(Fx::Deess(d), [1320, 820]);
-        let g = graph(&s, REST);
-        let x = |hz: f32| g.left() + g.width() * (hz / 200.0).ln() / 100f32.ln();
-        let times = |dx: f32| 100f32.powf(dx / g.width());
+        let (g, per_db) = graph(&s, 3.0, ("−12", -12.0));
+        let x = |hz: f32| g.left() + g.width() * (hz / 20.0).ln() / 1000f32.ln();
+        let times = |dx: f32| 1000f32.powf(dx / g.width());
         let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.01;
 
         // Beside its line, so a jump to the pointer would show.
@@ -274,8 +296,8 @@ mod tests {
         assert_eq!(b.lo_hz, a.lo_hz);
 
         // The dot takes both along and sets the most it cuts.
-        let dot = Pos2::new(x((b.lo_hz * b.hi_hz).sqrt()), g.top() + g.height() * 15.0 / 30.0);
-        drag(&mut s, dot + Vec2::new(3.0, -3.0), Vec2::new(-40.0, g.height() / 10.0));
+        let dot = Pos2::new(x((b.lo_hz * b.hi_hz).sqrt()), g.top() + 15.0 * per_db);
+        drag(&mut s, dot + Vec2::new(3.0, -3.0), Vec2::new(-40.0, 3.0 * per_db));
         let c = now(&s);
         assert!(near(c.lo_hz, b.lo_hz * times(-40.0)) && near(c.hi_hz, b.hi_hz * times(-40.0)), "{c:?}");
         assert!((c.range_db - 15.0).abs() < 0.05, "{c:?}");
@@ -295,9 +317,9 @@ mod tests {
     fn a_handle_comes_back_with_the_pointer_and_resets() {
         let d = Deess { lo_hz: 6000.0, hi_hz: 9000.0, ..Deess::default() };
         let mut s = open(Fx::Deess(d), [1320, 820]);
-        let g = graph(&s, REST);
-        let x = |hz: f32| g.left() + g.width() * (hz / 200.0).ln() / 100f32.ln();
-        let (dot, tenth) = (Pos2::new(x((d.lo_hz * d.hi_hz).sqrt()), g.center().y), g.height() / 10.0);
+        let (g, per_db) = graph(&s, 3.0, ("−12", -12.0));
+        let x = |hz: f32| g.left() + g.width() * (hz / 20.0).ln() / 1000f32.ln();
+        let (dot, tenth) = (Pos2::new(x((d.lo_hz * d.hi_hz).sqrt()), g.top() + 15.0 * per_db), 3.0 * per_db);
         // Far past its limits and back to a little under where it was.
         s.act(&format!("press {0},{1}; move {2},{3}; move {0},{4}", dot.x, dot.y, dot.x - 600.0, dot.y + 300.0, dot.y + tenth));
         assert_eq!(now(&s), Deess { range_db: 15.0, ..d });
@@ -333,8 +355,10 @@ mod tests {
     #[test]
     fn the_threshold_is_dragged_on_the_moving_graph() {
         let mut s = open(Fx::Deess(Deess::default()), [1320, 820]);
-        let p = at(&s, "S sounds against") + Vec2::new(0.0, 100.0);
-        let tenth = tone::height(820.0, REST) / 10.0;
+        // The numbers of the moving graph are the rightmost.
+        let y = |text: &str| s.texts().filter(|t| t.0 == text).max_by(|a, b| a.1.right().total_cmp(&b.1.right())).unwrap().1.center().y;
+        let tenth = (y("−48") - y("−24")) / 4.0;
+        let p = Pos2::new(at(&s, "2 s").x, y("−36"));
         drag(&mut s, p, Vec2::new(5.0, tenth));
         assert!((now(&s).threshold_db + 30.0).abs() < 0.05, "{:?}", now(&s));
 
