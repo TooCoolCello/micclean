@@ -27,8 +27,8 @@ impl App {
             Node::Limiter => (u32::MAX - 2, m.out_db + m.lim_db, -m.lim_db),
             _ => (id, fx.level_db, fx.change_db),
         };
-        // The compressor's meter is at 0 until it hears something.
-        let measured = if let Node::Fx(_) = node { on && (comp.is_none() || level != 0.0) } else { m.reason != "bypassed" };
+        // An effect's meter is at 0 until it hears something, and while it's compared.
+        let measured = if let Node::Fx(_) = node { on && level != 0.0 } else { m.reason != "bypassed" };
         let (level, change) = if measured { (level, change) } else { (-120.0, 0.0) };
         // Make-up and mix come after the compressor's gain.
         let after = comp.filter(|_| measured).map_or(level + change, |c| dsp::comp_out_db(&c, &fx));

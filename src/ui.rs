@@ -1490,6 +1490,12 @@ pub fn group<R>(ui: &mut Ui, icon: &str, title: &str, desc: &str, control: impl 
     })
 }
 
+/// Where the folding parts that are open add up how high they are (an f32), for a page whose graph
+/// takes what its controls leave.
+pub fn folded_out() -> egui::Id {
+    egui::Id::unique("folded out")
+}
+
 /// Whether this folding part is open, and the click or search that changes it.
 fn folding<R>(ui: &mut Ui, id: egui::Id, clicked: bool, body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let mut open = ui.data_mut(|d| *d.get_temp_mut_or(id, false));
@@ -1500,7 +1506,10 @@ fn folding<R>(ui: &mut Ui, id: egui::Id, clicked: bool, body: impl FnOnce(&mut U
     // The search looks in here too, and leaves it open if it found its control.
     let look = !open && still_looking(ui.ctx());
     let shown = (open || look).then(|| {
+        let closed = ui.min_rect().height();
         let part = ui.scope(body);
+        let more = ui.min_rect().height() - closed;
+        ui.data_mut(|d| *d.get_temp_mut_or_default::<f32>(folded_out()) += more);
         if clicked {
             ui.scroll_to_rect(part.response.rect, None);
         }

@@ -16,7 +16,7 @@ pub const UNDER: f32 = 20.0;
 /// Between two graphs side by side.
 pub const GAP: f32 = 16.0;
 
-/// How low the graph's lower edge was, and what everything under it needs.
+/// How low the graph's lower edge was, and what everything under it needs with its folding parts closed.
 #[derive(Clone, Copy)]
 struct Room {
     bottom: f32,
@@ -38,16 +38,17 @@ pub fn room(ui: &mut egui::Ui) -> Rect {
     all
 }
 
-/// The controls under the graph. They scroll where the window is too low for all of them, and the
-/// graph stays.
+/// The controls under the graph. They scroll where the window is too low for all of them, or where
+/// one folds out, and the graph stays.
 pub fn controls<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let top = ui.cursor().top();
+    ui.data_mut(|d| d.insert_temp(ui::folded_out(), 0.0f32));
     let (content, r) = frame::scroll(ui, |ui| {
         let r = add(ui);
         (ui.min_rect().height(), r)
     });
     if let Some(old) = ui.data(|d| d.get_temp::<Room>(room_id())) {
-        let needs = top + content - old.bottom;
+        let needs = top + content - ui.data(|d| d.get_temp(ui::folded_out())).unwrap_or(0.0) - old.bottom;
         if (needs - old.needs).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(room_id(), Room { needs, ..old }));
             ui.ctx().request_discard("the graph takes what the controls leave");
@@ -67,8 +68,9 @@ pub fn square(room: Rect) -> (Rect, Rect) {
 }
 
 /// What the colours mean, and at the right end live numbers: a name and a slot this wide with its
-/// value at the right, so nothing moves as they change. Without a name the text starts at the left
-/// of its slot. In a narrow window the numbers get a line of their own.
+/// value at the right, so nothing moves as they change. An empty value leaves its place empty.
+/// Where they don't fit they get a line of their own. What has no name is a text, at the left of its
+/// slot, or of that line.
 pub fn legend(ui: &mut egui::Ui, keys: &[(Mark, Color32, &str)], live: &[(&str, f32, String)]) {
     let p = ui::pal(ui);
     let font = FontId::proportional(12.0);
@@ -83,17 +85,22 @@ pub fn legend(ui: &mut egui::Ui, keys: &[(Mark, Color32, &str)], live: &[(&str, 
     if live.is_empty() {
         return;
     }
-    let line = if marks + numbers <= width {
-        Rect::from_min_size(Pos2::new(ui.min_rect().left() + width - numbers, top), Vec2::new(numbers, 18.0))
-    } else {
+    let under = marks + numbers > width;
+    let line = if under {
         ui.add_space(4.0 - ui.spacing().item_spacing.y);
         ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover()).0
+    } else {
+        Rect::from_min_size(Pos2::new(ui.min_rect().left(), top), Vec2::new(width, 18.0))
     };
-    let mut x = line.left();
+    let mut x = (line.right() - numbers).max(line.left());
     for (n, slot, value) in live {
-        ui::line_at(ui, line.with_min_x(x), Align2::LEFT_CENTER, *n, font.clone(), p.text2);
         let of = Rect::from_x_y_ranges(x + name(n)..=x + name(n) + slot, line.y_range());
-        ui::line_at(ui, of, if n.is_empty() { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER }, value, font.clone(), p.text);
+        if n.is_empty() {
+            ui::line_at(ui, if under { of.with_min_x(line.left()) } else { of }, Align2::LEFT_CENTER, value, font.clone(), p.text);
+        } else if !value.is_empty() {
+            ui::line_at(ui, line.with_min_x(x), Align2::LEFT_CENTER, *n, font.clone(), p.text2);
+            ui::line_at(ui, of, Align2::RIGHT_CENTER, value, font.clone(), p.text);
+        }
         x = of.right() + GAP;
     }
 }
@@ -132,7 +139,7 @@ pub fn check(ui: &mut egui::Ui, on: &mut bool, label: &str, value: &str) -> Resp
 /// One choice of a few under its name, as wide as the column.
 pub fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, name: &str, val: &mut T, choices: &[(T, &str, &str)]) {
     let top = ui.cursor().min;
-    ui::caption(ui, name);
+    ui.label(name);
     ui::choice_with(ui, val, choices, true);
     ui::spot(ui, name, Rect::from_min_max(top, Pos2::new(ui.max_rect().right(), ui.min_rect().bottom())));
 }
@@ -182,11 +189,14 @@ pub fn number(ui: &egui::Ui, at: Pos2, align: Align2, text: impl ToString) {
 
 /// A line across a graph for each of these dB, and the number beside it.
 pub fn db_lines(ui: &egui::Ui, painter: &Painter, rect: Rect, ticks: impl Iterator<Item = (f32, f32)>) {
-    let p = ui::pal(ui);
     for (y, db) in ticks {
-        painter.hline(rect.x_range(), y, Stroke::new(1.0, p.grid));
-        number(ui, Pos2::new(rect.right() + BESIDE, y.clamp(rect.top() + 6.0, rect.bottom() - 6.0)), Align2::RIGHT_CENTER, signed(db, 0));
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, ui::pal(ui).grid));
+        beside(ui, rect, y, db);
     }
+}
+
+fn beside(ui: &egui::Ui, rect: Rect, y: f32, db: f32) {
+    number(ui, Pos2::new(rect.right() + BESIDE, y.clamp(rect.top() + 6.0, rect.bottom() - 6.0)), Align2::RIGHT_CENTER, signed(db, 0));
 }
 
 /// The lines of a graph over frequency that starts at `lo` Hz, and their numbers under it.
@@ -265,7 +275,6 @@ impl Plot {
                 number(ui, Pos2::new(at.x, r.bottom() + 11.0), Align2::CENTER_CENTER, signed(step * k as f32, 0));
             }
         }
-        number(ui, r.right_bottom() + Vec2::new(0.0, 11.0), Align2::RIGHT_CENTER, "in");
         // Unchanged sound.
         painter.extend(Shape::dashed_line(&[r.left_bottom(), r.right_top()], Stroke::new(1.0, p.text4), 3.0, 3.0));
         let line = once(ui, "level in to level out", (r, key), || {
@@ -289,9 +298,15 @@ impl Plot {
         dashes(&ui.painter_at(self.rect), &[Pos2::new(x, self.rect.top()), Pos2::new(x, self.rect.bottom())], color, hot);
     }
 
-    /// The sound right now.
+    /// The sound right now. Small, or it looks like something to drag.
     pub fn dot(&self, ui: &egui::Ui, i: f32, o: f32, color: Color32) {
-        ui.painter_at(self.rect).circle(self.at(i, o), 5.0, color, Stroke::new(2.0, ui::pal(ui).text));
+        ui.painter_at(self.rect).circle_filled(self.at(i, o), 4.0, color);
+    }
+
+    /// Something to drag, over everything else.
+    pub fn handle(&self, ui: &egui::Ui, at: Pos2, on: bool, hot: bool) {
+        let p = ui::pal(ui);
+        ui.painter_at(self.rect).circle(at, if hot { 6.5 } else { 5.0 }, if on { p.accent } else { p.text3 }, Stroke::new(2.0, p.text));
     }
 }
 
@@ -303,7 +318,9 @@ pub struct Past<'a> {
     /// The part of it for the levels.
     pub levels: Rect,
     lo: f32,
-    /// The lane goes from this far up to this far down, dB. There is none if both are 0.
+    /// The lane ends here, a bit over the levels, or a line at their 0 dB would lie on its end. It
+    /// goes from this far up to this far down, dB. There is none if both are 0.
+    lane: f32,
     up: f32,
     down: f32,
 }
@@ -311,8 +328,8 @@ pub struct Past<'a> {
 impl<'a> Past<'a> {
     pub fn new(room: Rect, trace: &'a Trace, lo: f32, up: f32, down: f32) -> Self {
         let plot = Rect::from_min_max(room.min, room.max - Vec2::new(BESIDE, UNDER));
-        let lane = if up + down > 0.0 { (plot.height() * 0.24).round() } else { 0.0 };
-        Self { trace, plot, levels: plot.with_min_y(plot.top() + lane), lo, up, down }
+        let (lane, gap) = if up + down > 0.0 { ((plot.height() * 0.24).round(), 8.0) } else { (0.0, 0.0) };
+        Self { trace, plot, levels: plot.with_min_y(plot.top() + lane + gap), lo, lane: plot.top() + lane, up, down }
     }
 
     /// The graph without any sound yet: its scales, and the time under it.
@@ -329,14 +346,28 @@ impl<'a> Past<'a> {
         let step = if r.height() > 190.0 { 12.0 } else { 24.0 };
         db_lines(ui, &painter, r, (1..).map(|k| -step * k as f32).take_while(|db| *db > self.lo + 1.0).map(|db| (self.y(db), db)));
         if self.up + self.down > 0.0 {
-            let half = if self.up > 0.0 { 0.0 } else { -self.down / 2.0 };
-            let y = self.hang(half);
-            // Its number only where it stands clear of the other two.
-            let clear = (y - r.top() - 6.0).min(self.levels.top() - y) > 11.0;
-            db_lines(ui, &painter, r, [(r.top(), self.up), (self.levels.top(), -self.down)].into_iter().chain(clear.then_some((y, half))));
-            painter.hline(r.x_range(), self.levels.top(), Stroke::new(1.0, p.text4));
+            painter.hline(r.x_range(), self.lane, Stroke::new(1.0, p.text4));
+            // Between the two scales, each number a bit into its own.
+            beside(ui, r, self.levels.top() + 3.0, 0.0);
+            for (y, db) in self.lane_marks() {
+                painter.hline(r.x_range(), self.hang(db), Stroke::new(1.0, p.grid));
+                beside(ui, r, y, db);
+            }
         }
         painter
+    }
+
+    /// The lane's numbers and where they stand, those that say the most first and none on another:
+    /// where nothing is turned up or down, its end, and what else there's room for.
+    fn lane_marks(&self) -> Vec<(f32, f32)> {
+        let mut marks: Vec<(f32, f32)> = Vec::new();
+        for db in [0.0, -self.down, self.up, -self.down / 2.0] {
+            let y = self.hang(db).clamp(self.plot.top() + 6.0, self.lane - 4.0);
+            if marks.iter().all(|m| (m.0 - y).abs() > 11.0) {
+                marks.push((y, db));
+            }
+        }
+        marks
     }
 
     pub fn x(&self, frame: u64) -> f32 {
@@ -351,23 +382,33 @@ impl<'a> Past<'a> {
 
     /// Where the lane has this change.
     fn hang(&self, db: f32) -> f32 {
-        self.plot.top() + 1.0 + (self.levels.top() - self.plot.top() - 1.0) * ((self.up - db) / (self.up + self.down)).clamp(0.0, 1.0)
+        self.plot.top() + 1.0 + (self.lane - self.plot.top() - 1.0) * ((self.up - db) / (self.up + self.down)).clamp(0.0, 1.0)
     }
 
-    fn points(&self, y: impl Fn(&Heard) -> f32) -> Vec<Pos2> {
-        self.trace.v.iter().map(|h| Pos2::new(self.x(h.frame), y(h))).collect()
+    /// A line for each stretch without a gap: while the page wasn't on screen nobody measured.
+    fn runs(&self, y: impl Fn(&Heard) -> f32) -> Vec<Vec<Pos2>> {
+        let (mut runs, mut last) = (vec![], None);
+        for h in &self.trace.v {
+            if last.is_none_or(|l| h.frame > l + 20) {
+                runs.push(vec![]);
+            }
+            last = Some(h.frame);
+            runs.last_mut().unwrap().push(Pos2::new(self.x(h.frame), y(h)));
+        }
+        runs
     }
 
     /// One of the levels at each moment, filled up to it.
     pub fn fill(&self, painter: &Painter, of: impl Fn(&Heard) -> f32, color: Color32) {
-        let edge = self.points(|h| self.y(of(h)));
-        painter.add(band_fill(edge.iter().map(|&p| (p, Pos2::new(p.x, self.plot.bottom()))), color));
-        painter.add(Shape::line(edge, Stroke::new(1.0, color))); // smooths it
+        for edge in self.runs(|h| self.y(of(h))) {
+            painter.add(band_fill(edge.iter().map(|&p| (p, Pos2::new(p.x, self.plot.bottom()))), color));
+            painter.add(Shape::line(edge, Stroke::new(1.0, color))); // smooths it
+        }
     }
 
     /// The same as a line.
     pub fn line(&self, painter: &Painter, of: impl Fn(&Heard) -> f32, color: Color32) {
-        painter.add(Shape::line(self.points(|h| self.y(of(h))), Stroke::new(1.5, color)));
+        painter.extend(self.runs(|h| self.y(of(h))).into_iter().map(|run| Shape::line(run, Stroke::new(1.5, color))));
     }
 
     /// All of a step that turns sound down: the level before and after, and the change between them
@@ -377,7 +418,8 @@ impl<'a> Past<'a> {
         let (before, after) = before_after(ui, on);
         self.fill(&painter, |h| h.level, before);
         self.fill(&painter, |h| h.after, after);
-        painter.add(Shape::line(self.points(|h| self.hang(h.change)), Stroke::new(2.0, if on { p.text } else { p.text4 })));
+        let color = if on { p.text } else { p.text4 };
+        painter.extend(self.runs(|h| self.hang(h.change)).into_iter().map(|run| Shape::line(run, Stroke::new(2.0, color))));
         painter
     }
 
@@ -441,8 +483,62 @@ pub mod tests {
             assert!(all.bottom() - end.bottom() < 60.0, "{page:?} leaves a hole: {end:?} of {all:?}");
             if last == "More" {
                 s.act(&format!("click {},{}; wait 0.6", end.center().x, end.center().y));
-                let after = spot(&s, "curve");
-                assert!(after.height() < before.height() && after.top() == before.top(), "{page:?}: {before:?} to {after:?}");
+                assert_ne!(s.find(last), Some(end), "{page:?}: it opens and scrolls into view");
+                assert_eq!(spot(&s, "curve"), before, "{page:?} moves under the mouse");
+            }
+        }
+    }
+
+    /// Off there are no numbers, but nothing takes their place.
+    #[test]
+    fn switching_a_step_off_moves_nothing() {
+        for size in [[1320, 820], [1000, 700]] {
+            for (page, _, mut s) in pages(size) {
+                let was = spot(&s, "curve");
+                s.app.saved.params.gate = false;
+                s.app.saved.params.rack[0].as_mut().unwrap().on = false;
+                s.run(0.5, vec![]);
+                assert_eq!(spot(&s, "curve"), was, "{page:?} at {size:?}");
+            }
+        }
+    }
+
+    /// While the page wasn't on screen nobody measured: a gap, not a slope over it.
+    #[test]
+    fn a_gap_in_the_history_stays_one() {
+        let mut t = Trace::default();
+        for f in (0..100).step_by(3).chain((140..200).step_by(3)) {
+            t.push(1, f, -20.0, -3.0, -23.0);
+        }
+        let past = Past::new(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 300.0)), &t, -60.0, 0.0, 12.0);
+        assert_eq!(past.runs(|h| past.y(h.level)).iter().map(Vec::len).collect::<Vec<_>>(), [34, 20]);
+    }
+
+    /// An effect that's compared has an empty meter, and that's not a sound at 0 dB.
+    #[test]
+    fn comparing_leaves_no_block_in_the_history() {
+        for kind in [FxKind::Deess, FxKind::Comp] {
+            let mut p = Params { rack: Default::default(), ..Params::default() };
+            p.rack[0] = Some(Slot { id: 1, on: true, fx: kind.new() });
+            let mut s = crate::panels::gate::tests::open(Page::Fx(1), p, dsp::tests::read_wav("tests/fixtures/pink.wav"), [1320, 820]);
+            let first = s.app.trace.v[0].frame;
+            let at = s.find("Hold to compare").unwrap().center();
+            s.act(&format!("press {0},{1}; wait 1; release {0},{1}; wait 0.3", at.x, at.y));
+            let v = &s.app.trace.v;
+            assert!(v[0].frame == first && v.iter().any(|h| h.level == -120.0) && v.iter().all(|h| h.level < -1.0), "{kind:?}");
+        }
+    }
+
+    /// The lane says where nothing is turned up or down, and no number stands on another.
+    #[test]
+    fn the_lanes_numbers_stay_apart() {
+        let t = Trace::default();
+        for (up, down) in [(0.0, 6.0), (0.0, 24.0), (6.0, 12.0), (24.0, 12.0), (60.0, 12.0), (6.0, 60.0)] {
+            for height in [120.0, 200.0, 360.0, 800.0] {
+                let past = Past::new(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, height)), &t, -60.0, up, down);
+                let marks = past.lane_marks();
+                assert!(marks[0].1 == 0.0 && marks.iter().all(|m| m.0 < past.levels.top() - 8.0), "{up} {down} {height}: {marks:?}");
+                assert!(marks.iter().enumerate().all(|(i, a)| marks[..i].iter().all(|b| (a.0 - b.0).abs() > 11.0)), "{marks:?}");
             }
         }
     }

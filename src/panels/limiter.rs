@@ -88,6 +88,7 @@ fn curve(ui: &egui::Ui, l: &mut Limiter, cx: &Cx, room: Rect) {
     if m.out_db + m.lim_db > range.min && cx.on {
         plot.dot(ui, m.out_db + m.lim_db, m.out_db, p.accent);
     }
+    plot.handle(ui, plot.at(l.ceiling_db, l.ceiling_db), cx.on, hot);
     ui::spot(ui, "Peaks in and out", plot.rect);
     graph::spot(ui, "curve", plot.rect);
     resp.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Peaks in to peaks out. Drag up or down to move the ceiling, Shift is finer");

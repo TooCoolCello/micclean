@@ -107,7 +107,7 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
         ui::sheet(ui, |ui| {
             controls(ui, c, cx, st);
             let (text, used) = filters(c);
-            let about = format!("{}Range, lift, hold, look ahead, and what it listens to", if used { text.clone() + ". " } else { String::new() });
+            let about = format!("{}Range, lift, hold, look ahead, average, and what it listens to", if used { text.clone() + ". " } else { String::new() });
             ui::more_row(ui, "More", &about, |ui| more(ui, c, cx, st));
         });
     });
@@ -337,10 +337,10 @@ fn graphs(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
         painter.add(Shape::line(line, Stroke::new(6.0, after.gamma_multiply(0.4))));
     }
     plot.vline(ui, c.threshold_db, p.text, hot == Some(None));
-    painter.circle(on_curve(c.threshold_db), if hot == Some(None) { 6.0 } else { 4.0 }, p.text, Stroke::new(1.5, p.graph));
-    if on && level > LO + 0.5 {
+    if on && level > LO + 2.0 {
         plot.dot(ui, level, now, p.accent);
     }
+    plot.handle(ui, on_curve(c.threshold_db), cx.on, hot == Some(None));
     match hot {
         Some(Some(level)) => graph::tag(&painter, plot.rect, p, on_curve(level), if c.ratio >= 99.95 { "∞:1".into() } else { format!("{:.1}:1", c.ratio) }),
         Some(None) => graph::tag(&painter, plot.rect, p, on_curve(c.threshold_db), format!("{} dB", signed(c.threshold_db, 1))),
@@ -352,8 +352,8 @@ fn graphs(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
     let (before, after) = graph::before_after(ui, cx.on);
     let turned = if c.lift_db > 0.0 { "Turned up or down, top scale" } else { "Turned down, top scale" };
     let keys = [(Mark::Fill, before, "Before"), (Mark::Fill, after, "After"), (Mark::Line, p.text, turned), (Mark::Dash, p.text, "Threshold")];
-    let numbers = [("Now", 52.0, format!("{} dB", signed(cx.fx.change_db, 1))), ("Most in 6 s", 52.0, format!("{} dB", signed(most, 1)))];
-    graph::legend(ui, &keys, if cx.on { &numbers } else { &[] });
+    let number = |v| if cx.on { format!("{} dB", signed(v, 1)) } else { String::new() };
+    graph::legend(ui, &keys, &[("Now", 52.0, number(cx.fx.change_db)), ("Most in 6 s", 52.0, number(most))]);
 }
 
 /// The side chain's filters over the live spectrum, with a dot on each to drag.

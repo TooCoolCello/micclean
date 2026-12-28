@@ -5,7 +5,7 @@ use super::graph::{self, Past, Plot, pull};
 use crate::dsp::{GateMode, Listen, Meters, Params, Part, gate_curve_db};
 use crate::graphs::{self, History};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, RichText, Sense};
+use eframe::egui::{self, CursorIcon, Id, Pos2, Rangef, Rect, Sense};
 
 pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<(f32, bool), N>, cx: &mut Cx) {
     let p = ui::pal(ui);
@@ -26,7 +26,9 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<
         (Mark::Dash, p.text, opens.as_str()),
         (Mark::Dash, p.text3, closes.as_str()),
     ];
-    graph::legend(ui, &keys, &live(cx.m, pr.gate_mode));
+    let frame = cx.m.frames;
+    let reason = ui.data_mut(|d| steady(d.get_temp_mut_or_default(Id::unique("gate opened for")), cx.m.reason, frame));
+    graph::legend(ui, &keys, &live(cx.m, reason, pr.gate_mode));
     graph::controls(ui, |ui| ui::sheet(ui, |ui| controls(ui, pr, pitch, cx)));
 }
 
@@ -142,19 +144,29 @@ fn ratio_words(ratio: f32) -> String {
 
 /// "Adds 5.0 ms of delay" under the controls that do.
 pub(super) fn delay_line(ui: &mut egui::Ui, ms: f32) {
-    let p = ui::pal(ui);
     let digits = if ms < 1.0 { 2 } else { 1 };
-    let (text, color) = if ms > 0.0 { (format!("Adds {ms:.digits$} ms of delay"), p.warn) } else { ("Adds no delay".into(), p.text2) };
-    ui.label(RichText::new(text).size(12.0).color(color));
+    ui::caption(ui, if ms > 0.0 { format!("Adds {ms:.digits$} ms of delay") } else { "Adds no delay".into() });
 }
 
-/// Open or not and why, and what it goes by.
-fn live(m: &Meters, mode: GateMode) -> Vec<(&'static str, f32, String)> {
-    let state = |text: String| ("", 210.0, text);
-    let why = match m.reason {
-        "no audio" => return vec![state("Not running, no sound comes in".into())],
-        "bypassed" => return vec![state("Bypassed, everything goes through".into())],
-        "gate off" => "everything goes through",
+/// Why it's open or not, from the reason of this audio frame. Between two syllables it's held open
+/// for a moment all the time: only after 0.3 s of that is it more than talking. `last`: the latest
+/// other reason, and when.
+fn steady(last: &mut (&'static str, u64), reason: &'static str, frame: u64) -> &'static str {
+    if reason != "hold" {
+        *last = (reason, frame);
+    }
+    let open = matches!(last.0, "voice" | "singing" | "learned voice" | "loud enough");
+    if open && frame.wrapping_sub(last.1) < 30 { last.0 } else { reason }
+}
+
+/// Open or not and why, and what it goes by. While there's nothing to say their places stay, empty.
+fn live(m: &Meters, reason: &str, mode: GateMode) -> [(&'static str, f32, String); 4] {
+    let all = |state: String, voice, level, gain| [("", 210.0, state), ("Voice", 34.0, voice), ("Level", 52.0, level), ("Gain", 52.0, gain)];
+    let only = |state: &str| all(state.into(), String::new(), String::new(), String::new());
+    let why = match reason {
+        "no audio" => return only("Not running, no sound comes in"),
+        "bypassed" => return only("Bypassed, everything goes through"),
+        "gate off" => return only(""), // the page's header says so
         "voice" => "you're talking",
         "singing" => "you're singing",
         "learned voice" => "sounds like you",
@@ -164,18 +176,14 @@ fn live(m: &Meters, mode: GateMode) -> Vec<(&'static str, f32, String)> {
         "not voice" => "loud, but not a voice",
         other => other,
     };
-    let is = match (m.reason, m.gate_open, m.gate_gain_db) {
-        ("gate off", ..) => "Off",
-        (_, true, _) => "Open",
-        (.., g) if g > -20.0 => "Turned down",
+    let is = match (m.gate_open, m.gate_gain_db) {
+        (true, _) => "Open",
+        (_, g) if g > -20.0 => "Turned down",
         _ => "Muted",
     };
     let gain = if m.gate_gain_db > -0.05 { 0.0 } else { m.gate_gain_db };
-    let mut all = vec![state(format!("{is}, {why}")), ("Level", 52.0, db(m.gate_level_db)), ("Gain", 52.0, db(gain))];
-    if mode == GateMode::Voice {
-        all.push(("Voice", 34.0, format!("{:.0}%", m.vad * 100.0)));
-    }
-    all
+    let voice = if mode == GateMode::Voice { format!("{:.0}%", m.vad * 100.0) } else { String::new() };
+    all(format!("{is}, {why}"), voice, db(m.gate_level_db), db(gain))
 }
 
 /// "−12.3 dB"
@@ -216,10 +224,7 @@ fn gate_graph(ui: &egui::Ui, pr: &mut Params, cx: &Cx, room: Rect) {
     if m.gate_level_db > range.min && !bypassed {
         plot.dot(ui, m.gate_level_db, m.gate_level_db + m.gate_gain_db, if pr.gate && m.gate_open { p.accent } else { p.text3 });
     }
-    if hot {
-        let (db_at, text) = if closing { (close, format!("closes at {}", db(close))) } else { (open, format!("opens at {}", db(open))) };
-        graph::tag(&ui.painter_at(plot.rect), plot.rect, p, plot.at(db_at, -20.0), text);
-    }
+    plot.handle(ui, plot.at(open, open), pr.gate && !bypassed, hot && !closing);
     graph::spot(ui, "curve", plot.rect);
     resp.on_hover_cursor(CursorIcon::ResizeHorizontal)
         .on_hover_text("Level in to level out. Drag to move where it opens. Start left of that line to move where it closes. Shift is finer.");
@@ -339,6 +344,16 @@ pub(super) mod tests {
         }
     }
 
+    /// The gaps between syllables are no news, a longer one is. The engine's frames start over with it.
+    #[test]
+    fn it_says_holding_on_only_after_a_moment_of_it() {
+        let mut last = Default::default();
+        let mut at = |reason, frame| steady(&mut last, reason, frame);
+        assert_eq!([at("hold", 0), at("voice", 100), at("hold", 101), at("hold", 129), at("hold", 130)], ["hold", "voice", "voice", "voice", "hold"]);
+        assert_eq!([at("voice", 131), at("hold", 140), at("quiet", 150), at("hold", 151)], ["voice", "voice", "quiet", "hold"]);
+        assert_eq!([at("singing", 900), at("hold", 5)], ["singing", "hold"]);
+    }
+
     fn tall(gate_mode: GateMode) -> Shot {
         open(Page::Gate, Params { gate: true, gate_mode, ..Params::default() }, Vec::new(), [1320, 1400])
     }
@@ -385,10 +400,14 @@ pub(super) mod tests {
         let old = (s.app.saved.params.vad_threshold, s.app.saved.params.learn_match);
         let new = nudge(&mut s, 600.0);
         assert!(new.0 > old.0 && new.1 > old.1, "{old:?} {new:?}");
+        // The choice has scrolled under the graph to show what's under More.
+        let beside = s.page().right_bottom() - Vec2::new(14.0, 40.0);
+        s.act(&format!("scroll {},{} 40; wait 0.3", beside.x, beside.y));
         // The last one: the first is the name of a number over it.
         let at = s.texts().filter(|t| t.0 == "Level").last().unwrap().1.center();
         s.act(&format!("click {},{}", at.x, at.y));
         assert!(s.app.saved.params.gate_mode == GateMode::Level);
+        s.act(&format!("scroll {},{} -40; wait 0.3", beside.x, beside.y));
         assert_eq!(nudge(&mut s, -600.0), new, "greyed in Level mode");
     }
 
