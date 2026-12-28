@@ -31,7 +31,7 @@ pub fn show(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
     let voice = if peak > 0.003 { format!("up to {} dB", graph::signed(20.0 * peak.log10(), 0)) } else { "−".into() };
     let added = ui::eased(ui, ui.scope_id().with("added"), cx.fx.level_db.max(-90.0), 0.25);
     let added = match added {
-        a if !cx.on || a < -89.0 => "none".into(),
+        a if !cx.on || w.amount == 0.0 || a < -80.0 => "none".into(),
         a => format!("{:.0} dB {} your voice", a.abs(), if a > 0.0 { "over" } else { "under" }),
     };
     graph::legend(
@@ -152,12 +152,13 @@ fn harmonics(ui: &mut egui::Ui, room: Rect, w: &Warmth, cx: &Cx) -> (egui::Color
     let y = |db: f32| rect.top() + 18.0 + (rect.height() - 18.0) * (db / LOWEST).clamp(0.0, 1.0);
     graph::db_lines(ui, &painter, rect, (0..5).map(|k| -20.0 * k as f32).map(|db| (y(db), db)));
     let made = graph::once(ui, "Warmth's harmonics", *w, || warmth_harmonics(w));
-    let (even, odd) = if cx.on { (p.accent, p.accent.gamma_multiply(0.5)) } else { (p.text3, p.text4) };
+    // Covering the lines under them.
+    let [even, odd, note] = if cx.on { [p.accent, p.accent.gamma_multiply(0.5), Freq::voice(ui)] } else { [p.text3, p.text4, Freq::voice(ui)] }.map(|c| p.graph.blend(c));
     let step = rect.width() / (made.len() + 1) as f32;
     let names = ["Your note", "2nd", "3rd", "4th", "5th", "6th", "7th"];
     for (i, (name, &db)) in names.iter().zip([0.0].iter().chain(made.iter())).enumerate() {
         let x = rect.left() + (i as f32 + 0.5) * step;
-        let color = if i == 0 { Freq::voice(ui) } else if i % 2 == 1 { even } else { odd };
+        let color = if i == 0 { note } else if i % 2 == 1 { even } else { odd };
         if db > LOWEST {
             let half = (step * 0.3).min(26.0);
             painter.rect_filled(Rect::from_x_y_ranges(x - half..=x + half, y(db)..=rect.bottom()), 2.0, color);
@@ -230,6 +231,7 @@ mod tests {
         slide(&mut s, "Drive", -900.0);
         let off = now(&s);
         assert_eq!(off.amount, 0.0);
+        assert!(s.find("none").is_some(), "nothing is added now");
         for name in ["Follow my level", "Keep my level"] {
             flip(&mut s, name);
         }

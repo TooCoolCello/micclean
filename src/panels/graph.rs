@@ -69,18 +69,22 @@ pub fn square(room: Rect) -> (Rect, Rect) {
 
 /// What the colours mean, and at the right end live numbers: a name and a slot this wide with its
 /// value at the right, so nothing moves as they change. An empty value leaves its place empty.
-/// Where they don't fit they get a line of their own. What has no name is a text, at the left of its
-/// slot, or of that line.
+/// Where they don't fit beside the last of the names they get a line of their own. What has no name
+/// is a text, at the left of its slot, or of that line.
 pub fn legend(ui: &mut egui::Ui, keys: &[(Mark, Color32, &str)], live: &[(&str, f32, String)]) {
     let p = ui::pal(ui);
     let font = FontId::proportional(12.0);
     let painter = ui.painter().clone();
     let long = |text: &str| painter.layout_no_wrap(text.into(), font.clone(), p.text2).size().x;
     let name = |n: &str| if n.is_empty() { 0.0 } else { long(n) + 6.0 };
-    let marks: f32 = keys.iter().map(|k| 22.0 + long(k.2) + GAP).sum();
     let numbers = live.iter().map(|l| name(l.0) + l.1 + GAP).sum::<f32>() - GAP;
     ui.add_space(-4.0);
-    let (top, width) = (ui.cursor().top(), ui.available_width());
+    let width = ui.available_width();
+    // How far the last row of names goes: they wrap one by one.
+    let marks = keys.iter().fold(0.0, |x, k| {
+        let long = if k.0 == Mark::Fill { 18.0 } else { 22.0 } + long(k.2);
+        if x + long > width { long + GAP } else { x + long + GAP }
+    });
     ui::legend(ui, keys);
     if live.is_empty() {
         return;
@@ -90,7 +94,8 @@ pub fn legend(ui: &mut egui::Ui, keys: &[(Mark, Color32, &str)], live: &[(&str, 
         ui.add_space(4.0 - ui.spacing().item_spacing.y);
         ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover()).0
     } else {
-        Rect::from_min_size(Pos2::new(ui.min_rect().left(), top), Vec2::new(width, 18.0))
+        let end = Pos2::new(ui.min_rect().left() + width, ui.min_rect().bottom());
+        Rect::from_min_max(end - Vec2::new(width, 18.0), end)
     };
     let mut x = (line.right() - numbers).max(line.left());
     for (n, slot, value) in live {
@@ -131,7 +136,11 @@ pub fn check(ui: &mut egui::Ui, on: &mut bool, label: &str, value: &str) -> Resp
     line(ui, |ui| {
         let row = ui.max_rect();
         let resp = ui::check(ui, on, label);
-        ui::line_at(ui, row, Align2::RIGHT_CENTER, value, FontId::proportional(14.0), ui::pal(ui).text2);
+        let (font, color) = (FontId::proportional(14.0), ui::pal(ui).text2);
+        // Left out where the column is too narrow for both.
+        if resp.rect.right() + 8.0 + ui.painter().layout_no_wrap(value.into(), font.clone(), color).size().x <= row.right() {
+            ui::line_at(ui, row, Align2::RIGHT_CENTER, value, font, color);
+        }
         resp
     })
 }
@@ -144,12 +153,17 @@ pub fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, name: &str, val: &mut T, c
     ui::spot(ui, name, Rect::from_min_max(top, Pos2::new(ui.max_rect().right(), ui.min_rect().bottom())));
 }
 
-/// The colours of the sound before and after a step, on or off. They cover what's under them, so a
-/// graph shows them just as its legend does.
+/// The colours of the sound before and after a step, on or off, for a legend or a line.
 pub fn before_after(ui: &egui::Ui, on: bool) -> (Color32, Color32) {
     let p = ui::pal(ui);
-    let (before, after) = if on { (p.text4, p.accent.gamma_multiply(0.6)) } else { (p.text4.gamma_multiply(0.5), p.text4) };
-    (p.graph.blend(before), p.graph.blend(after))
+    (p.text4, if on { p.accent } else { p.text3 })
+}
+
+/// The same two as large as a graph fills them: calmer, and covering what's under them.
+pub fn fills(ui: &egui::Ui, on: bool) -> (Color32, Color32) {
+    let p = ui::pal(ui);
+    let before = p.graph.blend(p.text4.gamma_multiply(0.5));
+    (before, before.blend(if on { p.accent.gamma_multiply(0.6) } else { p.text4.gamma_multiply(0.7) }))
 }
 
 /// The colour of a line that shows what a step does.
@@ -216,7 +230,7 @@ pub fn tag(painter: &Painter, rect: Rect, pal: &ui::Palette, at: Pos2, text: Str
     let x = at.x.min(rect.right() - half.x - 2.0).max(rect.left() + half.x + 2.0);
     let y = if at.y - 14.0 - 2.0 * half.y > rect.top() { at.y - 14.0 - half.y } else { at.y + 14.0 + half.y };
     let r = Rect::from_center_size(Pos2::new(x, y), 2.0 * half);
-    painter.rect(r, 4.0, pal.card, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+    painter.rect(r, 4.0, pal.flyout, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     painter.galley(r.min + Vec2::new(6.0, 3.0), text, pal.text);
 }
 
@@ -415,7 +429,7 @@ impl<'a> Past<'a> {
     /// in its lane. Grey while it's off.
     pub fn sound(&self, ui: &egui::Ui) -> Painter {
         let (p, painter, on) = (ui::pal(ui), self.paint(ui), !self.trace.off);
-        let (before, after) = before_after(ui, on);
+        let (before, after) = fills(ui, on);
         self.fill(&painter, |h| h.level, before);
         self.fill(&painter, |h| h.after, after);
         let color = if on { p.text } else { p.text4 };
@@ -541,6 +555,23 @@ pub mod tests {
                 assert!(marks.iter().enumerate().all(|(i, a)| marks[..i].iter().all(|b| (a.0 - b.0).abs() > 11.0)), "{marks:?}");
             }
         }
+    }
+
+    /// Beside the last of the names where they fit, else on a line of their own.
+    #[test]
+    fn the_numbers_use_the_room_beside_the_names() {
+        let rows = |width: f32| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 200.0))), ..Default::default() };
+            let keys = [(Mark::Fill, Color32::RED, "The first name"), (Mark::Line, Color32::RED, "The second name")];
+            let out = egui::Context::default().run_ui(input, |ui| legend(ui, &keys, &[("Now", 52.0, "1 dB".into())]));
+            let y = |text: &str| {
+                let of = |s: &egui::epaint::ClippedShape| if let Shape::Text(t) = &s.shape { (t.galley.text() == text).then_some(t.pos.y) } else { None };
+                out.shapes.iter().find_map(of).unwrap()
+            };
+            let (first, second, now) = (y("The first name"), y("The second name"), y("Now"));
+            (second > first + 9.0, now > second + 9.0)
+        };
+        assert_eq!([600.0, 220.0, 130.0].map(rows), [(false, false), (true, false), (true, true)]);
     }
 
     #[test]

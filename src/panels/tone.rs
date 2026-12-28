@@ -14,6 +14,24 @@ pub fn keep<T: Default + Send + 'static>(ui: &egui::Ui, name: &str) -> Arc<Mutex
     ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<T>>>(egui::Id::unique(name)).clone())
 }
 
+/// `now` once it lasted for 0.3 seconds, and what it was before for `least` seconds or more, so that
+/// words which say it don't blink.
+pub fn steady<T: Copy + PartialEq + Send + Sync + 'static>(ui: &egui::Ui, name: &str, now: T, least: f64) -> T {
+    let t = ui.input(|i| i.time);
+    ui.data_mut(|d| settle(d.get_temp_mut_or(egui::Id::unique(name), (now, t, t)), now, t, least))
+}
+
+/// `kept`: what shows, since when, and when that was last so.
+fn settle<T: Copy + PartialEq>(kept: &mut (T, f64, f64), now: T, t: f64, least: f64) -> T {
+    let (shown, since, last) = *kept;
+    if now == shown {
+        kept.2 = t;
+    } else if t - last >= 0.3 && t - since >= least {
+        *kept = (now, t, t);
+    }
+    kept.0
+}
+
 /// The live sound over frequency, and a dB scale from `top` down to `bottom` for a filter's curve.
 pub struct Freq {
     pub rect: Rect,
@@ -24,14 +42,14 @@ pub struct Freq {
 }
 
 impl Freq {
-    /// In this room, with a line every `step` dB.
-    pub fn show(ui: &mut egui::Ui, cx: &Cx, room: Rect, top: f32, bottom: f32, step: f32) -> Self {
+    /// In this room, with a line every `step` dB. `about`: what it shows and what the mouse does.
+    pub fn show(ui: &mut egui::Ui, cx: &Cx, room: Rect, top: f32, bottom: f32, step: f32, about: &str) -> Self {
         let p = ui::pal(ui);
         let rect = Rect::from_min_max(room.min, room.max - Vec2::new(BESIDE, UNDER));
-        let resp = ui.interact(rect, ui.scope_id().with("frequencies"), Sense::drag());
+        let resp = ui.interact(rect, ui.scope_id().with("frequencies"), Sense::drag()).on_hover_text(about);
         let g = Self { rect, resp, painter: graph::plot(ui, rect), top, bottom };
         graph::hz_lines(ui, &g.painter, rect, spectrum::LO);
-        let step = if step / (top - bottom) * rect.height() < 14.0 { 2.0 * step } else { step };
+        let step = if step / (top - bottom) * rect.height() < 20.0 { 2.0 * step } else { step };
         let ticks = ((bottom / step).ceil() as i32..=(top / step).floor() as i32).map(|k| step * k as f32);
         graph::db_lines(ui, &g.painter, rect, ticks.map(|db| (g.y(db), db)));
         g.painter.hline(rect.x_range(), g.y(0.0), Stroke::new(1.0, p.text4));
@@ -251,8 +269,34 @@ pub(super) mod tests {
             let bar = s.page().right() - 14.0;
             s.act(&format!("move {bar},400; scroll {bar},400 -2; wait 0.5"));
             assert_eq!(exactly(&s, tick), graph, "{f:?}");
-            assert!(s.find("How much").is_none_or(|r| r.center().y < controls.y - 20.0), "{f:?}: the controls didn't scroll");
+            // Air's few controls are all in view there.
+            let fits = matches!(f, Fx::Air(_));
+            assert!(!fits || s.find("Hear the top end").is_some());
+            assert_eq!(s.find("How much").is_none_or(|r| r.center().y < controls.y - 20.0), !fits, "{f:?}: the controls scroll");
         }
+    }
+
+    /// Also in the narrowest page beside the list, and in the smallest window.
+    #[test]
+    fn the_columns_stay_in_one_row() {
+        for (f, names) in [(Fx::Air(Default::default()), ["How much", "Where and when", "Listen"]), (Fx::Deess(Default::default()), ["How much", "Where", "How fast"])] {
+            for size in [[1008, 700], [720, 520]] {
+                let s = open(f, size);
+                let y = names.map(|n| exactly(&s, n).y);
+                assert!(y.iter().all(|v| (v - y[0]).abs() < 2.0), "{f:?} at {size:?}: {y:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_settle_before_they_change() {
+        let mut kept = ("a", 0.0, 0.0);
+        let steps = [(2.0, "a", "a"), (2.1, "b", "a"), (2.2, "a", "a"), (2.4, "b", "a"), (2.51, "b", "b"), (2.6, "a", "b"), (3.0, "a", "b"), (3.52, "a", "a")];
+        for (t, now, shown) in steps {
+            assert_eq!(settle(&mut kept, now, t, 1.0), shown, "at {t} s");
+        }
+        // Back on its page after a while, it says what's true now.
+        assert_eq!(settle(&mut kept, "c", 60.0, 1.0), "c");
     }
 
     #[test]

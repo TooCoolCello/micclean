@@ -11,23 +11,21 @@ pub fn show(ui: &mut egui::Ui, m: &Meters, trace: &Trace, on: bool) {
     let room = graph::room(ui);
     let past = Past::new(room, trace, -60.0, 0.0, 0.0);
     let painter = past.paint(ui);
-    let speakers = graph::before_after(ui, on).0;
-    let mic = graph::acts(ui, on);
-    past.fill(&painter, |h| h.level, speakers);
+    let (speakers, mic) = graph::before_after(ui, on);
+    past.fill(&painter, |h| h.level, graph::fills(ui, on).0);
     past.line(&painter, |h| h.after, mic);
     ui.interact(past.plot, ui.scope_id().with("echo"), Sense::hover())
         .on_hover_text("How loud your speakers play, and your mic with their sound already taken out. While only they play, the line should stay low.");
 
-    let live = |v: Option<String>, none: &str| if on { v.unwrap_or(none.into()) } else { "−".into() };
-    graph::legend(
-        ui,
-        &[(Mark::Fill, speakers, "Your speakers"), (Mark::Line, mic, "Your mic")],
-        &[
-            ("Playing now", 44.0, live((m.echo_ref_db > -100.0).then(|| format!("{} dB", graph::signed(m.echo_ref_db, 0))), "Nothing")),
-            ("Echo removed", 54.0, live(m.echo_erle_db.map(|db| format!("{} dB", graph::signed(-db, 0))), "Listening")),
-            ("Delay of your speakers", 58.0, live(m.echo_delay_ms.map(|ms| format!("{ms} ms")), "Unknown")),
-        ],
-    );
+    let db = |db: f32| format!("{} dB", graph::signed(db, 0));
+    let live = [
+        ("Playing now", 44.0, if m.echo_ref_db > -100.0 { db(m.echo_ref_db) } else { "Nothing".into() }),
+        ("Echo removed", 54.0, m.echo_erle_db.map_or("Listening".into(), |v| db(-v))),
+        ("Delay of your speakers", 58.0, m.echo_delay_ms.map_or("Unknown".into(), |ms| format!("{ms} ms"))),
+    ];
+    let keys = [(Mark::Fill, speakers, "Your speakers"), (Mark::Line, mic, "Your mic")];
+    // Off, only your mic is drawn.
+    graph::legend(ui, if on { &keys } else { &keys[1..] }, if on { &live } else { &[] });
 }
 
 #[cfg(test)]
@@ -61,6 +59,17 @@ mod tests {
 
     #[test]
     fn it_fits_a_small_window() {
-        all_in_reach(Page::Echo, &["Your speakers", "Your mic", "Playing now", "Delay of your speakers", "What plays on your speakers", "Refresh", "When to use it"]);
+        all_in_reach(Page::Echo, &["Your mic", "What plays on your speakers", crate::ui::icon::REFRESH, "When to use it"]);
+        // Its numbers are there while it runs.
+        for size in [[720, 520], [1000, 700], [1008, 700]] {
+            let mut s = open(Page::Echo, dsp::Params::default(), dsp::tests::read_wav("tests/fixtures/pink.wav"), size);
+            for on in [false, true] {
+                s.app.saved.devices.echo_ref = on.then(|| audio::EVERYTHING.into());
+                s.run(0.1, vec![]);
+                for text in ["Your speakers", "Playing now", "Echo removed", "Delay of your speakers"] {
+                    assert_eq!(s.find(text).is_some(), on, "{text} at {size:?}");
+                }
+            }
+        }
     }
 }

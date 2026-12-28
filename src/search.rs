@@ -78,7 +78,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("Max boost", "gain louder most"),
         ("Max cut", "quieter most"),
         ("Speed", "fast slow"),
-        ("Measure like the ear does", "loudness lufs k weighting"),
+        ("Measure like the ear", "loudness lufs k weighting"),
         ("What it did", "history past graph gain 30 seconds"),
         ("Natural", "quick start preset"),
         ("Steady", "quick start preset"),

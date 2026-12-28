@@ -1,7 +1,7 @@
 //! Auto level's controls.
 
 use super::graph::{self, Past};
-use super::Cx;
+use super::{Cx, tone};
 use crate::dsp::Params;
 use crate::graphs::{self, History};
 use crate::ui::{self, Mark, Slider};
@@ -42,10 +42,11 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
         _ if !m.gate_open => "Waiting for you to go on",
         Some(o) if o > near && m.agc_db > pr.agc_max_gain_db - 0.1 => "As far up as it may go",
         Some(o) if o < -near && m.agc_db < 0.1 - pr.agc_max_cut_db => "As far down as it may go",
-        Some(o) if o > near => "Turning you up",
-        Some(o) if o < -near => "Turning you down",
+        Some(o) if o > near => "Below the target, coming up",
+        Some(o) if o < -near => "Above the target, coming down",
         _ => "On target",
     };
+    let state = tone::steady(ui, "auto level's state", state, 0.0);
     let room = graph::room(ui);
     past(ui, room, pr, cx);
     let after = graph::before_after(ui, cx.on).1;
@@ -54,7 +55,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     let level = |db: Option<f32>| db.map_or("−".into(), |db| format!("{} {}", graph::signed(db, 1), unit(pr.agc && pr.agc_loudness)));
     graph::legend(
         ui,
-        &[(Mark::Line, line(p, cx), "As it comes in"), (Mark::Fill, after, "After"), (Mark::Dash, p.text, "Target")],
+        &[(Mark::Line, line(p, cx), "As it comes in"), (Mark::Fill, after, "After"), (Mark::Dash, if cx.on { p.text } else { p.text3 }, "Target")],
         &[
             ("", 200.0, state.into()),
             ("In", 76.0, level(voice)),
@@ -66,7 +67,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     let d = Params::default();
     let unit = unit(pr.agc_loudness);
     graph::controls(ui, |ui| {
-        ui::columns(ui, &["How loud", "How far", "How it moves"], 220.0, |ui, i| match i {
+        ui::columns(ui, &["How loud", "How far", "How it moves"], 170.0, |ui, i| match i {
             0 => {
                 Slider::new("Target", &mut pr.agc_target_db, -36.0, -10.0, 0.5, d.agc_target_db, unit)
                     .show(ui)
@@ -88,7 +89,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
                     .log()
                     .show(ui)
                     .on_hover_text("The fastest it moves. Slow keeps the shape of what you sing. Fast evens out words, or going by the ear, phrases.");
-                graph::check(ui, &mut pr.agc_loudness, "Measure like the ear does", "LUFS").on_hover_text(
+                graph::check(ui, &mut pr.agc_loudness, "Measure like the ear", "LUFS").on_hover_text(
                     "On: how loud the ear hears your voice (LUFS), over its last 3 seconds. Levels phrases, not each word. When you get much louder or quieter, it starts over from there. Off: your level right now. Follows each word; loudness is steadier.",
                 );
             }
@@ -125,7 +126,7 @@ fn past(ui: &mut egui::Ui, room: Rect, pr: &mut Params, cx: &Cx) {
     if pr.agc_tolerance_db > 0.0 {
         band(t - pr.agc_tolerance_db, t + pr.agc_tolerance_db);
     }
-    g.fill(&painter, |h| h.after, graph::before_after(ui, cx.on).1);
+    g.fill(&painter, |h| h.after, graph::fills(ui, cx.on).1);
     g.line(&painter, |h| h.level, line(p, cx));
     g.level_line(ui, &painter, t, hot, || format!("target {} {}", graph::signed(t, 1), unit(pr.agc_loudness)));
 }
@@ -149,8 +150,17 @@ mod tests {
     }
 
     #[test]
+    fn the_columns_stay_in_one_row() {
+        for size in [[1008, 700], [720, 520]] {
+            let s = open(Page::Level, loaded(), Vec::new(), size);
+            let y = ["How loud", "How far", "How it moves"].map(|n| exactly(&s, n).y);
+            assert!(y.iter().all(|v| (v - y[0]).abs() < 2.0), "{size:?}: {y:?}");
+        }
+    }
+
+    #[test]
     fn auto_level_fits_a_small_window() {
-        let texts = ["Strong", "Out", "Target", "Tolerance", "Max boost", "Max cut", "Speed", "Measure like the ear does", "What it did"];
+        let texts = ["Strong", "Out", "Target", "Tolerance", "Max boost", "Max cut", "Speed", "Measure like the ear", "What it did"];
         all_in_reach(Page::Level, &texts);
     }
 
