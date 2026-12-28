@@ -164,6 +164,8 @@ impl Shot {
         let canvas = Canvas { size, scale: 1.0, textures: HashMap::new(), pixels: Vec::new() };
         let mut chain = dsp::Chain::default();
         chain.scope = Some(app.shared.lock().unwrap().scope.clone());
+        // Silence until a recording plays, as live_meters() says without audio.
+        (chain.meters.in_db, chain.meters.out_db) = (-120.0, -120.0);
         Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), tray: false, mods: Modifiers::NONE, prims: Vec::new(), ms: Vec::new(), texts: Vec::new() }
     }
 

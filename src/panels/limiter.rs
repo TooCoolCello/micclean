@@ -20,7 +20,7 @@ pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
     let painter = past.sound(ui);
     past.level_line(ui, &painter, l.ceiling_db, hot, || ceiling(l));
     let down = |v: f32| if v < 0.05 { "0.0 dB".into() } else { db(-v) };
-    let peak = if m.out_db <= -59.0 { "−∞ dB".into() } else { db(m.out_db) };
+    let peak = if m.out_db <= -59.0 { "Silent".into() } else { db(m.out_db) };
     let (before, after) = graph::before_after(ui, cx.on);
     graph::legend(
         ui,

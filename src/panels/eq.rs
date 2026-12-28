@@ -1144,8 +1144,7 @@ impl EqEditor {
             let idle = idle.or((!can_hear).then_some("Turn on Hear myself to listen"));
             let what = Listen::Fx(id, part);
             let r = ui::item(ui, idle.is_none(), heard == what, icon::HEADPHONE, name, "Hold");
-            // A press that lasts stops being a click after a while, but never a drag.
-            if idle.is_none() && (r.interact(Sense::drag()).is_pointer_button_down_on() || r.has_focus() && ui.input(|i| i.key_down(Key::Space))) {
+            if idle.is_none() && ui::held(ui, &r) {
                 *listen = what;
             }
             r.on_hover_text(idle.unwrap_or("Hold to hear only this. Others hear silence meanwhile."));
@@ -1912,11 +1911,9 @@ mod tests {
             let p = middle(&s, button);
             s.act(&format!("press {p}; wait 0.1"));
             assert_eq!(s.app.shared.lock().unwrap().listen, Listen::Fx(id, part), "{button}");
-            // Longer than a click can be. The two in the card are ui::hold_button.
-            if part == Part::Removed || button.ends_with("the bands") {
-                s.act("wait 1.5");
-                assert_eq!(s.app.shared.lock().unwrap().listen, Listen::Fx(id, part), "{button}, still held");
-            }
+            // Longer than a click can be.
+            s.act("wait 1.5");
+            assert_eq!(s.app.shared.lock().unwrap().listen, Listen::Fx(id, part), "{button}, still held");
             s.act(&format!("release {p}; wait 0.1"));
             assert_eq!(s.app.shared.lock().unwrap().listen, Listen::Off, "{button}");
         }
