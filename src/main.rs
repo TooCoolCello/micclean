@@ -1698,7 +1698,7 @@ impl App {
 
     /// Audio is running (in tests, shot.rs plays a recording instead of a device).
     fn running(&self) -> bool {
-        self.engine.is_some() || cfg!(test)
+        self.engine.is_some() || cfg!(test) && !tests::DEAD.get()
     }
 
     fn live_meters(&self) -> Meters {
@@ -2053,9 +2053,10 @@ fn tray_tip(look: Look) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
+    std::thread_local!(pub static DEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     struct Mem(String);
 
     impl eframe::Storage for Mem {

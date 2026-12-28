@@ -885,4 +885,320 @@ mod tests {
             }
         }
     }
+    // ---- review-1: what could hurt someone ----
+
+    struct Mem(String);
+    impl eframe::Storage for Mem {
+        fn get_string(&self, _: &str) -> Option<String> { Some(self.0.clone()) }
+        fn set_string(&mut self, _: &str, value: String) { self.0 = value; }
+        fn remove_string(&mut self, _: &str) {}
+        fn flush(&mut self) {}
+    }
+    fn start(first: bool, saved: &str) -> App {
+        let store = Mem(saved.into());
+        let mut cc = eframe::CreationContext::_new_kittest(Default::default());
+        cc.storage = Some(&store);
+        App::new(&cc, first)
+    }
+    /// One pass of the real logic(), as with the window up or in the tray.
+    fn logic(s: &mut Shot) {
+        s.app.next_update_check = Instant::now() + Duration::from_secs(3600); // never asks GitHub
+        let ctx = s.ctx.clone();
+        eframe::App::logic(&mut s.app, &ctx, &mut eframe::Frame::_new_kittest());
+    }
+
+    #[test]
+    fn rv_update_waits_for_you() {
+        let mut closed = Vec::new();
+        for (easy_view, what) in [(true, "idle"), (true, "talking"), (true, "tuning"), (true, "recording"), (true, "playing"), (true, "setup"), (false, "talking"), (false, "tuning"), (false, "recording")] {
+            let mut s = easy([440, 620], true, if what == "playing" { "clip" } else { "" });
+            s.app.saved.easy = easy_view;
+            (s.app.installed, s.app.saved.auto_update) = (true, true);
+            s.app.last_voice = Instant::now() - Duration::from_secs(11);
+            assert!(s.app.may_update(), "{what}: a pause, so the download may begin");
+            s.app.updater.set(update::State::Installing); // what install() does first; the download runs on its own thread
+            s.run(0.1, vec![]);
+            match what {
+                "talking" => s.app.last_voice = Instant::now(),
+                "tuning" if easy_view => click(&mut s, "Tune to my voice"),
+                "tuning" => s.app.start_smart(),
+                "recording" => {
+                    if easy_view { click(&mut s, "Hear how I sound"); assert!(s.app.shared.lock().unwrap().record.is_some(), "the click started it"); }
+                    s.state("recording"); // the audio thread's answer
+                }
+                "playing" => { click(&mut s, "After"); s.app.rendering = Some(std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(2)); Vec::new() })); }
+                "setup" => { s.state("nocable"); s.app.fix(Fix::Cable); }
+                _ => (),
+            }
+            s.run(0.1, vec![]);
+            assert_eq!(s.app.may_update(), what == "idle", "{what}");
+            s.app.updater.set(update::State::Restarting); // what install() does when the download is through
+            logic(&mut s);
+            if s.app.quitting && what != "idle" { closed.push(format!("{}: {what}", if easy_view { "Easy" } else { "Detailed" })); }
+        }
+        assert!(closed.is_empty(), "Tacet closed itself in the middle of: {closed:?}");
+    }
+
+    #[test]
+    fn rv_gate_off_counts_as_talking() {
+        // Goes out in full (no gate), and is 100% voice.
+        let p = Params { gate: false, gate_threshold_db: -20.0, ..Params::default() };
+        let m = dsp::Meters { vad: 0.95, in_db: -22.0, out_db: -14.0, gate_level_db: -30.0, ..Default::default() };
+        let mut st = Stats::default();
+        st.look(&m, &p, 0.1, Instant::now());
+        assert!(st.last_voice.is_some(), "others hear you, and an update thinks you're quiet");
+    }
+
+    #[test]
+    fn rv_show_me_keeps_my_output() {
+        let mut s = easy([440, 620], true, "");
+        s.app.saved.devices.output = "Voicemeeter Input".into(); // not started yet
+        s.run(0.2, vec![]);
+        assert!(shows(&s, "Your voice goes nowhere yet"));
+        let before = settings(&s);
+        click(&mut s, "Show me");
+        plugged_in(&mut s, &["Microphone"], &["CABLE Input", "Headphones", "Voicemeeter Input"]); // started now
+        let now = settings(&s);
+        assert_eq!((now.devices.output.as_str(), now.setup_done), (before.devices.output.as_str(), before.setup_done));
+    }
+
+    fn entry(key: u32, name: &str, crashed: bool) -> plugins::Entry {
+        plugins::Entry { key, info: plugins::Info { format: plugins::Format::Vst3, path: "C:/none.vst3".into(), uid: format!("{key}"), name: name.into(), vendor: String::new() }, state: "00ff".into(), crashed }
+    }
+
+    #[test]
+    fn rv_try_again_turns_on_only_what_stopped() {
+        let mut s = easy([440, 620], true, "good");
+        s.app.saved.plugins = vec![entry(1, "Old one", true), entry(2, "New one", true)];
+        let free: Vec<usize> = (0..s.app.saved.params.rack.len()).filter(|&i| s.app.saved.params.rack[i].is_none()).collect();
+        s.app.saved.params.rack[free[0]] = Some(dsp::Slot { id: 901, on: false, fx: Fx::Plugin { key: 1 } }); // stopped long ago, left off
+        s.app.saved.params.rack[free[1]] = Some(dsp::Slot { id: 902, on: false, fx: Fx::Plugin { key: 2 } });
+        s.app.plugin_crash = Some("New one (it stopped)".into());
+        s.run(0.2, vec![]);
+        click(&mut s, "Try it again");
+        let on: Vec<bool> = [free[0], free[1]].map(|i| s.app.saved.params.rack[i].unwrap().on).to_vec();
+        assert_eq!(on, [false, true]);
+    }
+
+    #[test]
+    fn rv_window_size_from_a_maximized_window() {
+        let mut s = easy([1320, 820], true, "");
+        s.app.saved.easy = false;
+        let mut sizes = Vec::new();
+        for (max, inner, to) in [(false, [1500.0, 900.0], None), (true, [1920.0, 1040.0], Some(true)), (false, [440.0, 620.0], Some(false))] {
+            let mut input = egui::RawInput::default();
+            let v = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            (v.maximized, v.inner_rect, v.outer_rect) = (Some(max), Some(Rect::from_min_size(Pos2::ZERO, inner.into())), Some(Rect::from_min_size(Pos2::ZERO, inner.into())));
+            let ctx = s.ctx.clone();
+            let out = ctx.run_ui(input, |ui| {
+                eframe::App::ui(&mut s.app, ui, &mut eframe::Frame::_new_kittest());
+                if let Some(on) = to { let c = ui.ctx().clone(); s.app.set_easy(&c, on); }
+            });
+            sizes.push(out.viewport_output[&egui::ViewportId::ROOT].commands.iter().filter(|c| matches!(c, ViewportCommand::InnerSize(_) | ViewportCommand::Maximized(_))).cloned().collect::<Vec<_>>());
+        }
+        assert_eq!(sizes[2], [ViewportCommand::InnerSize(vec2(1500.0, 900.0)), ViewportCommand::Maximized(true)]);
+    }
+
+    #[test]
+    fn rv_undo_keeps_what_came_after() {
+        let mut s = easy([440, 620], true, "tuned");
+        s.app.smart_undo = Some(s.app.saved.params.clone());
+        s.app.saved.params.output_gain_db = 7.0; // what tuning changed
+        s.run(0.1, vec![]);
+        click(&mut s, "Light");
+        assert_eq!(s.app.saved.params.denoise_strength, 0.7);
+        click(&mut s, "Undo");
+        assert_eq!((s.app.saved.params.denoise_strength, s.app.saved.params.output_gain_db), (0.7, Params::default().output_gain_db));
+    }
+
+    /// A muted person clicks everything there is, and stays muted from start to end.
+    #[test]
+    fn rv_only_unmute_unmutes() {
+        let mut s = easy([440, 620], true, "muted");
+        let quiet = |s: &Shot, after: &str| assert!(s.app.saved.muted && s.app.shared.lock().unwrap().mute_sent, "live after {after}");
+        for b in ["Speakers", "Headphones", "Light", "Strong", "Turn it off", "Hear how I sound", "Tune to my voice"] {
+            click(&mut s, b);
+            quiet(&s, b);
+        }
+        s.app.calib = None;
+        for st in ["tuned", "tuning_failed", "clip"] {
+            s.state(st);
+            s.run(0.1, vec![]);
+            quiet(&s, st);
+        }
+        for b in ["After", "Before", "Record again"] {
+            click(&mut s, b);
+            s.run(0.5, vec![]);
+            quiet(&s, b);
+        }
+        s.app.record_progress = None;
+        s.app.shared.lock().unwrap().record_progress = None;
+        s.run(0.2, vec![]);
+        for f in [Fix::Restart, Fix::BypassOff, Fix::Quieter, Fix::Louder, Fix::EchoEverything, Fix::Plugins, Fix::MonitorOff, Fix::Cable] {
+            s.app.fix(f);
+            s.run(0.1, vec![]);
+            quiet(&s, "a fix");
+        }
+        click(&mut s, "Done"); quiet(&s, "Done");
+        for (i, o) in [(vec!["Webcam"], vec!["Headphones"]), (vec![], vec![]), (vec!["Microphone"], vec!["CABLE Input"])] {
+            plugged_in(&mut s, &i, &o);
+            s.app.saved.devices.input = i.first().unwrap_or(&"").to_string();
+            logic(&mut s);
+            quiet(&s, "another device");
+        }
+        s.app.stop_playback();
+        s.app.rendering = None;
+        assert!(!s.app.occupied());
+        for on in [false, true, false] {
+            let c = s.ctx.clone();
+            s.app.set_easy(&c, on);
+            assert_eq!(s.app.saved.easy, on);
+            for page in [Page::Settings, Page::Setup, Page::Overview, Page::Mic, Page::Output] {
+                s.app.goto(page);
+                s.run(0.1, vec![]);
+                quiet(&s, "a view");
+            }
+        }
+        // The new audio thread of a restart reads the same flag; the next start reads the file.
+        s.app.restart();
+        quiet(&s, "restart()");
+        let mut m = Mem(String::new());
+        eframe::App::save(&mut s.app, &mut m);
+        let again = start(false, &m.0);
+        assert!(again.saved.muted && again.shared.lock().unwrap().mute_sent, "live after an update");
+        // Both files kept it.
+        let kept = std::fs::read_to_string(os::settings_dir().join("settings.ron")).unwrap();
+        assert!(kept.contains("muted:true"), "the safe copy forgot");
+    }
+
+    /// The outgoing voice comes back after every end of a playback, seen or not.
+    #[test]
+    fn rv_the_voice_comes_back() {
+        let sent = |s: &Shot| !s.app.shared.lock().unwrap().mute_sent;
+        for (how, hidden) in [("over", false), ("over", true), ("panic", true), ("stop", false), ("panic", false), ("muted", true)] {
+            let mut s = easy([440, 620], true, "clip");
+            s.app.hidden = hidden;
+            assert!(sent(&s));
+            click(&mut s, "After");
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            s.app.rendering = Some(std::thread::spawn(move || { let _ = rx.recv(); if how == "panic" { panic!("on purpose") } Vec::new() }));
+            for _ in 0..3 { logic(&mut s); assert!(!sent(&s), "{how}: others hear you over it"); }
+            s.app.restart(); // a device came or went
+            logic(&mut s);
+            assert!(!sent(&s) && s.app.playing(), "{how}: restarted");
+            let c = s.ctx.clone();
+            s.app.set_easy(&c, false);
+            assert!(s.app.saved.easy, "no way out while it plays");
+            if how == "muted" { s.app.saved.muted = true; }
+            if how == "stop" { click(&mut s, "After"); } else { let _ = tx.send(()); }
+            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..2 { logic(&mut s); }
+            assert_eq!((sent(&s), s.app.playing()), (how != "muted", false), "{how}, hidden {hidden}");
+        }
+    }
+
+    /// Pressing what is already chosen, with odd values.
+    #[test]
+    fn rv_odd_values_stay() {
+        for (denoise, strength) in [(true, 0.37), (true, 0.0), (true, 0.7001), (true, 0.72), (true, 0.996), (true, 1.0), (false, 1.0), (false, 0.7), (false, 0.2), (true, 0.85)] {
+            for echo in [None, Some("Headphones"), Some(audio::EVERYTHING)] {
+                let mut s = easy([440, 620], true, "");
+                s.app.own_noise = None;
+                (s.app.saved.params.denoise, s.app.saved.params.denoise_strength, s.app.saved.devices.echo_ref) = (denoise, strength, echo.map(String::from));
+                s.app.saved.devices.monitor = None;
+                s.run(0.3, vec![]);
+                let before = settings(&s);
+                click(&mut s, if echo.is_some() { "Speakers" } else { "Headphones" });
+                assert!(same(&settings(&s), &before), "{denoise} {strength} {echo:?}: listening");
+                let own = shows(&s, "My own");
+                let named = STRENGTHS.iter().find(|x| x.0 == strength).filter(|_| denoise);
+                match named { Some(x) => click(&mut s, x.1), None if own => click(&mut s, "My own"), None => click(&mut s, STRENGTHS.iter().min_by(|a, b| (a.0 - strength).abs().total_cmp(&(b.0 - strength).abs())).unwrap().1) }
+                assert!(same(&settings(&s), &before), "{denoise} {strength} {echo:?}: noise");
+                click(&mut s, "Medium");
+                if own { click(&mut s, "My own"); assert!(same(&settings(&s), &before), "{denoise} {strength}: back to mine"); }
+            }
+        }
+    }
+
+    /// Real saves from before (not in this repo): all of it is there, in Detailed view, through Easy
+    /// view and back and one more start.
+    #[test]
+    fn rv_real_saves() {
+        let root = std::path::Path::new("C:/Users/Carson/ClaudeProjects/micclean-lab/before-install");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for d in ["t2-settings-after-quit", "t3-settings-after-quit"] {
+            files.extend(["settings-before-0.14.ron", "data/app.ron", "data/settings.ron"].map(|f| root.join(d).join(f)));
+            files.extend(std::fs::read_dir(root.join(d).join("backups")).unwrap().map(|e| e.unwrap().path()));
+        }
+        let mut n = 0;
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let inner = backup::settings_in(&text).unwrap_or_else(|| panic!("{name}: no settings in it"));
+            let want = parse_saved(Some(&inner)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!want.easy && !want.muted && want.setup_done, "{name}");
+            let mut app = start(false, &inner);
+            assert!(!app.saved.easy && !app.saved.muted && app.first_step().is_none(), "{name}");
+            let strip = |s: &Saved| ron::to_string(&Saved { easy: false, full_size: None, full_max: false, ..parse_saved(Some(&ron::to_string(s).unwrap())).unwrap() }).unwrap();
+            assert!(strip(&app.saved) == strip(&want), "{name}: starting changed something");
+            let ctx = egui::Context::default();
+            app.set_easy(&ctx, true);
+            assert!(app.saved.easy, "{name}");
+            let params = app.saved.params.clone();
+            let mut m = Mem(String::new());
+            let used: Vec<u32> = std::iter::once(&want.params).chain(want.smart.as_ref()).chain(want.presets.iter().map(|p| &p.params)).flat_map(|p| p.plugins()).collect();
+            let keep = want.plugins.iter().filter(|e| used.contains(&e.key)).count();
+            eframe::App::save(&mut app, &mut m);
+            let mut app = start(false, &m.0);
+            assert!(app.saved.easy && app.first_step().is_none(), "{name}: Easy view is kept");
+            app.set_easy(&egui::Context::default(), false);
+            eframe::App::save(&mut app, &mut m);
+            let app = start(false, &m.0);
+            assert!(!app.saved.easy && app.saved.params == params && app.saved.plugins.len() == keep && app.saved.last_preset == want.last_preset && app.saved.presets.len() == want.presets.len(), "{name}");
+            let without = |s: &Saved| { let mut s = parse_saved(Some(&strip(s))).unwrap(); s.plugins.clear(); ron::to_string(&s).unwrap() };
+            assert!(without(&app.saved) == without(&want), "{name}: there and back changed something");
+            n += 1;
+        }
+        eprintln!("{n} real saves");
+        assert!(n > 10);
+    }
+
+    /// What you held down to listen in Detailed view doesn't come along, nor into the sound.
+    #[test]
+    fn rv_listening_stays_behind() {
+        let mut s = easy([1320, 820], true, "");
+        s.app.saved.easy = false;
+        s.run(0.2, vec![]);
+        let before = settings(&s);
+        let c = s.ctx.clone();
+        (s.app.listen_shown, s.app.listen_hold, s.app.bypass_hold) = (Listen::Denoise, Listen::Denoise, true);
+        s.app.set_easy(&c, true);
+        s.run(0.2, vec![]);
+        let sh = s.app.shared.lock().unwrap();
+        assert!(sh.listen == Listen::Off && sh.params == before.params && !sh.mute_sent);
+        drop(sh);
+        assert!(same(&settings(&s), &before));
+    }
+
+    /// Muted, and another app had the mic: the second press of "Try again" lands on "Unmute".
+    #[test]
+    fn rv_try_again_twice_keeps_you_muted() {
+        let mut s = easy([440, 620], true, "muted");
+        crate::tests::DEAD.set(true);
+        s.run(0.1, vec![]);
+        assert!(shows(&s, "Tacet can't start") && !shows(&s, "Unmute"));
+        let at = s.find("Try again").unwrap().center();
+        // Pressed; restart() opens the mic (the window stands still meanwhile), and the audio runs.
+        s.act(&format!("click {},{}", at.x, at.y));
+        crate::tests::DEAD.set(false);
+        s.act(&format!("click {},{}; wait 0.2", at.x, at.y));
+        assert!(s.app.saved.muted && s.app.shared.lock().unwrap().mute_sent, "on air without ever aiming at Unmute");
+    }
+
+    /// Settings nobody can read: the start isn't on air for who was muted.
+    #[test]
+    fn rv_unreadable_settings_mute() {
+        let app = start(false, "(muted:true,setup_done:true,params:(rack:17))");
+        assert!(app.saved.muted, "defaults: on air with the first mic and the cable");
+    }
 }
