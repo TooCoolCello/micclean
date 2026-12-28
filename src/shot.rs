@@ -181,6 +181,9 @@ impl Shot {
                 self.chain.process(&params, &profiles, &mut out);
                 self.frame += 1;
             }
+            if self.clip.is_empty() {
+                self.frame += 3; // time passes without sound too, or nothing scrolls or fades
+            }
             let now = self.start + Duration::from_millis(self.frame as u64 * 10);
             let mut sh = self.app.shared.lock().unwrap();
             sh.meters = self.chain.meters.clone();

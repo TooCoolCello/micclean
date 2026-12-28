@@ -108,13 +108,16 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(110.0);
-            let (note, hz) = m.pitch_hz.map_or(("-".to_string(), String::new()), |f| (note_name(f), format!("{f:.0} Hz")));
-            ui.label(RichText::new(note).font(ui::semibold(22.0)));
-            ui.label(RichText::new(hz).small().color(pal.text2));
+            let note = |text: String, color| RichText::new(text).font(ui::semibold(22.0)).color(color);
+            let Some(f) = m.pitch_hz else {
+                ui.label(note("No note".into(), pal.text2));
+                return;
+            };
+            ui.label(note(note_name(f), pal.text));
+            ui.label(RichText::new(format!("{f:.0} Hz")).small().color(pal.text2));
             let state = match m.reason {
                 "singing" => "holding your note",
                 "voice" | "learned voice" => "voice",
-                _ if m.pitch_hz.is_none() => "no pitch",
                 "not voice" | "learned noise" => "pitched, not voice",
                 _ => "pitched",
             };
