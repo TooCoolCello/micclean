@@ -135,7 +135,7 @@ pub struct Shot {
     pub app: App,
     pub ctx: egui::Context,
     canvas: Canvas,
-    chain: dsp::Chain,
+    pub chain: dsp::Chain,
     clip: Vec<f32>,
     frame: usize,
     start: Instant,

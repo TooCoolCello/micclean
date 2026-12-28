@@ -1,22 +1,27 @@
 //! Air's controls.
 
-use super::tone::{self, Act, Freq};
 use super::Cx;
+use super::tone::{self, Act, Freq};
 use crate::dsp::{AIR_MAX_DB, Air, Part, air_response_db};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, CursorIcon, Pos2, Shape, Stroke};
+use eframe::egui::{self, CursorIcon, Pos2, Stroke};
 
-/// What a window has besides the picture: see `tone::height`.
-const REST: f32 = 605.0;
 /// Why the rest is grey without any lift.
 const OFF: &str = "Does nothing while Air is at 0";
 
 pub fn show(ui: &mut egui::Ui, a: &mut Air, cx: &mut Cx) {
-    ui::columns(ui, &["What gets lifted"], 220.0, |ui, _| lift(ui, a, cx));
-    ui::columns(ui, &["How much", "Where and when"], 220.0, |ui, i| if i == 0 { how_much(ui, a, cx) } else { place(ui, a, cx) });
+    lift(ui, a, cx);
+    tone::controls(ui, |ui| ui::columns(ui, &["How much", "Where and when", "Listen"], 220.0, |ui, i| match i {
+        0 => how_much(ui, a),
+        1 => place(ui, a),
+        _ => {
+            tone::line(ui, |ui| cx.listen_button(ui, "Hear what's added", Part::Removed));
+            tone::line(ui, |ui| cx.listen_button(ui, "Hear the top end", Part::Detector));
+        }
+    }));
 }
 
-fn how_much(ui: &mut egui::Ui, a: &mut Air, cx: &mut Cx) {
+fn how_much(ui: &mut egui::Ui, a: &mut Air) {
     Slider::new("Air", &mut a.amount, 0.0, 1.0, 0.01, 0.5, "%")
         .percent()
         .show(ui)
@@ -25,33 +30,31 @@ fn how_much(ui: &mut egui::Ui, a: &mut Air, cx: &mut Cx) {
         Slider::new("Shimmer", &mut a.shimmer, 0.0, 2.0, 0.05, 1.0, "%")
             .percent()
             .show(ui)
-            .on_hover_text("New overtones made from your voice, on top of the lift. For a mic without any top end; they show in the sound, not in the yellow curve.")
+            .on_hover_text("New overtones made from your voice, on top of the lift. For a mic without any top end; they show in the sound, not in the curve.")
             .on_disabled_hover_text(OFF);
     });
-    cx.listen_button(ui, "Hear what's added", Part::Removed);
 }
 
-fn place(ui: &mut egui::Ui, a: &mut Air, cx: &mut Cx) {
+fn place(ui: &mut egui::Ui, a: &mut Air) {
     ui.add_enabled_ui(a.amount > 0.0, |ui| {
         Slider::new("Frequency", &mut a.freq_hz, 3000.0, 16_000.0, 1.0, 9000.0, "Hz")
             .log()
             .show(ui)
             .on_hover_text("Where the lift starts. Lower adds presence, higher only sparkle.")
             .on_disabled_hover_text(OFF);
-    });
-    ui.add_enabled_ui(a.amount > 0.0, |ui| {
         Slider::new("S guard", &mut a.duck, 0.0, 1.0, 0.01, 1.0, "%")
             .percent()
             .show(ui)
             .on_hover_text("How far the lift backs off during S sounds, so it doesn't make them sharp. At 0 it's always up.")
             .on_disabled_hover_text(OFF);
     });
-    cx.listen_button(ui, "Hear the top end", Part::Detector);
 }
 
+/// The live sound under the curve of the lift, with a dot to drag.
 fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
-    let pal = ui::pal(ui);
-    let g = Freq::show(ui, cx, REST, 10.0, -2.0, &[0.0, 2.0, 4.0, 6.0, 8.0]);
+    let p = ui::pal(ui);
+    let room = tone::room(ui);
+    let g = Freq::show(ui, cx, room, 12.0, -12.0, 3.0);
     let dot = |a: &Air| Pos2::new(g.x(a.freq_hz), g.y(a.amount * AIR_MAX_DB));
     let (hot, act) = tone::grab(ui, &g.resp, *a, |p| (dot(a).distance(p) < 12.0).then_some(()));
     if hot.is_some() {
@@ -71,21 +74,23 @@ fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
         Act::Nothing => {}
     }
 
+    let color = if cx.on { p.accent } else { p.text3 };
     let up = a.amount * AIR_MAX_DB;
     let most = tone::once(ui, "Air's most", *a, || tone::response(|hz| air_response_db(a, up, hz)));
-    let faint = pal.warn.gamma_multiply(0.5);
-    g.painter.add(Shape::line(g.line(&most), Stroke::new(1.0, faint)));
-    // The dot stands for how far it lifts right at the top, so it's above the curve's middle.
-    let stem = Pos2::new(dot(a).x, g.y(air_response_db(a, up, a.freq_hz)));
-    g.painter.line_segment([stem, dot(a)], Stroke::new(1.0, faint));
     // Steps nobody can see, so it's worked out only while it moves.
     let lift = (cx.fx.change_db * 20.0).round() / 20.0;
     let now = tone::once(ui, "Air's lift", (*a, lift), || tone::response(|hz| air_response_db(a, lift, hz)));
-    g.fill(&now, pal.warn);
-    g.handle(pal, dot(a), pal.warn, hot.is_some(), format!("{:.1} kHz · up to {} dB", a.freq_hz / 1000.0, tone::signed(up, 1)));
+    g.filter(&most, &now, color);
+    // The dot stands for how far it lifts right at the top, so it's above the curve's middle.
+    let stem = Pos2::new(dot(a).x, g.y(air_response_db(a, up, a.freq_hz)));
+    g.painter.line_segment([stem, dot(a)], Stroke::new(1.0, color));
+    g.handle(p, dot(a), color, hot.is_some(), format!("{:.1} kHz · up to {} dB", a.freq_hz / 1000.0, tone::signed(up, 1)));
     let shown = ui::eased(ui, g.resp.id.with("lift"), cx.fx.change_db, 0.15);
-    let now = format!("lift now {} dB", tone::signed(shown, 1));
-    ui::legend(ui, &[(Mark::Line, pal.text2, "before"), (Mark::Line, pal.accent, "after"), (Mark::Line, faint, "the most it lifts"), (Mark::Line, pal.warn, &now)]);
+    tone::legend(
+        ui,
+        &[(Mark::Line, color, "What gets lifted"), (Mark::Fill, Freq::voice(ui), "Your voice"), (Mark::Line, p.text3, "Before the lift")],
+        &[("Right now", 54.0, format!("{} dB", tone::signed(shown, 1)))],
+    );
 }
 
 #[cfg(test)]
@@ -105,18 +110,18 @@ mod tests {
     #[test]
     fn looking_at_it_changes_nothing() {
         let loaded = Air { amount: 0.777, freq_hz: 7654.3, shimmer: 1.234, duck: 0.567 };
-        looking_changes_nothing(Fx::Air(loaded), "What gets lifted");
-        looking_changes_nothing(Fx::Air(Air { amount: 0.0, ..loaded }), "What gets lifted");
+        looking_changes_nothing(Fx::Air(loaded), "5k");
+        looking_changes_nothing(Fx::Air(Air { amount: 0.0, ..loaded }), "5k");
     }
 
     #[test]
     fn the_dot_is_the_frequency_and_the_amount() {
         let mut s = open(Fx::Air(Air::default()), [1320, 820]);
-        let g = graph(&s, REST);
-        let dot = |a: Air| Pos2::new(g.left() + g.width() * (a.freq_hz / 200.0).ln() / 100f32.ln(), g.top() + g.height() * (10.0 - 8.0 * a.amount) / 12.0);
-        drag(&mut s, dot(Air::default()) + Vec2::new(5.0, -5.0), Vec2::new(-60.0, g.height() / 10.0));
+        let (g, per_db) = graph(&s, 12.0, ("+9", 9.0));
+        let dot = |a: Air| Pos2::new(g.left() + g.width() * (a.freq_hz / 20.0).ln() / 1000f32.ln(), g.top() + per_db * (12.0 - 8.0 * a.amount));
+        drag(&mut s, dot(Air::default()) + Vec2::new(5.0, -5.0), Vec2::new(-60.0, 1.2 * per_db));
         let a = now(&s);
-        assert!((a.freq_hz / (9000.0 * 100f32.powf(-60.0 / g.width())) - 1.0).abs() < 0.01, "{a:?}");
+        assert!((a.freq_hz / (9000.0 * 1000f32.powf(-60.0 / g.width())) - 1.0).abs() < 0.01, "{a:?}");
         assert!((a.amount - 0.35).abs() < 0.005, "{a:?}");
         assert_eq!((a.shimmer, a.duck), (1.0, 1.0));
 

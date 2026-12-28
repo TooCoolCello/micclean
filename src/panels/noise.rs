@@ -1,103 +1,210 @@
 //! Noise removal's controls.
 
 use super::Cx;
-use crate::dsp::{Denoiser, Listen, Meters, NOISE_BANDS, Params, SPEC_BINS, SPEC_LO, SPEC_SPAN};
+use super::tone;
+use crate::dsp::{Denoiser, GateMode, Listen, NOISE_BANDS, NoiseProfile, Params, SPEC_BINS, SPEC_LO, Spec};
 use crate::graphs::band_fill;
-use crate::ui::{self, Mark};
-use eframe::egui::{self, Align2, FontId, Pos2, Sense, Shape, Stroke, Vec2};
+use crate::ui::{self, Mark, Slider};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke};
 
-pub fn show(ui: &mut egui::Ui, pr: &mut Params, cx: &mut Cx) {
-    denoise_view(ui, cx.m);
-    let live = ui.is_enabled();
-    let p = ui::pal(ui);
-    let removing = match (live, cx.m.holding) {
-        (false, _) => "Off".into(),
-        (_, true) => format!("Removing {:.0} dB, keeping your note", cx.m.denoise_db.abs()),
-        _ => format!("Removing {:.0} dB", cx.m.denoise_db.abs()),
-    };
-    ui::legend(
+/// True once the button that teaches a sound is clicked.
+pub fn show(ui: &mut egui::Ui, pr: &mut Params, noises: &mut [NoiseProfile], cx: &mut Cx) -> bool {
+    let (p, m) = (ui::pal(ui), cx.m);
+    let room = tone::room(ui);
+    spectrum(ui, room.with_max_y(room.bottom() - tone::UNDER), cx);
+    let (mic, stays) = tone::before_after(ui, cx.on);
+    let note = if cx.on && m.holding { "Keeping your note" } else { "" };
+    let taken = if cx.on { format!("{:.0} dB", m.denoise_db.abs()) } else { "−".into() };
+    tone::legend(
         ui,
-        &[
-            (Mark::Line, p.text2, "From your mic"),
-            (Mark::Fill, p.accent, "What stays"),
-            (Mark::Fill, p.warn, "Taken away"),
-            (Mark::Dash, p.warn, "Your room"),
-            (Mark::Line, p.accent, &removing),
-        ],
+        &[(Mark::Fill, mic, "From your mic"), (Mark::Fill, stays, "What stays"), (Mark::Dash, p.text2, "Your room")],
+        &[("", 110.0, note.into()), ("Taken away", 44.0, taken)],
     );
-    ui.add_space(8.0);
+    tone::controls(ui, |ui| {
+        ui::columns(ui, &["How much", "How much of it where", "Engine"], 260.0, |ui, i| match i {
+            0 => amounts(ui, pr),
+            1 => bands(ui, pr),
+            _ => engine(ui, pr, cx),
+        });
+        learned(ui, pr, noises)
+    })
+}
 
-    ui::columns(ui, &["How much", "How much of it where", "Engine"], 260.0, |ui, i| match i {
-        0 => {
-            ui::Slider::new("Strength", &mut pr.denoise_strength, 0.0, 1.0, 0.05, 1.0, "%").percent().show(ui);
-            ui::Slider::new("At most", &mut pr.denoise_limit_db, 6.0, 60.0, 1.0, 60.0, "dB")
-                .show(ui)
-                .on_hover_text("The most it takes away, so some of the room stays. 60 dB = no limit. Around 24 dB helps when the rest of the noise sounds watery");
-            ui::Slider::new("Keep notes", &mut pr.denoise_guard, 0.0, 1.0, 0.05, 1.0, "%")
-                .percent()
-                .show(ui)
-                .on_hover_text("Keeps held notes and whispers when the engine takes them for noise. Turn it down if music in the room comes through");
-            ui::Slider::new("Between words", &mut pr.denoise_strict, 0.0, 1.0, 0.05, 0.0, "%")
-                .percent()
-                .show(ui)
-                .on_hover_text("Takes away more while nobody talks or sings");
-        }
-        1 => {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let width = ui.available_width() / NOISE_BANDS.len() as f32;
-                for ((amount, name), hz) in pr.denoise_bands.iter_mut().zip(["Rumble", "Lows", "Mids", "Presence", "Hiss"]).zip(NOISE_BANDS) {
-                    let at = if hz < 1000.0 { format!("Around {hz:.0} Hz") } else { format!("Around {:.0} kHz", hz / 1000.0) };
-                    ui::Slider::new(name, amount, 0.0, 1.0, 0.05, 1.0, "%").percent().width(width).vertical(ui).on_hover_text(at);
-                }
-            });
-        }
-        _ => {
-            ui::choice(ui, &mut pr.denoiser, &[(Denoiser::DeepFilterNet, "DeepFilterNet"), (Denoiser::RNNoise, "RNNoise")]);
-            ui::caption(
-                ui,
-                match pr.denoiser {
-                    Denoiser::RNNoise => "Light on the processor",
-                    Denoiser::DeepFilterNet => "Cleaner in loud rooms, for more of the processor",
-                },
-            );
-            if pr.denoiser == Denoiser::DeepFilterNet {
-                ui::check(ui, &mut pr.denoise_auto_level, "Find my level by itself").on_hover_text("How loud DeepFilterNet hears you. What comes out keeps its level");
-                if pr.denoise_auto_level {
-                    ui::caption(ui, format!("It hears you {:+.0} dB", cx.m.denoise_level_db));
-                } else {
-                    ui::Slider::new("Hears you", &mut pr.denoise_level_db, -10.0, 40.0, 1.0, 16.0, "dB").show(ui);
-                }
-            }
-            ui.add_space(4.0);
-            cx.hold(ui, "Hear what it takes away", "Hold to hear only the noise it removes", Listen::Denoise);
+fn amounts(ui: &mut egui::Ui, pr: &mut Params) {
+    Slider::new("Strength", &mut pr.denoise_strength, 0.0, 1.0, 0.05, 1.0, "%").percent().show(ui);
+    Slider::new("At most", &mut pr.denoise_limit_db, 6.0, 60.0, 1.0, 60.0, "dB")
+        .top("No limit")
+        .show(ui)
+        .on_hover_text("The most it takes away, so some of the room stays. Around 24 dB helps when the rest of the noise sounds watery");
+    Slider::new("Keep notes", &mut pr.denoise_guard, 0.0, 1.0, 0.05, 1.0, "%")
+        .percent()
+        .show(ui)
+        .on_hover_text("Keeps held notes and whispers when the engine takes them for noise. Turn it down if music in the room comes through");
+    Slider::new("Between words", &mut pr.denoise_strict, 0.0, 1.0, 0.05, 0.0, "%")
+        .percent()
+        .show(ui)
+        .on_hover_text("Takes away more while nobody talks or sings");
+}
+
+fn bands(ui: &mut egui::Ui, pr: &mut Params) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let part = ui.available_width() / NOISE_BANDS.len() as f32;
+        for ((amount, name), hz) in pr.denoise_bands.iter_mut().zip(["Rumble", "Lows", "Mids", "Presence", "Hiss"]).zip(NOISE_BANDS) {
+            let at = if hz < 1000.0 { format!("Around {hz:.0} Hz") } else { format!("Around {:.0} kHz", hz / 1000.0) };
+            let slider = Slider::new(name, amount, 0.0, 1.0, 0.05, 1.0, "%").percent();
+            ui.allocate_ui(egui::vec2(part, 152.0), |ui| ui.vertical_centered(|ui| slider.vertical(ui).on_hover_text(at)));
         }
     });
 }
 
-/// Mic spectrum against the denoised one, with what noise removal took out shaded amber and the
-/// room's noise as it knows it dashed.
-fn denoise_view(ui: &mut egui::Ui, m: &Meters) {
-    let pal = ui::pal(ui);
-    let live = ui.is_enabled();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect(rect, 6.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
-    let x = |i: usize| rect.left() + rect.width() * (i as f32 + 0.5) / SPEC_BINS as f32;
-    let y = |db: f32| rect.bottom() - rect.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0);
-    let clean = |i: usize| if live { m.spec_clean.0[i] } else { m.spec_in.0[i] };
-    let removed = (0..SPEC_BINS).map(|i| (Pos2::new(x(i), y(m.spec_in.0[i].max(clean(i)))), Pos2::new(x(i), y(clean(i)))));
-    painter.add(band_fill(removed, pal.warn.gamma_multiply(0.35)));
-    let floor = (0..SPEC_BINS).map(|i| (Pos2::new(x(i), y(clean(i))), Pos2::new(x(i), rect.bottom())));
-    painter.add(band_fill(floor, pal.accent.gamma_multiply(0.28)));
-    painter.add(Shape::line((0..SPEC_BINS).map(|i| Pos2::new(x(i), y(m.spec_in.0[i]))).collect(), Stroke::new(1.0, pal.text2)));
-    painter.add(Shape::line((0..SPEC_BINS).map(|i| Pos2::new(x(i), y(clean(i)))).collect(), Stroke::new(2.0, pal.accent)));
-    if live {
-        let room: Vec<_> = (0..SPEC_BINS).map(|i| Pos2::new(x(i), y(m.room.0[i]))).collect();
-        painter.extend(Shape::dashed_line(&room, Stroke::new(1.0, pal.warn), 4.0, 3.0));
+fn engine(ui: &mut egui::Ui, pr: &mut Params, cx: &mut Cx) {
+    ui::choice_with(ui, &mut pr.denoiser, &[(Denoiser::DeepFilterNet, "DeepFilterNet", ""), (Denoiser::RNNoise, "RNNoise", "")], true);
+    let deep = pr.denoiser == Denoiser::DeepFilterNet;
+    ui::caption_line(ui, if deep { "Cleaner in loud rooms, for more of the processor" } else { "Light on the processor" });
+    let only = "Only DeepFilterNet needs this";
+    ui.add_enabled_ui(deep, |ui| {
+        ui::check(ui, &mut pr.denoise_auto_level, "Find my level by itself")
+            .on_hover_text("How loud DeepFilterNet hears you. What comes out keeps its level")
+            .on_disabled_hover_text(only);
+    });
+    ui.add_space(4.0);
+    // Found by itself, the slider shows what it found.
+    let mut found = cx.m.denoise_level_db;
+    let by_hand = !pr.denoise_auto_level;
+    let level = if by_hand { &mut pr.denoise_level_db } else { &mut found };
+    ui.add_enabled_ui(deep && by_hand, |ui| {
+        Slider::new("Hears you", level, -10.0, 40.0, 1.0, 16.0, "dB")
+            .show(ui)
+            .on_hover_text("How much louder than you are DeepFilterNet hears you")
+            .on_disabled_hover_text(if deep { "How much louder than you are it hears you, found by itself" } else { only });
+    });
+    ui.add_space(4.0);
+    cx.hold(ui, "Hear what it takes away", "Hold to hear only the noise it removes", Listen::Denoise);
+}
+
+/// The sounds that were taught, which the gate mutes.
+fn learned(ui: &mut egui::Ui, pr: &Params, noises: &mut [NoiseProfile]) -> bool {
+    let about = match pr.gate_mode {
+        _ if !pr.gate => "The gate mutes the sounds you teach it, and it's off",
+        GateMode::Level => "The gate mutes the sounds you teach it, once it goes by voice",
+        GateMode::Voice if noises.is_empty() => "Teach the gate sounds to mute, like a keyboard or a chair",
+        GateMode::Voice => "The gate mutes the ones that are ticked",
+    };
+    let mut teach = false;
+    let button = |ui: &mut egui::Ui| teach = ui::icon_button(ui, true, ui::icon::ADD, "Learn a sound").clicked();
+    if noises.is_empty() {
+        ui::setting(ui, ui::icon::LEARN, "Learned sounds", about, button);
+    } else {
+        ui::group(ui, ui::icon::LEARN, "Learned sounds", about, button, |ui| {
+            ui.add_space(4.0);
+            ui::bare_columns(ui, &vec![""; noises.len()], 180.0, |ui, i| {
+                let n = &mut noises[i];
+                let about = if n.profile.outdated() { crate::pages::OUTDATED } else { "Off lets this sound through for now" };
+                ui::check(ui, &mut n.enabled, &n.name).on_hover_text(about);
+            });
+        });
     }
-    for (f, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
-        let fx = rect.left() + rect.width() * (f / SPEC_LO).ln() / SPEC_SPAN.ln();
-        painter.vline(fx, rect.y_range(), Stroke::new(1.0, pal.divider));
-        painter.text(Pos2::new(fx + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.0), pal.text2);
-    }}
+    teach
+}
+
+/// Your mic over frequency, what noise removal leaves of it, and the room's noise as it knows it.
+fn spectrum(ui: &egui::Ui, rect: Rect, cx: &Cx) {
+    let (p, m) = (ui::pal(ui), cx.m);
+    let painter = tone::plot(ui, rect);
+    tone::hz_lines(ui, &painter, rect, SPEC_LO);
+    // The outer bins go on to the edges.
+    let line = |of: &Spec| -> Vec<Pos2> {
+        let at = |k: usize| ((k as f32 - 0.5) / SPEC_BINS as f32).clamp(0.0, 1.0);
+        let y = |db: f32| rect.bottom() - rect.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0);
+        (0..SPEC_BINS + 2).map(|k| Pos2::new(rect.left() + rect.width() * at(k), y(of.0[k.clamp(1, SPEC_BINS) - 1]))).collect()
+    };
+    let fill = |of: &Spec, color: Color32| painter.add(band_fill(line(of).into_iter().map(|p| (p, Pos2::new(p.x, rect.bottom()))), color));
+    let (mic, stays) = tone::before_after(ui, cx.on);
+    fill(&m.spec_in, mic);
+    if cx.on {
+        fill(&m.spec_clean, stays);
+        painter.extend(Shape::dashed_line(&line(&m.room), Stroke::new(1.5, p.text2), 4.0, 3.0));
+    }
+    ui.interact(rect, ui.scope_id().with("noise"), Sense::hover())
+        .on_hover_text("Your sound right now, low tones left and high ones right. The grey above the colour is what it takes away. The dashed line is the noise of your room, as it knows it.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::gate::tests::{all_in_reach, open, slide};
+    use super::super::tone::tests::at;
+    use super::*;
+    use crate::{Page, dsp};
+
+    fn click(s: &mut crate::shot::Shot, text: &str, by: f32) {
+        let p = at(s, text);
+        s.act(&format!("click {},{}", p.x + by, p.y));
+    }
+
+    #[test]
+    fn noise_removal_fits_a_small_window() {
+        let texts = [
+            "What stays", "Taken away", "Strength", "At most", "Keep notes", "Between words", "Rumble", "Hiss", "DeepFilterNet", "RNNoise",
+            "Find my level by itself", "Hears you", "Hear what it takes away", "Learned sounds", "Learn a sound",
+        ];
+        all_in_reach(Page::Noise, &texts);
+    }
+
+    #[test]
+    fn its_controls_do_what_they_say() {
+        let mut s = open(Page::Noise, Params::default(), Vec::new(), [1320, 820]);
+        // At its top "At most" is no limit, and it says so.
+        assert!(s.find("No limit").is_some() && s.find("60 dB").is_none());
+        slide(&mut s, "At most", -100.0);
+        assert!((6.0..60.0).contains(&s.app.saved.params.denoise_limit_db) && s.find("No limit").is_none());
+        // Each band's slider is its own.
+        for (i, name) in ["Rumble", "Lows", "Mids", "Presence", "Hiss"].into_iter().enumerate() {
+            let p = at(&s, name);
+            s.act(&format!("drag {},{} {},{}", p.x, p.y + 30.0, p.x, p.y + 90.0));
+            let bands = s.app.saved.params.denoise_bands;
+            assert!(bands[i] < 0.9 && bands[i + 1..].iter().all(|b| *b == 1.0), "{name}: {bands:?}");
+        }
+    }
+
+    /// Another engine, or a level by hand, moves nothing on the page.
+    #[test]
+    fn the_engine_and_the_level_it_hears() {
+        let mut s = open(Page::Noise, Params { denoiser: Denoiser::DeepFilterNet, denoise_auto_level: true, ..Params::default() }, Vec::new(), [1320, 820]);
+        let places = |s: &crate::shot::Shot| ["RNNoise", "Find my level by itself", "Hears you", "Hear what it takes away", "Learned sounds"].map(|t| at(s, t));
+        let before = places(&s);
+        let was = s.app.saved.params.denoise_level_db;
+        slide(&mut s, "Hears you", 60.0);
+        assert_eq!(s.app.saved.params.denoise_level_db, was, "it finds the level by itself");
+        click(&mut s, "Find my level by itself", 0.0);
+        slide(&mut s, "Hears you", 60.0);
+        assert!(!s.app.saved.params.denoise_auto_level && s.app.saved.params.denoise_level_db != was);
+        click(&mut s, "RNNoise", 0.0);
+        assert!(s.app.saved.params.denoiser == Denoiser::RNNoise && s.find("Light on the processor").is_some());
+        click(&mut s, "Find my level by itself", 0.0);
+        assert!(!s.app.saved.params.denoise_auto_level, "RNNoise has no use for it");
+        assert_eq!(before, places(&s), "nothing moves");
+    }
+
+    #[test]
+    fn learned_sounds_are_ticked_here_and_taught_on_their_page() {
+        let mut s = open(Page::Noise, Params::default(), Vec::new(), [1320, 820]);
+        assert!(s.find("Teach the gate sounds to mute").is_some());
+        let profile = dsp::Profile { mean: [0.0; dsp::NB], var: [4.0; dsp::NB], floor_raw_db: Some(-60.0), floor_db: None };
+        for name in ["Keyboard", "Chair"] {
+            s.app.saved.profiles.noises.push(NoiseProfile { name: name.into(), enabled: true, profile: profile.clone() });
+        }
+        s.run(0.1, vec![]);
+        click(&mut s, "Chair", 0.0);
+        assert_eq!(s.app.saved.profiles.noises.iter().map(|n| n.enabled).collect::<Vec<_>>(), [true, false]);
+        // It says so where the gate that mutes them doesn't.
+        s.app.saved.params.gate_mode = GateMode::Level;
+        s.run(0.1, vec![]);
+        assert!(s.find("once it goes by voice").is_some());
+        s.app.saved.params.gate = false;
+        s.run(0.1, vec![]);
+        assert!(s.find("and it's off").is_some());
+        click(&mut s, "Learn a sound", 0.0);
+        assert_eq!(s.app.page, Page::Learn);
+    }
+}

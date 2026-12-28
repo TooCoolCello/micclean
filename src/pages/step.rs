@@ -43,29 +43,28 @@ impl App {
             listen: &mut self.listen_hold,
         };
         let pr = &mut self.saved.params;
-        // These keep their graph in place and scroll their controls themselves.
+        // Every one of these keeps its graph in place and scrolls the controls under it.
         match node {
-            Node::Gate => return panels::gate(ui, pr, &self.pitch_hist, &mut cx),
-            Node::Limiter => return panels::limiter(ui, &mut pr.limiter, &mut cx),
+            Node::Noise => {
+                if panels::noise(ui, pr, &mut self.saved.profiles.noises, &mut cx) {
+                    self.goto(Page::Learn);
+                }
+            }
+            Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
+            Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
+            Node::Limiter => panels::limiter(ui, &mut pr.limiter, &mut cx),
             Node::Fx(i) => match pr.rack[i].as_mut().map(|s| &mut s.fx) {
                 Some(Fx::Eq(t)) => {
                     self.eq_ui.owner = self.hwnd;
-                    return panels::eq(ui, &mut self.eq_ui, t, &mut cx);
+                    panels::eq(ui, &mut self.eq_ui, t, &mut cx);
                 }
-                Some(Fx::Comp(c)) => return panels::comp(ui, c, &mut cx),
-                _ => {}
+                Some(Fx::Air(a)) => panels::air(ui, a, &mut cx),
+                Some(Fx::Deess(d)) => panels::deess(ui, d, &mut cx),
+                Some(Fx::Warmth(w)) => panels::warmth(ui, w, &mut cx),
+                Some(Fx::Comp(c)) => panels::comp(ui, c, &mut cx),
+                Some(Fx::Plugin { .. }) | None => {}
             },
-            _ => {}
+            Node::Input | Node::Echo | Node::Output => {}
         }
-        frame::scroll(ui, |ui| match node {
-            Node::Noise => panels::noise(ui, pr, &mut cx),
-            Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
-            Node::Fx(i) => {
-                if let Some(s) = &mut pr.rack[i] {
-                    panels::effect(ui, &mut s.fx, &mut cx);
-                }
-            }
-            Node::Input | Node::Echo | Node::Gate | Node::Limiter | Node::Output => {}
-        });
     }
 }

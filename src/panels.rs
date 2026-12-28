@@ -3,6 +3,7 @@
 mod air;
 mod comp;
 mod deess;
+mod echo;
 mod eq;
 mod eq_match;
 mod gate;
@@ -14,12 +15,17 @@ mod spectrum;
 mod tone;
 mod warmth;
 
+pub use air::show as air;
 pub use comp::show as comp;
+pub use deess::show as deess;
+pub use echo::show as echo;
 pub use eq::{EqEditor, show as eq};
 pub use gate::show as gate;
 pub use level::show as level;
 pub use limiter::show as limiter;
 pub use noise::show as noise;
+pub use tone::controls;
+pub use warmth::show as warmth;
 
 use crate::dsp::{Fx, FxMeter, Listen, Meters, Part, Scope};
 use crate::ui;
@@ -61,17 +67,6 @@ impl Cx<'_> {
         if ui::hold_button(ui, btn, &tip) {
             *self.listen = what;
         }
-    }
-}
-
-/// The effects whose page scrolls as a whole. The EQ and the compressor scroll their controls
-/// themselves, plugins have their own window.
-pub fn effect(ui: &mut egui::Ui, fx: &mut Fx, cx: &mut Cx) {
-    match fx {
-        Fx::Deess(d) => deess::show(ui, d, cx),
-        Fx::Warmth(w) => warmth::show(ui, w, cx),
-        Fx::Air(a) => air::show(ui, a, cx),
-        Fx::Eq(_) | Fx::Comp(_) | Fx::Plugin { .. } => {}
     }
 }
 
