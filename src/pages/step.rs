@@ -29,6 +29,7 @@ impl App {
         let measured = on || !matches!(node, Node::Fx(_)) && m.reason != "bypassed";
         let (level, change) = if measured { (level, change) } else { (-120.0, 0.0) };
         self.trace.push(of, m.frames, level, change);
+        self.trace.off = !on;
         self.fx_shown = id;
         let mut cx = panels::Cx {
             m,
@@ -42,24 +43,29 @@ impl App {
             listen: &mut self.listen_hold,
         };
         let pr = &mut self.saved.params;
-        // The EQ keeps its graph in view and scrolls what's under it itself.
-        if let Node::Fx(i) = node
-            && let Some(dsp::Slot { fx: Fx::Eq(t), .. }) = &mut pr.rack[i]
-        {
-            self.eq_ui.owner = self.hwnd;
-            return panels::eq(ui, &mut self.eq_ui, t, &mut cx);
+        // These keep their graph in place and scroll their controls themselves.
+        match node {
+            Node::Gate => return panels::gate(ui, pr, &self.pitch_hist, &mut cx),
+            Node::Limiter => return panels::limiter(ui, &mut pr.limiter, &mut cx),
+            Node::Fx(i) => match pr.rack[i].as_mut().map(|s| &mut s.fx) {
+                Some(Fx::Eq(t)) => {
+                    self.eq_ui.owner = self.hwnd;
+                    return panels::eq(ui, &mut self.eq_ui, t, &mut cx);
+                }
+                Some(Fx::Comp(c)) => return panels::comp(ui, c, &mut cx),
+                _ => {}
+            },
+            _ => {}
         }
         frame::scroll(ui, |ui| match node {
             Node::Noise => panels::noise(ui, pr, &mut cx),
-            Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
             Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
-            Node::Limiter => panels::limiter(ui, &mut pr.limiter, &mut cx),
             Node::Fx(i) => {
                 if let Some(s) = &mut pr.rack[i] {
                     panels::effect(ui, &mut s.fx, &mut cx);
                 }
             }
-            Node::Input | Node::Echo | Node::Output => {}
+            Node::Input | Node::Echo | Node::Gate | Node::Limiter | Node::Output => {}
         });
     }
 }

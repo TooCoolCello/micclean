@@ -1,36 +1,36 @@
-//! The limiter's meters and controls.
+//! The limiter's graphs and controls.
 
-use super::gate::{Plot, db, delay_line, pull};
+use super::gate::{db, delay_line, pull};
+use super::graph::{self, Plot};
 use super::Cx;
 use crate::dsp::{Limiter, SR, limit_curve_db};
-use crate::ui::{self, Slider};
-use eframe::egui::{self, Align, CursorIcon, Layout, Pos2, Rangef, RichText, Vec2};
+use crate::ui::{self, Mark, Slider};
+use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, Sense};
 
 pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
     let (p, m) = (ui::pal(ui), cx.m);
-    let w = ui.available_width();
-    let beside = w >= 480.0;
-    let layout = if beside { Layout::left_to_right(Align::TOP) } else { Layout::top_down(Align::LEFT) };
-    ui.allocate_ui_with_layout(Vec2::new(w, 0.0), layout, |ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        curve(ui, l, cx, Vec2::new(if beside { 220.0 } else { w }, 180.0));
-        ui.vertical(|ui| {
-            let top = ui.cursor().top();
-            let down = |v: f32| if v < 0.05 { "0.0 dB".into() } else { db(-v) };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(down(m.lim_db)).font(ui::semibold(20.0)).color(if m.lim_db < 0.05 { p.text2 } else { p.warn }));
-                let peak = if m.out_db <= -59.0 { "−∞ dB".into() } else { db(m.out_db) };
-                let more = format!("turned down now   {:>8} at most in 6 s   peak out {:>8}", down(-cx.trace.most_down()), peak);
-                ui.label(RichText::new(more).small().color(p.text2));
-            });
-            cx.trace
-                .graph(ui, (top + 180.0 - ui.cursor().top()).max(80.0), -36.0, 12.0, Some(l.ceiling_db))
-                .on_hover_text("Grey: what comes in. Coloured: what you send. The amber line hanging from the top is how far it turns peaks down.");
-        });
-    });
+    let (left, right) = graph::pair(ui, (ui.available_height() * 0.45).max(320.0));
+    curve(ui, l, cx, left);
+    // Its own scale: a limiter that takes off more than this is working on every word.
+    let most = -cx.trace.most_down();
+    let scale = [6.0, 12.0].into_iter().find(|s| *s >= most).unwrap_or(24.0);
+    cx.trace
+        .graph_in(ui, right, -60.0, scale, Some(l.ceiling_db))
+        .on_hover_text("Grey: what comes in. Coloured: what you send. The line on top is how far it turns peaks down.");
+    let down = |v: f32| if v < 0.05 { "0.0 dB".into() } else { db(-v) };
+    let peak = if m.out_db <= -59.0 { "−∞ dB".into() } else { db(m.out_db) };
+    let (before, after) = graph::before_after(ui, cx.on);
+    graph::legend(
+        ui,
+        &[(Mark::Fill, before, "Before"), (Mark::Fill, after, "After"), (Mark::Line, p.text, "Turned down, top scale"), (Mark::Dash, p.text, "Ceiling")],
+        &[("Now", 48.0, down(m.lim_db)), ("Most in 6 s", 48.0, down(most)), ("Peak out", 48.0, peak)],
+    );
+    graph::controls(ui, |ui| controls(ui, l));
+}
 
+fn controls(ui: &mut egui::Ui, l: &mut Limiter) {
     let d = Limiter::default();
-    ui::columns(ui, &["Ceiling", "Release", "Catching peaks"], 220.0, |ui, i| match i {
+    ui::columns(ui, &["How high", "How fast", "Catching peaks"], 220.0, |ui, i| match i {
         0 => {
             Slider::new("Ceiling", &mut l.ceiling_db, -12.0, 0.0, 0.1, d.ceiling_db, "dB")
                 .decimals(2)
@@ -46,53 +46,61 @@ pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
                 .log()
                 .show(ui)
                 .on_hover_text("How long it takes to let go after a peak. Too short sounds rough, too long makes a loud word duck the next.");
-            ui::check(ui, &mut l.auto_release, "Auto release")
+            graph::check(ui, &mut l.auto_release, "Auto release", "")
                 .on_hover_text("The release follows the sound: quick after a single peak, up to 6 times slower while it's loud for long.");
         }
         _ => {
-            Slider::new("Lookahead", &mut l.lookahead_ms, 0.0, 5.0, 0.1, d.lookahead_ms, "ms")
+            Slider::new("Look ahead", &mut l.lookahead_ms, 0.0, 5.0, 0.1, d.lookahead_ms, "ms")
                 .show(ui)
                 .on_hover_text("Sees a peak coming this long before, so it can turn down smoothly instead of at once. Delays your voice by as much.");
-            // What it adds with this lookahead: from 0.33 ms up, nothing.
+            // What it adds with this look ahead: from 0.33 ms up, nothing.
             let more = Limiter { true_peak: true, ..*l }.delay() - Limiter { true_peak: false, ..*l }.delay();
-            let label = if more > 0 { format!("True peak (+{:.2} ms)", more as f32 * 1000.0 / SR) } else { "True peak".into() };
-            ui::check(ui, &mut l.true_peak, &label)
-                .on_hover_text("Also catches peaks between the samples, that only show up when the sound is played. Needs 0.33 ms of lookahead and adds what's missing.");
+            let adds = if more > 0 { format!("+{:.2} ms", more as f32 * 1000.0 / SR) } else { String::new() };
+            graph::check(ui, &mut l.true_peak, "True peak", &adds)
+                .on_hover_text("Also catches peaks between the samples, that only show up when the sound is played. Needs 0.33 ms of look ahead and adds what's missing.");
             delay_line(ui, l.delay() as f32 * 1000.0 / SR);
         }
     });
-    ui.label(RichText::new("Works on every word? Turn Loudness down, in the bar below or on the Output page.").small().color(p.text2));
+    ui::caption(ui, "Working on every word? Turn Loudness down, in the bar below or on the Output page. The limiter stays on even in Bypass, so nothing you send can clip.");
 }
 
 /// Peaks in to peaks out, with the ceiling to drag up and down.
-fn curve(ui: &mut egui::Ui, l: &mut Limiter, cx: &Cx, size: Vec2) {
+fn curve(ui: &egui::Ui, l: &mut Limiter, cx: &Cx, room: Rect) {
     let (p, m) = (ui::pal(ui), cx.m);
-    let (x, y) = (Rangef::new(-24.0, 12.0), Rangef::new(-24.0, 6.0));
-    let (plot, resp) = Plot::show(ui, size, x, y, 6.0, true, &[l.ceiling_db, l.soft], |i| limit_curve_db(l, i));
-    pull(ui, &resp, |v| -v.y, y.span() / size.y, &mut l.ceiling_db, -12.0, 0.0);
+    let range = Rangef::new(-24.0, 12.0);
+    let plot = Plot::new(room, range);
+    let resp = ui.interact(plot.rect, ui.scope_id().with("curve"), Sense::drag());
+    pull(ui, &resp, |v| -v.y, range.span() / plot.rect.height(), &mut l.ceiling_db, -12.0, 0.0);
+    plot.paint(ui, 6.0, cx.on, &[l.ceiling_db, l.soft], |i| limit_curve_db(l, i));
+    let hot = resp.hovered() || resp.dragged();
     let at = plot.at(0.0, l.ceiling_db).y;
-    plot.dashes(ui, [Pos2::new(plot.rect.left(), at), Pos2::new(plot.rect.right(), at)], p.warn, resp.hovered() || resp.dragged());
-    plot.legend(ui, &[(format!("ceiling {:.2} dB", l.ceiling_db).replace('-', "−"), p.warn)]);
-    if m.out_db + m.lim_db > x.min {
-        plot.dot(ui, m.out_db + m.lim_db, m.out_db, if m.lim_db > 0.1 { p.warn } else { p.good });
+    graph::dashes(&ui.painter_at(plot.rect), [Pos2::new(plot.rect.left(), at), Pos2::new(plot.rect.right(), at)], p.text, hot);
+    if hot {
+        graph::tag(ui, plot.rect, Pos2::new(plot.rect.left(), at), format!("ceiling {:.2} dB", l.ceiling_db).replace('-', "−"));
     }
-    resp.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Drag up or down to move the ceiling, Shift is finer");
+    if m.out_db + m.lim_db > range.min && cx.on {
+        plot.dot(ui, m.out_db + m.lim_db, m.out_db, p.accent);
+    }
+    ui::spot(ui, "Peaks in and out", plot.rect);
+    graph::spot(ui, "curve", plot.rect);
+    resp.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Peaks in to peaks out. Drag up or down to move the ceiling, Shift is finer");
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::gate::tests::{all_in_reach, loaded, looking_changes_nothing, open};
+    use super::super::graph::tests::spot;
     use super::*;
     use crate::{Page, dsp::Params};
 
     #[test]
     fn looking_at_the_limiter_changes_nothing() {
-        looking_changes_nothing(Page::Limiter, loaded(), "ceiling ");
+        looking_changes_nothing(Page::Limiter, loaded(), "");
     }
 
     #[test]
     fn the_limiter_fits_a_small_window() {
-        let texts = [crate::ui::icon::UNDO, "ceiling ", "turned down now", "Ceiling", "Soft", "Release", "Auto release", "Lookahead", "True peak", "Adds 1.2 ms", "Works on every word"];
+        let texts = [crate::ui::icon::UNDO, "Turned down, top scale", "Now", "Most in 6 s", "Peak out", "Ceiling", "Soft", "Release", "Auto release", "Look ahead", "True peak", "Adds 1.2 ms", "Working on every word"];
         all_in_reach(Page::Limiter, &texts);
     }
 
@@ -107,19 +115,20 @@ mod tests {
         };
         let d = Limiter::default();
         assert!(click("Auto release") == (Limiter { auto_release: true, ..d }, false));
-        assert!(click("True peak (+0.33 ms)") == (Limiter { auto_release: true, true_peak: true, ..d }, true));
+        assert!(click("True peak") == (Limiter { auto_release: true, true_peak: true, ..d }, true));
+        assert!(s.find("+0.33 ms").is_some(), "beside the words");
         s.app.saved.params.limiter.lookahead_ms = 1.0;
         s.run(0.1, vec![]);
-        assert!(s.find("True peak (").is_none() && s.find("Adds 1.0 ms of delay").is_some());
+        assert!(s.find("+0.33 ms").is_none() && s.find("Adds 1.0 ms of delay").is_some());
     }
 
     #[test]
     fn the_ceiling_moves_by_as_far_as_the_mouse_and_reset_brings_it_back() {
         let mut s = open(Page::Limiter, loaded(), Vec::new(), [1320, 1000]);
         assert!(s.find("Adds 1.2 ms").is_some(), "the delay is on screen");
-        let at = s.find("ceiling ").unwrap().center() + Vec2::new(0.0, 60.0);
-        // 30 dB over 180 points.
-        s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y + 18.0));
+        let curve = spot(&s, "curve");
+        let at = curve.center();
+        s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y + 3.0 * curve.height() / 36.0));
         assert_eq!(s.app.saved.params.limiter.ceiling_db, -4.2, "-1.23 and 3 dB down, to a tenth");
         let at = s.find("Reset").unwrap().center();
         s.act(&format!("click {},{}", at.x, at.y));
