@@ -384,7 +384,8 @@ pub fn full_rack() -> Params {
     p
 }
 
-/// Every page lays out at the smallest, the usual and a large window, in both themes.
+/// Every page lays out at the smallest, the usual and a large window, in both themes: its name is
+/// there and no text lies on another.
 #[test]
 fn every_page_paints_at_every_size() {
     for size in [[720, 520], [1320, 820], [2200, 1300]] {
@@ -404,6 +405,11 @@ fn every_page_paints_at_every_size() {
                 };
                 let on_page = s.page();
                 assert!(s.texts().any(|(t, r)| *t == title && on_page.contains_rect(*r)), "{page:?} doesn't show its name at {size:?}");
+                let texts: Vec<_> = s.texts().filter(|(t, _)| !t.trim().is_empty()).collect();
+                for (i, (a, at)) in texts.iter().enumerate() {
+                    let over = texts[i + 1..].iter().find(|(_, other)| other.shrink(1.0).intersects(at.shrink(1.0)));
+                    assert!(over.is_none(), "{page:?} at {size:?}: {a:?} lies on {over:?}");
+                }
             }
         }
     }

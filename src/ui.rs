@@ -64,8 +64,6 @@ pub fn ease_towards(current: &mut f32, target: f32, dt: f32, tau_secs: f32) -> f
     *current
 }
 
-/// The same icons as Unicode symbols, for macOS (no Segoe there). egui's built-in fonts have
-
 /// Every icon by name: Segoe Fluent Icons on Windows, a Unicode symbol on macOS (no Segoe there;
 /// egui's built-in fonts have every one, a test checks).
 macro_rules! icons {
@@ -1082,7 +1080,10 @@ impl<'a> Slider<'a> {
             .align(align)
             .margin(Margin::symmetric(6, 2))
             .desired_width(box_rect.width() - 12.0);
-        let r = ui.put(box_rect, edit);
+        // In a place of its own, or what follows moves. egui makes a field as tall as a button.
+        let mut place = ui.new_child(egui::UiBuilder::new().max_rect(box_rect));
+        place.spacing_mut().interact_size.y = box_rect.height();
+        let r = place.put(box_rect, edit);
         if !r.has_focus() && !r.lost_focus() {
             r.request_focus();
             let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
@@ -1149,23 +1150,28 @@ impl<'a> Slider<'a> {
                 *self.value = self.max;
             }
         }
-        // The wheel belongs to the page until the pointer itself moved over this slider, so a page
-        // that scrolls by under the pointer changes no setting.
-        let wheel = egui::Id::unique("wheel slider");
-        if resp.hovered() {
-            if ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
-                ui.data_mut(|d| d.insert_temp(wheel, resp.id));
-            }
-            let turned = ui.input(|i| i.smooth_scroll_delta().y);
-            if turned != 0.0 && ui.data(|d| d.get_temp(wheel)) == Some(resp.id) {
-                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
-                let notch = resp.id.with("notch");
-                let sum = ui.data(|d| d.get_temp::<f32>(notch)).unwrap_or(0.0) + turned / 20.0;
-                self.nudge(sum.trunc());
-                ui.data_mut(|d| d.insert_temp(notch, sum.fract()));
-            }
-        }
+        self.wheel(ui, resp.id, resp.hovered());
         *self.value != before
+    }
+
+    /// The wheel belongs to the page until the pointer itself moved over this control, so a page that
+    /// scrolls by under the pointer changes no setting.
+    fn wheel(&mut self, ui: &Ui, id: egui::Id, hovered: bool) {
+        let wheel = egui::Id::unique("wheel slider");
+        if !hovered {
+            return;
+        }
+        if ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+            ui.data_mut(|d| d.insert_temp(wheel, id));
+        }
+        let turned = ui.input(|i| i.smooth_scroll_delta().y);
+        if turned != 0.0 && ui.data(|d| d.get_temp(wheel)) == Some(id) {
+            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            let notch = id.with("notch");
+            let sum = ui.data(|d| d.get_temp::<f32>(notch)).unwrap_or(0.0) + turned / 20.0;
+            self.nudge(sum.trunc());
+            ui.data_mut(|d| d.insert_temp(notch, sum.fract()));
+        }
     }
 
     fn paint_track(&self, ui: &Ui, resp: &Response, vertical: bool, hot: bool) {
@@ -1232,7 +1238,7 @@ impl<'a> Slider<'a> {
         resp
     }
 
-    /// Standing up, for a row of them: the value over it, the name under it.
+    /// Standing up, for a row of them: the name over it, the value under it.
     pub fn vertical(mut self, ui: &mut Ui) -> Response {
         let p = pal(ui);
         let width = ui.available_width().min(self.width).min(72.0);
@@ -1242,8 +1248,8 @@ impl<'a> Slider<'a> {
         let mut resp = ui.interact(track, id, Self::sense(ui));
         let mut changed = self.moved(ui, &resp, true);
         let text = if ui.is_enabled() { p.text } else { p.text4 };
-        changed |= self.value_text(ui, id, block.with_max_y(track.top()), Align2::CENTER_CENTER, text);
-        line_at(ui, block.with_min_y(track.bottom()), Align2::CENTER_CENTER, self.label, FontId::proportional(12.0), p.text2);
+        line_at(ui, block.with_max_y(track.top()), Align2::CENTER_CENTER, self.label, FontId::proportional(12.0), p.text2);
+        changed |= self.value_text(ui, id, block.with_min_y(track.bottom()), Align2::CENTER_CENTER, text);
         self.announce(ui, &resp);
         let hot = ui.is_enabled() && (resp.is_pointer_button_down_on() || resp.hovered());
         self.paint_track(ui, &resp, true, hot);
@@ -1270,7 +1276,7 @@ impl<'a> Slider<'a> {
         resp
     }
 
-    /// A number box: the value in a field. Click to type, wheel or arrow keys step it.
+    /// A number box: the value in a field. Click to type, the wheel steps it, a right click resets it.
     pub fn number_box(mut self, ui: &mut Ui) -> Response {
         let p = pal(ui);
         let width = ui.available_width().min(self.width).min(120.0);
@@ -1293,6 +1299,11 @@ impl<'a> Slider<'a> {
             if r.clicked() {
                 self.nudge(if i == 0 { 1.0 } else { -1.0 });
             }
+        }
+        let over = ui.is_enabled() && resp.contains_pointer();
+        self.wheel(ui, id, over);
+        if over && ui.input(|i| i.pointer.secondary_clicked()) {
+            *self.value = self.default.clamp(self.min, self.max);
         }
         let field = Rect::from_min_max(rect.min + Vec2::new(10.0, 6.0), Pos2::new(steps.left() - 2.0, rect.bottom() - 6.0));
         let text = if ui.is_enabled() { p.text } else { p.text4 };
@@ -1631,7 +1642,7 @@ pub fn text_box(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Respo
         .frame(egui::Frame::NONE)
         .hint_text(RichText::new(hint).color(p.text3))
         .align(Align2::LEFT_CENTER);
-    ui.put(rect.shrink2(Vec2::new(11.0, 4.0)), edit)
+    ui.put(rect.shrink2(Vec2::new(11.0, 0.0)), edit)
 }
 
 /// A dialog over the smoked window: title, body, then one button per name side by side, the first

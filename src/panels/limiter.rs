@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn the_limiter_fits_a_small_window() {
-        let texts = [crate::ui::icon::REFRESH, "ceiling ", "turned down now", "Ceiling", "Soft", "Release", "Auto release", "Lookahead", "True peak", "Adds 1.2 ms", "Works on every word"];
+        let texts = [crate::ui::icon::UNDO, "ceiling ", "turned down now", "Ceiling", "Soft", "Release", "Auto release", "Lookahead", "True peak", "Adds 1.2 ms", "Works on every word"];
         all_in_reach(Page::Limiter, &texts);
     }
 

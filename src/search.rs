@@ -274,7 +274,11 @@ impl App {
 
     fn find_hits(&self, text: &str) -> Vec<Hit> {
         let typed = text.to_lowercase();
-        let mut hits: Vec<(u32, Hit)> = self.findable().filter_map(|(hit, words)| Some((score(&typed, &hit.title, words, &hit.place)?, hit))).collect();
+        let find = |slips| self.findable().filter_map(|(hit, words)| Some((score(&typed, &hit.title, words, &hit.place, slips)?, hit))).collect();
+        let mut hits: Vec<(u32, Hit)> = find(false);
+        if hits.is_empty() {
+            hits = find(true);
+        }
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
         hits.into_iter().take(MOST).map(|h| h.1).collect()
     }
@@ -284,8 +288,9 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }
 
-/// How well an entry fits what was typed (in lower case). None when a typed word fits nothing.
-fn score(typed: &str, title: &str, more: &str, place: &str) -> Option<u32> {
+/// How well an entry fits what was typed (in lower case), `slips` allowed or not. None when a typed
+/// word fits nothing.
+fn score(typed: &str, title: &str, more: &str, place: &str, slips: bool) -> Option<u32> {
     let title = title.to_lowercase();
     let place = place.to_lowercase();
     let mut sum = 0;
@@ -295,7 +300,7 @@ fn score(typed: &str, title: &str, more: &str, place: &str) -> Option<u32> {
                 w if w == t => whole,
                 w if w.starts_with(t) => whole - 2,
                 w if t.len() > 2 && w.contains(t) => whole - 5,
-                w if near(w, t) => whole - 7,
+                w if slips && near(w, t) => whole - 7,
                 _ => 0,
             };
             words(text).map(fit).max().unwrap_or(0)

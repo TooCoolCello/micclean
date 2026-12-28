@@ -701,6 +701,8 @@ struct App {
     back: Page,
     /// The folded list is open over the page.
     list_over: bool,
+    /// What echo cancellation listened to when it was switched off.
+    echo_was: Option<String>,
     /// A key asked for the preset picker.
     open_presets: bool,
     /// The preset dialog that is open, and the name typed in it.
@@ -883,6 +885,7 @@ impl App {
             page: Page::Overview,
             back: Page::Overview,
             list_over: false,
+            echo_was: None,
             open_presets: false,
             preset_edit: None,
             find: Default::default(),
@@ -1707,8 +1710,8 @@ impl eframe::App for App {
         let dt = now.saturating_duration_since(self.last_ui_time).as_secs_f32();
         self.last_ui_time = now;
         let m = self.live_meters();
-        let target_out = if self.mute_output { -60.0 } else { m.out_db.clamp(-60.0, 0.0) };
-        ui::ease_towards(&mut self.meter_out_smooth, target_out, dt, 0.14);
+        let out_db = self.out_db(&m);
+        ui::ease_towards(&mut self.meter_out_smooth, out_db, dt, 0.14);
 
         // Always keep the secondary tray popup viewport registered so logic() can show it
         // instantaneously even while the main window is hidden in the tray.
@@ -1771,8 +1774,6 @@ impl eframe::App for App {
 fn standard_plugin_folders() -> Vec<(std::path::PathBuf, &'static str)> {
     plugins::default_dirs().into_iter().map(|(d, f)| (d, f.name())).collect()
 }
-
-/// Section title between card groups, like the Settings app.
 
 const ICON: u32 = appicon::SIZE;
 

@@ -134,8 +134,9 @@ fn slot(bar: Rect, x: f32, w: f32) -> Rect {
     Rect::from_center_size(Pos2::new(left + w / 2.0, bar.center().y), vec2(w, 32.0))
 }
 
+/// Puts something in a place of its own; what follows in `ui` stays where it was.
 pub fn inside<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), add).inner
+    add(&mut ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center))))
 }
 
 /// The title every page starts with: name, one line about it, and its commands on the right (add
@@ -145,13 +146,10 @@ pub fn header(ui: &mut Ui, title: &str, about: &str, commands: impl FnOnce(&mut 
     let (fit, p) = (Fit::of(ui), ui::pal(ui));
     let h = if fit.low { 36.0 } else { 58.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    let right = Layout::right_to_left(Align::Center);
-    let used = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(right), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        commands(ui);
-        ui.min_rect()
-    });
-    let text = rect.with_max_x(used.inner.left().min(rect.right()) - 16.0);
+    let mut right = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+    right.spacing_mut().item_spacing.x = 4.0;
+    commands(&mut right);
+    let text = rect.with_max_x(right.min_rect().left().min(rect.right()) - 16.0);
     if fit.low {
         ui::line_at(ui, text, Align2::LEFT_CENTER, title, ui::title_font(28.0), p.text);
     } else {
@@ -240,6 +238,11 @@ impl App {
         }
     }
 
+    /// The level going out, nothing while muted.
+    pub fn out_db(&self, m: &Meters) -> f32 {
+        if self.mute_output { -60.0 } else { m.out_db.clamp(-60.0, 0.0) }
+    }
+
     pub fn gate_shut(&self, m: &Meters) -> bool {
         !m.gate_open && self.saved.params.gate && m.gate_gain_db <= SHUT_DB
     }
@@ -259,7 +262,9 @@ impl App {
     pub fn set_on(&mut self, n: Node, on: bool) {
         let p = &mut self.saved.params;
         match n {
-            Node::Echo => self.saved.devices.echo_ref = on.then(|| audio::EVERYTHING.to_string()),
+            // Off forgets the device it listened to, on goes back to it.
+            Node::Echo if on => self.saved.devices.echo_ref = Some(self.echo_was.take().unwrap_or(audio::EVERYTHING.into())),
+            Node::Echo => self.echo_was = self.saved.devices.echo_ref.take(),
             Node::Noise => p.denoise = on,
             Node::Gate => p.gate = on,
             Node::Level => p.agc = on,
@@ -279,7 +284,7 @@ impl App {
         let plus = |db: f32| format!("{db:+.1} dB").replace('-', "−");
         match n {
             Node::Input => pages::level_text(m.in_db),
-            Node::Output => pages::level_text(if self.mute_output { -60.0 } else { m.out_db }),
+            Node::Output => pages::level_text(self.out_db(m)),
             Node::Echo => m.echo_erle_db.map_or("Listening".into(), cut),
             Node::Noise => cut(m.denoise_db),
             Node::Gate if m.gate_open => "Open".into(),
@@ -851,10 +856,10 @@ impl App {
     /// The two levels, one line over the other around `left`'s height: 92 wider than the meters.
     pub fn in_and_out(&self, ui: &Ui, m: &Meters, left: Pos2, meter_w: f32) {
         let p = ui::pal(ui);
-        for (y, name, db) in [(-10.0, "In", m.in_db), (10.0, "Out", self.meter_out_smooth)] {
+        for (y, name, db, bar) in [(-10.0, "In", m.in_db, m.in_db), (10.0, "Out", self.out_db(m), self.meter_out_smooth)] {
             let line = Rect::from_min_size(left + vec2(0.0, y - 9.0), vec2(32.0 + meter_w + 60.0, 18.0));
             ui::line_at(ui, line, Align2::LEFT_CENTER, name, FontId::proportional(12.0), p.text2);
-            ui::meter(ui, Rect::from_center_size(Pos2::new(left.x + 32.0 + meter_w / 2.0, line.center().y), vec2(meter_w, 4.0)), db, None);
+            ui::meter(ui, Rect::from_center_size(Pos2::new(left.x + 32.0 + meter_w / 2.0, line.center().y), vec2(meter_w, 4.0)), bar, Some(ui::GOOD));
             ui::line_at(ui, line, Align2::RIGHT_CENTER, pages::level_text(db), FontId::proportional(12.0), p.text);
         }
     }
@@ -993,7 +998,7 @@ impl App {
                 .map(|by| (i, by));
             }
             if plugin.is_none() && n != Node::Echo {
-                let resp = Btn::new("Reset").icon(icon::REFRESH).subtle().icon_only(fit.narrow).show(ui);
+                let resp = Btn::new("Reset").icon(icon::UNDO).subtle().icon_only(fit.narrow).show(ui);
                 ui::spot(ui, "Reset", resp.rect);
                 if resp.on_hover_text("Puts this page's settings back to how they came").clicked() {
                     n.reset(&mut self.saved.params);
@@ -1161,9 +1166,10 @@ impl Row<'_> {
             cut = words.elided;
             ui.painter().galley(Align2::LEFT_CENTER.anchor_size(name.left_center(), words.size()).min, words, glyph_color);
             ui::line_at(ui, name.with_min_x(name.right()).with_max_x(reading), Align2::RIGHT_CENTER, self.reading, FontId::proportional(12.0), p.text2);
-            if self.moves && (resp.hovered() || resp.dragged()) {
+            if self.moves {
+                let color = if resp.hovered() || resp.dragged() { p.text2 } else { p.text4 };
                 for (x, y) in [(-1.5, -4.0), (1.5, -4.0), (-1.5, 0.0), (1.5, 0.0), (-1.5, 4.0), (1.5, 4.0)] {
-                    ui.painter().circle_filled(Pos2::new(place.left() + 11.0 + x, rect.center().y + y), 0.9, p.text3);
+                    ui.painter().circle_filled(Pos2::new(place.left() + 11.0 + x, rect.center().y + y), 0.9, color);
                 }
             }
         }
@@ -1298,6 +1304,21 @@ mod tests {
     #[test]
     fn a_dragged_row_lands_in_the_nearest_gap() {
         assert_eq!([-50.0, 10.0, 20.0, 50.0, 400.0].map(|y| drop_gap(y, 35.0, 4)), [0, 0, 1, 1, 4]);
+    }
+
+    /// A value turning into a field to type in leaves everything else where it is.
+    #[test]
+    fn typing_a_value_moves_nothing() {
+        let mut s = crate::shot::Shot::new(Saved::default(), Vec::new(), [1320, 820], true);
+        s.app.goto(Page::Noise);
+        s.run(1.0, vec![]);
+        let places = |s: &crate::shot::Shot| ["At most", "Keep notes", "Engine"].map(|t| s.find(t).unwrap());
+        let (before, strength) = (places(&s), s.find("Strength").unwrap());
+        s.act(&format!("click {},{}; type 40", before[2].left() - 340.0, strength.center().y));
+        assert!(s.find("40").is_some_and(|r| (r.center().y - strength.center().y).abs() < 2.0), "no field to type in");
+        assert_eq!(places(&s), before);
+        s.act("key Enter");
+        assert_eq!((s.app.saved.params.denoise_strength, places(&s)), (0.4, before));
     }
 
     #[test]

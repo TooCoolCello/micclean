@@ -1039,29 +1039,21 @@ impl EqEditor {
             if ui::button(ui, true, label).on_hover_text("Finds bands that give your voice the tone of a recording").clicked() {
                 self.matching = if self.matching.is_some() { None } else { Some(Match::new()) };
             }
-            cell(ui, Vec2::new(100.0, ROW), true, |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            cell(ui, Vec2::new(120.0, ROW), true, |ui| {
                 name(ui, "Scale");
-                let scale = egui::DragValue::new(&mut t.scale)
-                    .range(0.0..=2.0)
-                    .speed(0.005)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0));
-                let r = ui.add(scale).on_hover_text("Every band's gain times this: the whole curve stronger or gentler. Drag it, or click to type. Right-click for 100%.");
-                if r.secondary_clicked() {
-                    t.scale = 1.0;
-                }
+                ui::Slider::new("Scale", &mut t.scale, 0.0, 2.0, 0.01, 1.0, "%")
+                    .percent()
+                    .width(82.0)
+                    .number_box(ui)
+                    .on_hover_text("Every band's gain times this: the whole curve stronger or gentler. Right-click for 100%.");
             });
-            cell(ui, Vec2::new(122.0, ROW), true, |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            cell(ui, Vec2::new(150.0, ROW), true, |ui| {
                 name(ui, "Output");
-                let out = egui::DragValue::new(&mut t.output_db).range(-24.0..=24.0).speed(0.05).custom_formatter(|v, _| db(v as f32)).custom_parser(|s| {
-                    s.replace('−', "-").trim().trim_end_matches(['d', 'B', 'b', 'D']).trim().parse().ok()
-                });
-                let r = ui.add(out).on_hover_text("The level after all the bands. Right-click for 0 dB.");
-                if r.secondary_clicked() {
-                    t.output_db = 0.0;
-                }
+                ui::Slider::new("Output", &mut t.output_db, -24.0, 24.0, 0.1, 0.0, "dB")
+                    .decimals(1)
+                    .width(100.0)
+                    .number_box(ui)
+                    .on_hover_text("The level after all the bands. Right-click for 0 dB.");
             });
             cell(ui, Vec2::new(186.0, ROW), true, |ui| {
                 ui::check(ui, &mut t.auto_gain, "Auto gain")
