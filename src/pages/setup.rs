@@ -7,26 +7,25 @@ impl App {
     pub fn setup(&mut self, ui: &mut egui::Ui) {
         self.tool_header(ui, "Five steps, and every one can be changed later");
         frame::scroll(ui, |ui| {
-            step(ui, 1, "Your mic", self.running() && !self.saved.devices.input.is_empty());
             rows(ui, |ui| {
+                step(ui, 1, "Your mic", self.running() && !self.saved.devices.input.is_empty());
                 self.mic_device(ui);
                 self.mic_channels(ui);
                 ui::card(ui, |ui| {
-                    level_row(ui, "Level", self.raw_hold, Some((-24.0, -9.0)));
+                    level_row(ui, "Level", self.mic_hold(), Some(ui::GOOD));
                     level_note(ui, self.mic_advice());
                 });
             });
 
-            step(ui, 2, "Where it goes", !self.saved.devices.output.is_empty());
             rows(ui, |ui| {
+                step(ui, 2, "Where it goes", !self.saved.devices.output.is_empty());
                 self.output_device(ui);
-                voice_apps(ui, |_| {});
-                ui::card(ui, steps);
+                ui::group(ui, icon::HELP, VOICE_APPS, &voice_apps_about(), |_| {}, |ui| notes(ui, steps));
             });
 
-            step(ui, 3, "What you listen on", true);
             rows(ui, |ui| {
-                let desc = "Speakers and open-back headphones leak into your mic, so others hear themselves. Tacet can cancel that";
+                step(ui, 3, "What you listen on", true);
+                let desc = "Speakers and open-back headphones leak into your mic. Tacet can cancel that echo";
                 let mut open = self.saved.devices.echo_ref.is_some();
                 let before = open;
                 ui::setting(ui, icon::HEADPHONE, "Headphones or speakers", desc, |ui| {
@@ -43,11 +42,16 @@ impl App {
                 }
             });
 
-            step(ui, 4, "Tune it to your voice", self.saved.smart.is_some());
-            self.smart_card(ui);
+            rows(ui, |ui| {
+                step(ui, 4, "Tune it to your voice", self.saved.smart.is_some());
+                self.smart_notes(ui);
+                self.smart_card(ui);
+            });
 
-            step(ui, 5, "Keep it running", self.autostart);
-            self.autostart_row(ui);
+            rows(ui, |ui| {
+                step(ui, 5, "Keep it running", self.autostart);
+                self.autostart_row(ui);
+            });
             ui.add_space(8.0);
             if ui::accent_button(ui, true, "Done").clicked() {
                 self.goto(Page::Overview);

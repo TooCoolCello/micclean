@@ -4,8 +4,12 @@ use super::*;
 
 impl App {
     pub fn settings(&mut self, ui: &mut egui::Ui) {
-        let news = self.settings_msg.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(4)).map(|(text, _)| text.clone());
-        frame::header(ui, "Settings", news.as_deref().unwrap_or("How Tacet itself behaves"), |_| {});
+        if !self.backup_msg.is_empty() {
+            let msg = std::mem::take(&mut self.backup_msg);
+            self.settings_toast(msg);
+        }
+        let head = ui.available_rect_before_wrap();
+        frame::header(ui, "Settings", "How Tacet itself behaves", |_| {});
         frame::scroll(ui, |ui| {
             rows(ui, |ui| {
                 section(ui, "General");
@@ -30,6 +34,18 @@ impl App {
                 self.about(ui);
             });
         });
+        self.settings_news(ui, head);
+    }
+
+    /// What a button here just did, beside the page's title for as long as it takes to read. It lies
+    /// over the page: moving the page would take Undo away from the mouse.
+    fn settings_news(&self, ui: &mut egui::Ui, head: Rect) {
+        let Some((text, _)) = self.settings_msg.as_ref().filter(|(text, at)| at.elapsed().as_secs() < 4 + text.len() as u64 / 25) else { return };
+        let left = (head.left() + 170.0).max(head.right() - 560.0);
+        let mut over = ui.new_child(egui::UiBuilder::new().max_rect(head.with_min_x(left)));
+        egui::Frame::new().fill(ui::pal(ui).layer).corner_radius(4).show(&mut over, |ui| {
+            ui::info_bar(ui, ui::Severity::Info, "", text, false, |_| {});
+        });
     }
 
     fn settings_toast(&mut self, msg: impl Into<String>) {
@@ -39,11 +55,11 @@ impl App {
     fn look(&mut self, ui: &mut egui::Ui) {
         use egui::ThemePreference as Theme;
         let themes = [(Theme::System, if cfg!(windows) { "Like Windows" } else { "Like the Mac" }), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
-        ui::setting(ui, icon::THEME, "Theme", "Light or dark", |ui| {
+        ui::setting(ui, icon::THEME, "Theme", "", |ui| {
             ui::choice(ui, &mut self.saved.theme, &themes);
         });
         let accents = [(ui::Accent::Blue, "Blue"), (ui::Accent::Mint, "Mint"), (ui::Accent::Graphite, "Graphite")];
-        ui::setting(ui, icon::ACCENT, "Accent colour", "For what's picked, what's on, and what goes out", |ui| {
+        ui::setting(ui, icon::ACCENT, "Accent color", "For what's picked, what's on, and what goes out", |ui| {
             ui::choice(ui, &mut self.saved.accent, &accents);
         });
     }
@@ -116,12 +132,11 @@ impl App {
 
     fn backups(&mut self, ui: &mut egui::Ui) {
         let (mut now, mut open, mut restore) = (false, false, None);
-        let desc = if self.backup_msg.is_empty() { "The last 10 versions of your settings are kept" } else { &self.backup_msg };
         let buttons = |ui: &mut egui::Ui| {
             now = ui::button(ui, true, "Back up now").clicked();
             open = ui::icon_button(ui, true, icon::FOLDER, "Open folder").clicked();
         };
-        ui::expander(ui, icon::BACKUP, "Backups", desc, buttons, |ui| {
+        ui::expander(ui, icon::BACKUP, "Backups", "The last 10 versions of your settings are kept", buttons, |ui| {
             let list = backup::list();
             if list.is_empty() {
                 ui::caption(ui, "None yet");
@@ -209,21 +224,28 @@ impl App {
                 os::reveal(&logfile::path());
             }
         });
-        let desc = "The mic, effects and loudness go back to how a new copy sounds. Presets and devices stay";
+        let desc = if self.reset_armed {
+            "Put the mic, effects and loudness back to how they came?"
+        } else {
+            "The mic, effects and loudness. Your presets and devices stay"
+        };
         ui::setting(ui, icon::UNDO, "Reset all settings", desc, |ui| {
             if self.reset_armed {
-                if ui::accent_button(ui, true, "Reset everything").clicked() {
-                    self.reset_armed = false;
-                    self.reset_undo = Some(std::mem::take(&mut self.saved.params));
-                    self.saved.hidden_plugin_dirs.clear();
-                    self.settings_toast("Every setting is back to how it came");
-                }
+                // Where Reset was, so that a double click changes nothing.
                 if ui::button(ui, true, "Cancel").clicked() {
                     self.reset_armed = false;
+                }
+                if ui::accent_button(ui, true, "Reset").clicked() {
+                    self.reset_armed = false;
+                    self.reset_undo = Some(std::mem::take(&mut self.saved.params));
+                    self.settings_toast("The mic, effects and loudness are back to how they came");
                 }
                 return;
             }
             self.reset_armed = ui::button(ui, true, "Reset").clicked();
+            if self.reset_armed {
+                ui.scroll_to_rect(ui.max_rect().expand(10.0), None);
+            }
             if self.reset_undo.is_some() && ui::button(ui, true, "Undo").clicked() {
                 self.saved.params = self.reset_undo.take().unwrap_or_default();
                 self.settings_toast("Your settings are back");
@@ -234,20 +256,24 @@ impl App {
     /// The licenses of every library in the exe, a visible screenful at a time.
     pub fn notices(&mut self, ctx: &egui::Context) {
         static LINES: OnceLock<Vec<&str>> = OnceLock::new();
-        let lines = LINES.get_or_init(|| NOTICES.lines().collect());
+        // The dialog has its own heading.
+        let lines = LINES.get_or_init(|| wrapped(NOTICES).split_off(3));
         let mut close = false;
-        let resp = egui::Modal::new(egui::Id::unique("notices")).show(ctx, |ui| {
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(24).corner_radius(8);
+        let modal = egui::Modal::new(egui::Id::unique("notices")).backdrop_color(Color32::from_black_alpha(102)).frame(frame);
+        let resp = modal.show(ctx, |ui| {
             let size = ctx.content_rect().size();
-            ui.set_width((size.x - 80.0).clamp(300.0, 760.0));
+            let height = size.y - 176.0;
+            ui.set_width((size.x - 96.0).min(640.0));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Open-source licenses").font(ui::title_font(20.0)));
+                ui.label(RichText::new("Open-source licenses").font(ui::semibold(20.0)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui::Btn::new("Close").icon(icon::CLOSE).subtle().icon_only(true).show(ui).clicked();
                 });
             });
             ui.add_space(8.0);
             let row = ui.text_style_height(&egui::TextStyle::Monospace);
-            egui::ScrollArea::both().max_height(size.y - 160.0).auto_shrink(false).show_rows(ui, row, lines.len(), |ui, range| {
+            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink(false).show_rows(ui, row, lines.len(), |ui, range| {
                 for line in &lines[range] {
                     ui.add(egui::Label::new(RichText::new(*line).monospace()).extend());
                 }
@@ -257,4 +283,18 @@ impl App {
             self.show_notices = false;
         }
     }
+}
+
+/// Its lines, broken at a space where they are longer than 80 letters.
+pub(super) fn wrapped(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    for mut line in text.lines() {
+        while let Some((most, _)) = line.char_indices().nth(80) {
+            let (this, rest) = line.split_at(line[..most].rfind(' ').filter(|&at| at > 0).unwrap_or(most));
+            lines.push(this);
+            line = rest.trim_start();
+        }
+        lines.push(line);
+    }
+    lines
 }

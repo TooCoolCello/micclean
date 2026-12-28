@@ -75,15 +75,15 @@ foreach ($p in $list) {
 $rule = '-' * 72
 $out = [Text.StringBuilder]::new()
 [void]$out.Append("Open-source licenses`n====================`n`n")
-[void]$out.Append("MicClean is built with the libraries below. Each license text appears once, after the`nlibraries it covers.`n")
+[void]$out.Append("Tacet is built with the libraries below. Each license text appears once, after`nthe libraries it covers.`n")
 # vpk adds Velopack's own installer and updater programs; they come under the velopack crate's license.
-[void]$out.Append("`nThe installer and updater (Setup, Update.exe, UpdateMac) are Velopack's (velopack.io),`nunder the same license as the velopack library below.`n")
+[void]$out.Append("`nThe installer and updater (Setup, Update.exe, UpdateMac) are Velopack's`n(velopack.io), under the same license as the velopack library below.`n")
 foreach ($e in $texts.GetEnumerator()) {
     [void]$out.Append("`n$rule`n$($e.Value -join ', ')`n$rule`n`n$($e.Key)`n")
 }
 if ($bare) {
     # No license file anywhere in their packages: their copyright and the standard text instead.
-    [void]$out.Append("`n$rule`nThese libraries ship no license file. They are used under the MIT License below (or,`nwhere MIT isn't offered, the Apache License 2.0 text above).`n$rule`n`n")
+    [void]$out.Append("`n$rule`nThese libraries ship no license file. They are used under the MIT License below`n(or, where MIT isn't offered, the Apache License 2.0 text above).`n$rule`n`n")
     foreach ($p in $bare) {
         $by = if ($p.authors) { "Copyright (c) $($p.authors -join ', ')" } else { "Copyright (c) its authors ($(RepoRoot $p))" }
         [void]$out.Append("$($p.name) $($p.version) ($($p.license)): $by`n")

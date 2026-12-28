@@ -1,11 +1,11 @@
 Open-source licenses
 ====================
 
-MicClean is built with the libraries below. Each license text appears once, after the
-libraries it covers.
+Tacet is built with the libraries below. Each license text appears once, after
+the libraries it covers.
 
-The installer and updater (Setup, Update.exe, UpdateMac) are Velopack's (velopack.io),
-under the same license as the velopack library below.
+The installer and updater (Setup, Update.exe, UpdateMac) are Velopack's
+(velopack.io), under the same license as the velopack library below.
 
 ------------------------------------------------------------------------
 adler2 2.0.1, anyhow 1.0.104, clap-sys 0.5.0, com-scrape-types 0.1.1, displaydoc 0.2.7, enumn 0.1.14, glow 0.17.0, itoa 1.0.18, lazy_static 1.5.1, once_cell 1.21.4, pin-project-lite 0.2.17, portable-atomic 1.15.0, portable-atomic-util 0.2.8, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.6, semver 1.0.28, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, smol_str 0.2.2, syn 1.0.109, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, typed-path 0.12.4, typeid 1.0.3, unicode-ident 1.0.27, utf8-zero 0.8.1, vst3 0.3.0, zmij 1.0.23
@@ -5198,8 +5198,8 @@ Apache License
    limitations under the License.
 
 ------------------------------------------------------------------------
-These libraries ship no license file. They are used under the MIT License below (or,
-where MIT isn't offered, the Apache License 2.0 text above).
+These libraries ship no license file. They are used under the MIT License below
+(or, where MIT isn't offered, the Apache License 2.0 text above).
 ------------------------------------------------------------------------
 
 accesskit 0.25.2 (MIT OR Apache-2.0): Copyright (c) The AccessKit contributors

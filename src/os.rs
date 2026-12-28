@@ -146,7 +146,8 @@ mod imp {
         /// The end Discord uses as its mic.
         pub const MIC: &str = "CABLE Output";
         pub const FOUND: &str = "VB-Cable is installed";
-        pub const MISSING: &str = "VB-Cable isn't installed (free)";
+        pub const MISSING: &str = "VB-Cable isn't installed";
+        pub const MISSING_NOTE: &str = "Other apps hear Tacet through it. It's free";
         pub const GET: &str = "Get VB-Cable";
         const URL: &str = "https://vb-audio.com/Cable/";
         /// Steps for connecting your voice app in Setup.
@@ -314,7 +315,8 @@ mod imp {
         /// What Discord uses as its mic: the same device.
         pub const MIC: &str = "MicClean";
         pub const FOUND: &str = "The MicClean device is installed";
-        pub const MISSING: &str = "The MicClean device isn't installed (it asks for your password once)";
+        pub const MISSING: &str = "The MicClean device isn't installed";
+        pub const MISSING_NOTE: &str = "Other apps hear Tacet through it. Your Mac asks for your password once";
         pub const GET: &str = "Install it";
         /// Steps for connecting your voice app in Setup. Tacet sets the device to 48000 Hz itself.
         pub const STEPS: &[&str] = &[
