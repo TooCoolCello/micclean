@@ -77,6 +77,9 @@ pub struct Entry {
 /// Each loaded plugin's audio half, by key, for the audio thread.
 pub type Procs = Vec<(u32, Arc<Mutex<Proc>>)>;
 
+/// Why the window of a plugin without one can't open.
+pub const NO_WINDOW: &str = "This plugin has no window";
+
 /// A search in progress: files done of all, found count, current folder, then the effects found.
 #[derive(Default)]
 pub struct Search {

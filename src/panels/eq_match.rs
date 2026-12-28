@@ -256,7 +256,7 @@ impl Match {
             }
             let ready = !self.fit.is_empty();
             let tip = if ready {
-                "Adds them to the ones you have, and sets Output so your voice stays as loud. The dashed line is what's wanted, the thin one what they do."
+                "Adds them to the ones you have, and sets Output so your voice stays as loud."
             } else if max == 0 {
                 "All bands are in use. Remove some first."
             } else if !self.want.is_empty() {
@@ -269,10 +269,11 @@ impl Match {
             }
             match &self.error {
                 Some(why) => line(ui, why, p.warn),
+                None if ready => line(ui, "Dashed: what it takes to sound like the recording. Thin: what these bands do.", p.text2),
                 None => line(ui, "Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.", p.text2),
             }
             ui.add_space(8.0);
-            four(ui, 56.0, |ui, n| match n {
+            four(ui, 65.0, |ui, n| match n {
                 0 => under(ui, |ui| {
                     let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
                     if pick.clicked()

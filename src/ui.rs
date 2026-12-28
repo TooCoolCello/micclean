@@ -648,7 +648,7 @@ pub fn quiet_switch(ui: &Ui, rect: Rect, on: &mut bool, name: &str, lit: bool) -
     switch_in(ui, rect, resp, on, name, quiet)
 }
 
-fn switch_in(ui: &Ui, rect: Rect, mut resp: Response, on: &mut bool, name: &str, quiet: bool) -> Response {
+pub fn switch_in(ui: &Ui, rect: Rect, mut resp: Response, on: &mut bool, name: &str, quiet: bool) -> Response {
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
