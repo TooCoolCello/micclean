@@ -4,12 +4,12 @@ use super::*;
 
 impl App {
     pub fn echo(&mut self, ui: &mut egui::Ui, m: &Meters) {
-        self.step_header(ui, Node::Echo, m);
+        self.step_header(ui, Node::Echo);
         let on = self.saved.devices.echo_ref.is_some() && m.reason != "no audio";
         let speakers = if on { m.echo_ref_db } else { -120.0 };
         // The number tells it apart from the steps on the other pages.
         self.trace.push(u32::MAX - 5, m.frames, speakers, 0.0, m.in_db);
-        panels::echo(ui, m, &self.trace, on);
+        panels::echo(ui, &self.slow.m, &self.trace, on);
         panels::controls(ui, |ui| {
             let about = "Everything you hear leaves Hear myself out, so your own voice isn't cancelled";
             ui::setting(ui, icon::SPEAKERS, "What plays on your speakers", about, |ui| {

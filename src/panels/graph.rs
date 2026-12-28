@@ -361,8 +361,6 @@ impl<'a> Past<'a> {
         db_lines(ui, &painter, r, (1..).map(|k| -step * k as f32).take_while(|db| *db > self.lo + 1.0).map(|db| (self.y(db), db)));
         if self.up + self.down > 0.0 {
             painter.hline(r.x_range(), self.lane, Stroke::new(1.0, p.text4));
-            // Between the two scales, each number a bit into its own.
-            beside(ui, r, self.levels.top() + 3.0, 0.0);
             for (y, db) in self.lane_marks() {
                 painter.hline(r.x_range(), self.hang(db), Stroke::new(1.0, p.grid));
                 beside(ui, r, y, db);
@@ -444,7 +442,10 @@ impl<'a> Past<'a> {
         pull(ui, &resp, |v| v.y, self.lo / self.levels.height(), value, min, max);
         spot(ui, "past", self.levels);
         let hot = resp.hovered() || resp.dragged();
-        resp.on_hover_text(about);
+        // On the line its level is written, the help would lie on it.
+        if resp.hover_pos().is_none_or(|at| (at.y - self.y(*value)).abs() > 8.0) {
+            resp.on_hover_text(about);
+        }
         hot
     }
 

@@ -87,10 +87,9 @@ fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
     let stem = Pos2::new(dot(a).x, g.y(air_response_db(a, up, a.freq_hz)));
     g.painter.line_segment([stem, dot(a)], Stroke::new(1.0, color));
     g.handle(p, dot(a), color, hot.is_some(), format!("{:.1} kHz · up to {} dB", a.freq_hz / 1000.0, graph::signed(up, 1)));
-    let shown = ui::eased(ui, g.resp.id.with("lift"), cx.fx.change_db, 0.15);
     let keys = [(Mark::Line, color, "What gets lifted"), (Mark::Fill, p.text4, "Your voice"), (Mark::Line, p.text3, "Before the lift")];
     // Off, no sound comes here to draw.
-    graph::legend(ui, if cx.on { &keys } else { &keys[..1] }, &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))]);
+    graph::legend(ui, if cx.on { &keys } else { &keys[..1] }, &[("Now", 52.0, format!("{} dB", graph::signed(cx.now.change_db, 1)))]);
 }
 
 #[cfg(test)]

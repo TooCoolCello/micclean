@@ -4,10 +4,6 @@ use super::*;
 
 impl App {
     pub fn settings(&mut self, ui: &mut egui::Ui) {
-        if !self.backup_msg.is_empty() {
-            let msg = std::mem::take(&mut self.backup_msg);
-            self.settings_toast(msg);
-        }
         let head = ui.available_rect_before_wrap();
         frame::header(ui, "Settings", "How Tacet itself behaves", |_| {});
         frame::scroll(ui, |ui| {
@@ -39,17 +35,17 @@ impl App {
 
     /// What a button here just did, beside the page's title for as long as it takes to read. It lies
     /// over the page: moving the page would take Undo away from the mouse.
-    fn settings_news(&self, ui: &mut egui::Ui, head: Rect) {
-        let Some((text, _)) = self.settings_msg.as_ref().filter(|(text, at)| at.elapsed().as_secs() < 4 + text.len() as u64 / 25) else { return };
+    pub fn settings_news(&self, ui: &mut egui::Ui, head: Rect) {
+        let Some((severity, text, _)) = self.settings_msg.as_ref().filter(|(_, text, at)| at.elapsed().as_secs() < 4 + text.len() as u64 / 25) else { return };
         let left = (head.left() + 170.0).max(head.right() - 560.0);
         let mut over = ui.new_child(egui::UiBuilder::new().max_rect(head.with_min_x(left)));
         egui::Frame::new().fill(ui::pal(ui).layer).corner_radius(4).show(&mut over, |ui| {
-            ui::info_bar(ui, ui::Severity::Info, "", text, false, |_| {});
+            ui::info_bar(ui, *severity, "", text, false, |_| {});
         });
     }
 
-    fn settings_toast(&mut self, msg: impl Into<String>) {
-        self.settings_msg = Some((msg.into(), Instant::now()));
+    pub fn settings_toast(&mut self, severity: ui::Severity, msg: impl Into<String>) {
+        self.settings_msg = Some((severity, msg.into(), Instant::now()));
     }
 
     fn look(&mut self, ui: &mut egui::Ui) {
@@ -73,7 +69,7 @@ impl App {
         });
         if changed && !autostart::set(self.autostart) {
             self.autostart = autostart::enabled();
-            self.settings_toast("Couldn't change whether Tacet starts by itself");
+            self.settings_toast(ui::Severity::Warning, "Couldn't change whether Tacet starts by itself");
             self.status = if cfg!(windows) || self.installed {
                 "Couldn't change the startup entry.".into()
             } else {
@@ -150,10 +146,10 @@ impl App {
             }
         });
         if now {
-            self.backup_msg = match self.back_up() {
-                Ok(()) => "Backed up just now".into(),
-                Err(e) => format!("Couldn't back up: {e}"),
-            };
+            match self.back_up() {
+                Ok(()) => self.settings_toast(ui::Severity::Info, "Backed up just now"),
+                Err(e) => self.settings_toast(ui::Severity::Warning, format!("Couldn't back up: {e}")),
+            }
         }
         if open {
             let dir = backup::dir();
@@ -238,7 +234,7 @@ impl App {
                 if ui::accent_button(ui, true, "Reset").clicked() {
                     self.reset_armed = false;
                     self.reset_undo = Some(std::mem::take(&mut self.saved.params));
-                    self.settings_toast("The mic, effects and loudness are back to how they came");
+                    self.settings_toast(ui::Severity::Info, "The mic, effects and loudness are back to how they came");
                 }
                 return;
             }
@@ -248,7 +244,7 @@ impl App {
             }
             if self.reset_undo.is_some() && ui::button(ui, true, "Undo").clicked() {
                 self.saved.params = self.reset_undo.take().unwrap_or_default();
-                self.settings_toast("Your settings are back");
+                self.settings_toast(ui::Severity::Info, "Your settings are back");
             }
         });
     }

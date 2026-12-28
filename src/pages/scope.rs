@@ -22,23 +22,19 @@ impl App {
         let used = frame::scroll(ui, |ui| {
             ui::columns(ui, &["Levels", "Gate"], 280.0, |ui, i| match i {
                 0 => {
-                    level_row(ui, "In", m.in_db, None);
-                    level_row(ui, "Out", self.out_db(m), Some(ui::GOOD));
+                    level_row(ui, "In", self.meter_in_smooth, None);
+                    level_row(ui, "Out", self.meter_out_smooth, Some(ui::GOOD));
                 }
                 _ => {
+                    let slow = &self.slow.m;
                     let mut why = match m.noise_match.and_then(|i| self.saved.profiles.noises.get(i)) {
-                        Some(n) if m.reason == "learned noise" => format!("Noise: {}", n.name),
-                        _ => m.reason.to_string(),
+                        Some(n) if slow.reason == "learned noise" => format!("Noise: {}", n.name),
+                        _ => slow.reason.to_string(),
                     };
                     if let Some(first) = why.get_mut(..1) {
                         first.make_ascii_uppercase();
                     }
-                    let state = match m.gate_gain_db {
-                        _ if m.gate_open => "Open",
-                        db if db > SHUT_DB => "Turned down",
-                        _ => "Muted",
-                    };
-                    value_row(ui, state, &why);
+                    value_row(ui, panels::gate_state(slow), &why);
                     part_row(ui, "Voice", m.vad, p.accent, &format!("{:.0}%", m.vad * 100.0));
                     value_row(ui, "Pitch", &m.pitch_hz.map_or("None".into(), |f| format!("{f:.0} Hz")));
                 }

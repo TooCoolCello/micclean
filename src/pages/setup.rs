@@ -5,6 +5,7 @@ use super::*;
 
 impl App {
     pub fn setup(&mut self, ui: &mut egui::Ui) {
+        let head = ui.available_rect_before_wrap();
         self.tool_header(ui, "Five steps, and every one can be changed later");
         frame::scroll(ui, |ui| {
             rows(ui, |ui| {
@@ -13,6 +14,7 @@ impl App {
                 self.mic_channels(ui);
                 ui::card(ui, |ui| {
                     level_row(ui, "Level", self.mic_hold(), Some(ui::GOOD));
+                    level_note(ui, LOUDEST);
                     level_note(ui, self.mic_advice());
                 });
             });
@@ -57,6 +59,8 @@ impl App {
                 self.goto(Page::Overview);
             }
         });
+        // Close stays in reach.
+        self.settings_news(ui, head.with_max_x(head.right() - 90.0));
     }
 }
 

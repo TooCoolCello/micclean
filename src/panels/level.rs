@@ -50,7 +50,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
     let room = graph::room(ui);
     past(ui, room, pr, cx);
     let after = graph::before_after(ui, cx.on).1;
-    let now = if idle { 0.0 } else { m.agc_db };
+    let now = if idle { 0.0 } else { cx.slow.agc_db };
     // Off, it reads the plain level: the loudness is only worked out when it's used.
     let level = |db: Option<f32>| db.map_or("−".into(), |db| format!("{} {}", graph::signed(db, 1), unit(pr.agc && pr.agc_loudness)));
     graph::legend(
@@ -60,7 +60,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
             ("", 200.0, state.into()),
             ("In", 76.0, level(voice)),
             ("Gain", 54.0, format!("{} dB", graph::signed(now, 1))),
-            ("Out", 76.0, level(voice.map(|v| v + if pr.agc { m.agc_db } else { 0.0 }))),
+            ("Out", 76.0, level(voice.map(|v| v + if pr.agc { now } else { 0.0 }))),
         ],
     );
 

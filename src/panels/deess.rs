@@ -19,9 +19,6 @@ pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     moving(ui, right, d, cx);
     let p = ui::pal(ui);
     let (before, after) = graph::before_after(ui, cx.on);
-    let shown = ui::eased(ui, ui.scope_id().with("cut"), cx.fx.change_db, 0.15);
-    // Nothing as soon as the header says it leaves them alone.
-    let shown = if cx.fx.change_db.abs() > 0.05 { shown } else { 0.0 };
     let mut keys = vec![
         (Mark::Line, graph::acts(ui, cx.on), "What gets softened"),
         (Mark::Fill, before, "S sounds before"),
@@ -32,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     if cx.on || !d.relative {
         keys.push((Mark::Dash, if cx.on { p.text } else { p.text3 }, "Threshold"));
     }
-    graph::legend(ui, &keys, &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))]);
+    graph::legend(ui, &keys, &[("Now", 52.0, format!("{} dB", graph::signed(cx.now.change_db, 1)))]);
     graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where", "How fast"], 170.0, |ui, i| match i {
         0 => how_much(ui, d),
         1 => place(ui, d, cx),

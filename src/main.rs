@@ -635,6 +635,8 @@ struct App {
     eq_ui: panels::EqEditor,
     /// The open step's moving graph.
     trace: panels::Trace,
+    /// The meters as words and numbers show them.
+    slow: panels::Slow,
     /// Shared::scope.
     scope: Arc<dsp::Scope>,
     learn_msg: String,
@@ -694,8 +696,6 @@ struct App {
     /// Settings' Reset asks once more; then Undo has the settings from before.
     reset_armed: bool,
     reset_undo: Option<Params>,
-    /// What the last backup, restore or dropped file did.
-    backup_msg: String,
     page: Page,
     /// Where a tool's Close goes.
     back: Page,
@@ -718,8 +718,8 @@ struct App {
     meter_out_smooth: f32,
     /// A text field had the keyboard on the last pass.
     typing: bool,
-    /// Transient status toast in Settings header.
-    settings_msg: Option<(String, Instant)>,
+    /// What the last backup, reset, restore or dropped file did, for Settings and Setup to say.
+    settings_msg: Option<(ui::Severity, String, Instant)>,
     calib: Option<Calib>,
     /// What the last Smart setup changed (or why it couldn't), and the settings from before it.
     smart_report: Vec<String>,
@@ -840,6 +840,7 @@ impl App {
             glitches: (0, String::new()),
             eq_ui: Default::default(),
             trace: Default::default(),
+            slow: Default::default(),
             learn_msg: String::new(),
             meters: Meters::default(),
             last_frames: 0,
@@ -882,7 +883,6 @@ impl App {
             last_voice: now,
             reset_armed: false,
             reset_undo: None,
-            backup_msg: String::new(),
             page: Page::Overview,
             back: Page::Overview,
             list_over: false,
@@ -1493,25 +1493,25 @@ impl App {
     fn load_settings_file(&mut self, path: &std::path::Path) {
         let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let Some(settings) = std::fs::read_to_string(path).ok().and_then(|t| backup::settings_in(&t)) else {
-            self.backup_msg = format!("{name} isn't a Tacet settings file.");
+            self.settings_toast(ui::Severity::Warning, format!("{name} isn't a Tacet settings file."));
             return;
         };
         let mut loaded = match parse_saved(Some(&settings)) {
             Ok(s) => s,
             Err(e) => {
-                self.backup_msg = format!("Didn't load {name}: this version of Tacet can't read it ({e}).");
+                self.settings_toast(ui::Severity::Warning, format!("Didn't load {name}: this version of Tacet can't read it ({e})."));
                 return;
             }
         };
         if let Err(e) = self.back_up() {
-            self.backup_msg = format!("Didn't load {name}: couldn't back up your current settings first ({e}).");
+            self.settings_toast(ui::Severity::Warning, format!("Didn't load {name}: couldn't back up your current settings first ({e})."));
             return;
         }
         loaded.devices = self.saved.devices.clone();
         loaded.setup_done = true;
         self.saved = loaded;
         (self.smart_report, self.smart_undo, self.reset_undo, self.preset_edit) = (Vec::new(), None, None, None);
-        self.backup_msg = format!("Loaded {name}. Your settings from before are the newest backup.");
+        self.settings_toast(ui::Severity::Info, format!("Loaded {name}. Your settings from before are the newest backup."));
         logfile::line(&format!("Loaded settings from {}", path.display()));
     }
 }
@@ -1734,6 +1734,7 @@ impl eframe::App for App {
             self.plugins.hide_all_docked_except(None);
             return;
         }
+        self.slow.look(&m, ctx.input(|i| i.time));
 
         // Whatever was held down last frame is what the audio hears now; buttons re-arm it.
         self.ab_shown = self.ab_hold.take();

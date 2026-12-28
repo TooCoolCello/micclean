@@ -4,7 +4,7 @@ use super::*;
 
 impl App {
     pub fn mic(&mut self, ui: &mut egui::Ui, m: &Meters) {
-        self.step_header(ui, Node::Input, m);
+        self.step_header(ui, Node::Input);
         self.trace.push(u32::MAX - 4, m.frames, m.in_db, 0.0, m.in_db);
         over_graph(ui, |ui| {
             rows(ui, |ui| {
@@ -16,6 +16,7 @@ impl App {
             ui::card(ui, |ui| {
                 level_row(ui, "Before gain", self.raw_hold, None);
                 level_row(ui, "After gain", self.mic_hold(), Some(ui::GOOD));
+                level_note(ui, LOUDEST);
                 level_note(ui, self.mic_advice());
             });
         });

@@ -78,6 +78,7 @@ impl App {
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(LAST), Kind::Noise));
         }
         if let Some(i) = forget {
+            self.learn_msg.clear();
             self.saved.profiles.noises.remove(i);
         }
     }
@@ -114,6 +115,7 @@ impl App {
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(LAST), Kind::Keep));
         }
         if forget {
+            self.learn_msg.clear();
             self.saved.profiles.keep = None;
         }
     }

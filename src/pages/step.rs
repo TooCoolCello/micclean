@@ -6,7 +6,7 @@ use super::*;
 impl App {
     pub fn step(&mut self, ui: &mut egui::Ui, m: &Meters) {
         let Some(node) = self.page.node(&self.saved.params) else { return };
-        self.step_header(ui, node, m);
+        self.step_header(ui, node);
         let slot = if let Node::Fx(i) = node { self.saved.params.rack[i] } else { None };
         if let Some(dsp::Slot { fx: Fx::Plugin { key }, .. }) = slot {
             self.fx_shown = slot.map_or(0, |s| s.id);
@@ -16,9 +16,9 @@ impl App {
         let runs = m.reason != "bypassed" || node == Node::Limiter;
         let on = self.is_on(node) != Some(false) && runs;
         let quiet = FxMeter { level_db: -120.0, ..FxMeter::default() };
-        let (id, fx) = match node {
-            Node::Fx(i) => (slot.map_or(0, |s| s.id), if on { m.fx[i] } else { quiet }),
-            _ => (0, FxMeter::default()),
+        let (id, [fx, now]) = match node {
+            Node::Fx(i) => (slot.map_or(0, |s| s.id), if on { [m.fx[i], self.slow.m.fx[i]] } else { [quiet; 2] }),
+            _ => (0, Default::default()),
         };
         let comp = if let Some(dsp::Slot { fx: Fx::Comp(c), .. }) = slot { Some(c) } else { None };
         // The number tells the steps apart.
@@ -38,7 +38,9 @@ impl App {
         self.fx_shown = id;
         let mut cx = panels::Cx {
             m,
+            slow: &self.slow.m,
             fx,
+            now,
             id,
             on,
             trace: &self.trace,

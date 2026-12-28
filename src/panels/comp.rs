@@ -353,7 +353,7 @@ fn graphs(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
     let turned = if c.lift_db > 0.0 { "Turned up or down, top scale" } else { "Turned down, top scale" };
     let keys = [(Mark::Fill, before, "Before"), (Mark::Fill, after, "After"), (Mark::Line, p.text, turned), (Mark::Dash, p.text, "Threshold")];
     let number = |v| if cx.on { format!("{} dB", signed(v, 1)) } else { String::new() };
-    graph::legend(ui, &keys, &[("Now", 52.0, number(cx.fx.change_db)), ("Most in 6 s", 52.0, number(most))]);
+    graph::legend(ui, &keys, &[("Now", 52.0, number(cx.now.change_db)), ("Most in 6 s", 52.0, number(most))]);
 }
 
 /// The side chain's filters over the live spectrum, with a dot on each to drag.

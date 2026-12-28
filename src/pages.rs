@@ -34,7 +34,7 @@ impl App {
             Page::Mic => self.mic(ui, m),
             Page::Echo => self.echo(ui, m),
             Page::Noise | Page::Gate | Page::Level | Page::Fx(_) | Page::Limiter => self.step(ui, m),
-            Page::Output => self.output(ui, m),
+            Page::Output => self.output(ui),
             Page::Tools => self.tools(ui),
             Page::TestMic => self.test_mic(ui, m),
             Page::Learn => self.learn_page(ui),
@@ -71,6 +71,9 @@ pub fn level_text(db: f32) -> String {
 fn name_width(all: f32) -> f32 {
     (all * 0.32).clamp(80.0, 112.0)
 }
+
+/// Under the mic's levels, which hold its peaks.
+const LOUDEST: &str = "Shows your loudest peaks, each for a moment";
 
 /// What a card's levels should look like, under them and as far in as their bars.
 fn level_note(ui: &mut egui::Ui, text: &str) {

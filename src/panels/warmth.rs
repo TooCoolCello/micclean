@@ -29,10 +29,18 @@ pub fn show(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
     let (even, odd) = harmonics(ui, right, w, cx);
     let p = ui::pal(ui);
     let voice = if peak > 0.003 { format!("up to {} dB", graph::signed(20.0 * peak.log10(), 0)) } else { "−".into() };
-    let added = ui::eased(ui, ui.scope_id().with("added"), cx.fx.level_db.max(-90.0), 0.25);
-    let added = match added {
-        a if !cx.on || w.amount == 0.0 || a < -80.0 => "none".into(),
-        a => format!("{:.0} dB {} your voice", a.abs(), if a > 0.0 { "over" } else { "under" }),
+    // In a pause there's no voice to measure it against: it stays, then it goes with the voice's.
+    let id = ui.scope_id().with("added");
+    if peak <= 0.003 {
+        ui.data_mut(|d| d.remove_temp::<f32>(id));
+    } else if cx.fx.peak > 0.003 {
+        ui::eased(ui, id, cx.fx.level_db.max(-90.0), 0.25);
+    }
+    let added = match ui.data(|d| d.get_temp::<f32>(id)) {
+        _ if !cx.on || w.amount == 0.0 => "none".into(),
+        None => "−".into(),
+        Some(a) if a < -80.0 => "none".into(),
+        Some(a) => format!("{:.0} dB {} your voice", a.abs(), if a > 0.0 { "over" } else { "under" }),
     };
     graph::legend(
         ui,
@@ -176,7 +184,8 @@ mod tests {
     use super::super::gate::tests::slide;
     use super::super::tone::tests::{at, fx, looking_changes_nothing, open};
     use super::*;
-    use crate::shot::Shot;
+    use crate::dsp::{self, Params, Slot};
+    use crate::{Page, shot::Shot};
 
     fn now(s: &Shot) -> Warmth {
         let Fx::Warmth(w) = fx(s) else { panic!() };
@@ -199,6 +208,21 @@ mod tests {
         };
         looking_changes_nothing(Fx::Warmth(loaded), "Quiet");
         looking_changes_nothing(Fx::Warmth(Warmth { amount: 0.0, ..loaded }), "Quiet");
+    }
+
+    /// Over a pause there is nothing to measure what it adds against: no number, least of all a wild one.
+    #[test]
+    fn a_pause_shows_no_number() {
+        let mut params = Params { denoise: false, gate: false, rack: Default::default(), ..Params::default() };
+        params.rack[0] = Some(Slot { id: 7, on: true, fx: Fx::Warmth(Warmth { amount: 0.5, ..Warmth::default() }) });
+        let mut clip = dsp::tests::read_wav("tests/fixtures/pink.wav");
+        clip.truncate(dsp::FRAME * 100);
+        clip.resize(dsp::FRAME * 400, 0.0);
+        let mut s = crate::panels::gate::tests::open(Page::Fx(7), params, clip, [1320, 820]);
+        let adds = |s: &Shot| s.texts().any(|t| t.0.ends_with(" your voice"));
+        assert!(adds(&s), "it says nothing while you talk");
+        s.run(1.0, vec![]);
+        assert!(!adds(&s), "a number in a pause");
     }
 
     #[test]

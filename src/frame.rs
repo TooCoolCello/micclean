@@ -292,8 +292,8 @@ impl App {
     }
 
     /// What a step does right now, for its row. Empty when it does nothing.
-    pub fn reading(&self, n: Node, m: &Meters) -> String {
-        let pr = &self.saved.params;
+    pub fn reading(&self, n: Node) -> String {
+        let (pr, m) = (&self.saved.params, &self.slow.m);
         let plugin = self.plugin_of(n);
         if plugin.is_some_and(|(_, e)| e.is_some_and(|e| e.crashed)) {
             return "Kept off".into();
@@ -353,7 +353,7 @@ impl App {
         bar(egui::Panel::top("title"), TITLE_H).show(ui, |ui| self.title_bar(ui, fit));
         bar(egui::Panel::bottom("live"), LIVE_H).show(ui, |ui| self.live_bar(ui, m, fit));
         let list_w = if fit.rail { RAIL_W } else { LIST_W };
-        bar(egui::Panel::left("list"), list_w).show(ui, |ui| self.list(ui, m, fit.rail));
+        bar(egui::Panel::left("list"), list_w).show(ui, |ui| self.list(ui, fit.rail));
         let margin = match (fit.low, fit.small) {
             (true, _) => egui::Margin { left: 16, right: 16, top: 10, bottom: 10 },
             (_, true) => egui::Margin { left: 16, right: 16, top: 12, bottom: 12 },
@@ -373,7 +373,7 @@ impl App {
             });
         });
         if self.list_over {
-            self.list_over_page(&ctx, m);
+            self.list_over_page(&ctx);
         }
         self.preset_dialog(&ctx);
     }
@@ -594,7 +594,7 @@ impl App {
     }
 
     /// The list laid over the page, for a window too narrow to keep it open beside it.
-    fn list_over_page(&mut self, ctx: &egui::Context, m: &Meters) {
+    fn list_over_page(&mut self, ctx: &egui::Context) {
         let p = ui::pal_ctx(ctx);
         let win = ctx.content_rect();
         let rect = Rect::from_min_max(win.min + vec2(0.0, TITLE_H), Pos2::new(win.left() + LIST_W, win.bottom() - LIVE_H));
@@ -605,7 +605,7 @@ impl App {
             ui.painter().rect(rect, corner, p.flyout, Stroke::new(1.0, p.control_stroke), egui::StrokeKind::Inside);
             ui.set_clip_rect(rect);
             ui.allocate_rect(rect, Sense::click());
-            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| self.list(ui, m, false));
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| self.list(ui, false));
         });
         let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !rect.contains(at) && at.y > win.top() + TITLE_H));
         if outside && !egui::Popup::is_any_open(ctx) {
@@ -614,12 +614,12 @@ impl App {
     }
 
     /// Everything your voice goes through, top to bottom, with what each step does right now.
-    fn list(&mut self, ui: &mut Ui, m: &Meters, rail: bool) {
+    fn list(&mut self, ui: &mut Ui, rail: bool) {
         let p = ui::pal(ui);
         let all = ui.max_rect();
         // The strip of icons shows every step at once: 10 rows and the effects, lines between them.
         let rows = 10 + self.saved.params.rack.iter().flatten().count();
-        let row_h = if rail { ((all.height() - 50.0) / rows as f32 - 1.0).floor().clamp(22.0, 34.0) } else { 34.0 };
+        let row_h = if rail { ((all.height() - 50.0) / rows as f32 - 1.0).floor().clamp(18.0, 34.0) } else { 34.0 };
         let foot_h = 2.0 * (row_h + 1.0) + 9.0;
         let (body, foot) = all.split_top_bottom_at_y(all.bottom() - foot_h);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -627,7 +627,7 @@ impl App {
             let bars = if rail { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
             let out = egui::ScrollArea::vertical().auto_shrink(false).scroll_bar_visibility(bars).show(ui, |ui| {
                 ui.set_width(all.width());
-                self.list_rows(ui, m, rail, row_h);
+                self.list_rows(ui, rail, row_h);
             });
             // More below: the last row fades out.
             if out.content_size.y - out.state.clamped_offset().y > out.inner_rect.height() + 1.0 {
@@ -656,15 +656,15 @@ impl App {
         });
     }
 
-    fn list_rows(&mut self, ui: &mut Ui, m: &Meters, rail: bool, row_h: f32) {
+    fn list_rows(&mut self, ui: &mut Ui, rail: bool, row_h: f32) {
         let rack: Vec<(usize, u32)> = self.saved.params.rack.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?.id))).collect();
         ui.add_space(1.0);
-        self.list_row(ui, m, Page::Overview, rail, row_h);
+        self.list_row(ui, Page::Overview, rail, row_h);
         section(ui, "Microphone", "1", rail);
-        self.list_row(ui, m, Page::Mic, rail, row_h);
+        self.list_row(ui, Page::Mic, rail, row_h);
         section(ui, "Clean up", "2", rail);
         for page in [Page::Echo, Page::Noise, Page::Gate, Page::Level] {
-            self.list_row(ui, m, page, rail, row_h);
+            self.list_row(ui, page, rail, row_h);
         }
         let head = section(ui, "Effects", "3", rail);
         if !rail {
@@ -684,7 +684,7 @@ impl App {
         let top = ui.cursor().top();
         let mut change = None;
         for &(i, id) in &rack {
-            let resp = self.list_row(ui, m, Page::Fx(id), rail, row_h);
+            let resp = self.list_row(ui, Page::Fx(id), rail, row_h);
             if resp.dragged_by(egui::PointerButton::Primary) {
                 let y = resp.interact_pointer_pos().map_or(top, |at| at.y);
                 // At the ends of the list it goes on.
@@ -726,16 +726,16 @@ impl App {
             }
         }
         section(ui, "Output", "4 and 5", rail);
-        self.list_row(ui, m, Page::Limiter, rail, row_h);
-        self.list_row(ui, m, Page::Output, rail, row_h);
+        self.list_row(ui, Page::Limiter, rail, row_h);
+        self.list_row(ui, Page::Output, rail, row_h);
         ui.add_space(4.0);
     }
 
-    fn list_row(&mut self, ui: &mut Ui, m: &Meters, page: Page, rail: bool, row_h: f32) -> Response {
+    fn list_row(&mut self, ui: &mut Ui, page: Page, rail: bool, row_h: f32) -> Response {
         let node = page.node(&self.saved.params);
         let glyph = self.page_icon(page);
         let name = self.page_name(page);
-        let reading = node.map(|n| self.reading(n, m)).unwrap_or_default();
+        let reading = node.map(|n| self.reading(n)).unwrap_or_default();
         let on = node.and_then(|n| self.is_on(n));
         let picked = self.page == page;
         let note = match page {
@@ -748,7 +748,8 @@ impl App {
         let shown = ui.scope_id().with("shown");
         if picked && ui.data(|d| d.get_temp(shown)) != Some(page) {
             ui.data_mut(|d| d.insert_temp(shown, page));
-            resp.scroll_to_me(None);
+            // Clear of where the list fades out.
+            ui.scroll_to_rect(resp.rect.expand2(vec2(0.0, 32.0)), None);
         }
         if !rail {
             let end = Rect::from_center_size(Pos2::new(rect.right() - 28.0, rect.center().y), vec2(40.0, 24.0));
@@ -1025,7 +1026,7 @@ impl App {
     }
 
     /// The header of a step's page, with its live line and what can be done to the step.
-    pub fn step_header(&mut self, ui: &mut Ui, n: Node, m: &Meters) {
+    pub fn step_header(&mut self, ui: &mut Ui, n: Node) {
         let fit = Fit::of(ui);
         let on = self.is_on(n);
         let rack = self.saved.params.rack.iter().flatten().count();
@@ -1033,22 +1034,8 @@ impl App {
             Node::Input | Node::Output => n.title().to_string(),
             n => n.name(&self.saved.params, &self.saved.plugins),
         };
-        let (what, live) = self.step_about(n, m);
-        let about = match live {
-            None => what,
-            Some(live) => {
-                // Twice a second at most: a number that changes faster can't be read.
-                let (id, now) = (egui::Id::unique("live line").with((self.page, &what)), ui.input(|i| i.time));
-                let live = ui.data_mut(|d| {
-                    let shown = d.get_temp_mut_or_insert_with(id, || (now, live.clone()));
-                    if now - shown.0 >= 0.5 {
-                        *shown = (now, live);
-                    }
-                    shown.1.clone()
-                });
-                format!("{what}. {live}")
-            }
-        };
+        let (what, live) = self.step_about(n);
+        let about = live.map_or_else(|| what.clone(), |live| format!("{what}. {live}"));
         let (plugin, lost) = self.plugin_of(n).map_or((None, false), |(key, e)| (Some(key), e.is_none()));
         let stage = match n {
             Node::Noise => Some(Stage::Denoise),
@@ -1066,7 +1053,7 @@ impl App {
                 self.set_on(n, on);
             }
             if let Node::Fx(i) = n {
-                let more = Btn::new("More").icon(icon::MORE).subtle().icon_only(true).show(ui);
+                let more = Btn::new("More").icon(icon::MORE).subtle().icon_only(true).tip_up(docked).show(ui);
                 change = if let Some(dsp::Slot { id, fx: Fx::Eq(t), .. }) = &mut self.saved.params.rack[i] {
                     // It has settings in there as well, so a click doesn't close it.
                     self.eq_ui.spots(ui, more.rect);
@@ -1094,7 +1081,7 @@ impl App {
             }
             if let Some(stage) = stage {
                 let can_hear = self.saved.devices.monitor.is_some();
-                let btn = Btn::new("Hold to compare").icon(icon::COMPARE).subtle().icon_only(fit.narrow);
+                let btn = Btn::new("Hold to compare").icon(icon::COMPARE).subtle().icon_only(fit.narrow).tip_up(docked);
                 let tip = if can_hear { "Hold to hear your voice without this step" } else { "Turn on Hear myself to compare" };
                 if ui::hold_button(ui, btn.enabled(can_hear && on == Some(true)).on(self.ab_shown == Some(stage)), tip) {
                     self.ab_hold = Some(stage);
@@ -1106,7 +1093,7 @@ impl App {
                 ui::flyout(&btn, 300.0, |ui| self.suggestion(ui, n));
             }
             if docked {
-                pop_out = Btn::new("Pop out").icon(icon::POP_OUT).subtle().icon_only(fit.narrow).tip("Open the plugin in its own window").show(ui).clicked();
+                pop_out = Btn::new("Pop out").icon(icon::POP_OUT).subtle().icon_only(fit.narrow).tip("Open the plugin in its own window").tip_up(true).show(ui).clicked();
             }
             if on == Some(false) && !fit.rail && !lost && Btn::new("Turn on").accent().show(ui).clicked() {
                 self.set_on(n, true);
@@ -1154,8 +1141,8 @@ impl App {
     }
 
     /// The line under a step's title: what it is for, and what it does right now.
-    fn step_about(&self, n: Node, m: &Meters) -> (String, Option<String>) {
-        let p = &self.saved.params;
+    fn step_about(&self, n: Node) -> (String, Option<String>) {
+        let (p, m) = (&self.saved.params, &self.slow.m);
         if self.is_on(n) == Some(false) {
             return ("Off. Your voice passes through unchanged".into(), None);
         }
@@ -1555,14 +1542,35 @@ mod tests {
         }
     }
 
-    /// The strip of icons shows every step, however low the window.
+    /// The strip of icons shows every step, however low the window and with as many effects as fit in.
     #[test]
     fn the_strip_holds_every_step() {
-        for size in [[720, 520], [900, 640], [960, 660]] {
-            let s = shot(crate::shot::full_rack(), false, size);
+        let mut most = crate::shot::full_rack();
+        for (i, slot) in most.rack.iter_mut().enumerate().take(MAX_FX).filter(|(_, s)| s.is_none()) {
+            *slot = Some(dsp::Slot { id: 100 + i as u32, on: true, fx: FxKind::Comp.new() });
+        }
+        assert_eq!(most.rack.iter().flatten().count(), MAX_FX);
+        for (size, params) in [[720, 520], [900, 640], [960, 660]].into_iter().flat_map(|size| [(size, crate::shot::full_rack()), (size, most.clone())]) {
+            let s = shot(params, false, size);
             let icon = |page| s.texts().find(|t| t.0 == s.app.page_icon(page) && t.1.right() < RAIL_W).map(|t| t.1);
             let (last, tools) = (icon(Page::Output).expect("the output is out of view"), icon(Page::Tools).unwrap());
             assert!(last.bottom() < tools.top() - 8.0, "{size:?}: {last} over {tools}");
+        }
+    }
+
+    /// The picked row comes into view above where the list fades out, or the list is at its end.
+    #[test]
+    fn the_picked_row_is_clear_of_the_fade() {
+        for page in [Page::Limiter, Page::Output, Page::Mic] {
+            let mut s = shot(crate::shot::full_rack(), true, [1008, 700]);
+            s.app.goto(page);
+            s.run(1.0, vec![]);
+            let name = s.app.page_name(page);
+            let row = |s: &crate::shot::Shot, name: &str| s.texts().find(|t| t.0 == name && t.1.left() > 40.0 && t.1.right() < LIST_W).unwrap_or_else(|| panic!("{name} is out of view")).1;
+            // Under the list are 9 of room and the first row of tools. A row is 34 high.
+            let (at, end) = (row(&s, &name).center(), row(&s, "Tools").center().y - 17.0 - 9.0);
+            s.act(&format!("scroll {},{} -40; wait 0.3", at.x, at.y - 60.0));
+            assert!(end - (at.y + 17.0) >= 28.0 || row(&s, &name).center() == at, "{page:?} at {at:?}, the list ends at {end}");
         }
     }
 

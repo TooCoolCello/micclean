@@ -23,7 +23,7 @@ impl App {
             let left = room - FACTS_H - 2.0 * gap;
             let height = if left - cards >= 190.0 { left - cards } else { (left - 36.0).max(190.0) };
             history(ui, &self.trace, height, Some(!self.mute_output));
-            self.facts(ui, m);
+            self.facts(ui);
             let used = rows(ui, |ui| {
                 self.smart_card(ui);
                 voice_apps(ui);
@@ -78,8 +78,8 @@ impl App {
     }
 
     /// Four numbers about your voice, grey while nothing goes out.
-    fn facts(&self, ui: &mut egui::Ui, m: &Meters) {
-        let s = &self.stats;
+    fn facts(&self, ui: &mut egui::Ui) {
+        let (s, m) = (&self.stats, &self.slow.m);
         let running = self.running();
         let bypassed = self.saved.params.bypass || self.bypass_hold;
         let heard = s.voiced >= 100 && running && !bypassed;

@@ -247,10 +247,15 @@ fn the_settings_say_what_they_did() {
     for size in [[1320, 820], [720, 520]] {
         let mut s = shot(Page::Settings, size);
         let row = s.find("Theme").unwrap();
-        s.app.backup_msg = "This isn't a settings file".into();
+        s.app.settings_toast(ui::Severity::Warning, "This isn't a settings file");
         s.run(0.3, vec![]);
         let msg = s.find("This isn't a settings file").unwrap_or_else(|| panic!("nothing said at {size:?}"));
         assert!(s.page().contains_rect(msg) && s.find("Theme").unwrap() == row, "{msg:?} at {size:?}");
+        // Setup can turn starting by itself on too, so it says when that failed. Close stays free.
+        s.app.goto(Page::Setup);
+        s.run(0.3, vec![]);
+        let (msg, close) = (s.find("This isn't a settings file").expect("nothing said on Setup"), s.find("Close").unwrap());
+        assert!(s.page().contains_rect(msg) && msg.right() < close.left() - 12.0, "{msg:?} and {close:?} at {size:?}");
     }
 }
 

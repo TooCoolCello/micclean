@@ -20,7 +20,7 @@ pub use comp::show as comp;
 pub use deess::show as deess;
 pub use echo::show as echo;
 pub use eq::{EqEditor, show as eq};
-pub use gate::show as gate;
+pub use gate::{show as gate, state as gate_state};
 pub use graph::controls;
 pub use level::show as level;
 pub use limiter::show as limiter;
@@ -35,8 +35,12 @@ use std::collections::VecDeque;
 /// What a step's controls get besides its settings.
 pub struct Cx<'a> {
     pub m: &'a Meters,
-    /// A rack effect's own meters, its Slot::id (0 for the other steps) and whether it's on.
+    /// The meters as the numbers show them: see `Slow`.
+    pub slow: &'a Meters,
+    /// A rack effect's own meters, live and as the numbers show them, its Slot::id (0 for the other
+    /// steps) and whether it's on.
     pub fx: FxMeter,
+    pub now: FxMeter,
     pub id: u32,
     pub on: bool,
     pub trace: &'a Trace,
@@ -67,6 +71,39 @@ impl Cx<'_> {
         if ui::hold_button(ui, btn, &tip) {
             *self.listen = what;
         }
+    }
+}
+
+/// The meters as words and numbers show them: a copy that's renewed twice a second, so every place
+/// says the same and nothing changes faster than it can be read. Curves and bars go by the live ones.
+#[derive(Default)]
+pub struct Slow {
+    pub m: Meters,
+    at: f64,
+    /// What opened the gate last, and what the gate does and since when.
+    opened: (&'static str, u64),
+    gate: (&'static str, f64),
+}
+
+impl Slow {
+    /// Takes in the live meters, at `t` seconds.
+    pub fn look(&mut self, m: &Meters, t: f64) {
+        let reason = gate::steady(&mut self.opened, m.reason, m.frames);
+        if self.gate.0 != gate::state(m) {
+            self.gate = (gate::state(m), t);
+        }
+        // That there is something to measure, or no longer, shows at once.
+        let measures = |m: &Meters| (m.frames > 0, ["no audio", "bypassed", "gate off"].iter().position(|r| *r == m.reason), m.echo_erle_db.is_some());
+        let other = measures(m) != measures(&self.m);
+        if !other && t - self.at < 0.5 {
+            return;
+        }
+        let mut m = Meters { reason, ..m.clone() };
+        // What the gate does only for a moment isn't said: a pause would flash by as "Turned down".
+        if !other && t - self.gate.1 < 0.3 {
+            (m.gate_open, m.gate_gain_db, m.reason) = (self.m.gate_open, self.m.gate_gain_db, self.m.reason);
+        }
+        (self.m, self.at) = (m, t);
     }
 }
 
@@ -122,6 +159,44 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every word on the gate stands for half a second or more, and what it does for a moment never shows.
+    #[test]
+    fn the_gate_is_said_slowly_enough_to_read() {
+        // Seconds into each second that it mutes, after a release this long.
+        let words = |release: f64, shut: f64| {
+            let (mut slow, mut said) = (Slow::default(), Vec::<(&str, f64)>::new());
+            for i in 0..600 {
+                let t = i as f64 / 60.0;
+                let (open, gain, reason) = match t % 2.0 {
+                    into if into >= release + shut => (true, 0.0, "voice"),
+                    into if into < release => (false, -10.0, "quiet"),
+                    _ => (false, -90.0, "quiet"),
+                };
+                slow.look(&Meters { frames: 1 + (t * 100.0) as u64, gate_open: open, gate_gain_db: gain, reason, ..Default::default() }, t);
+                let word = gate::state(&slow.m);
+                if said.last().is_none_or(|s| s.0 != word) {
+                    said.push((word, t));
+                }
+            }
+            assert!(said[1..].windows(2).all(|w| w[1].1 - w[0].1 > 0.48), "{said:?}");
+            // How it starts is known at once.
+            said[1..].iter().map(|s| s.0).collect::<Vec<_>>()
+        };
+        assert!(!words(0.1, 0.9).contains(&"Turned down"), "a short release");
+        assert_eq!(words(0.1, 0.1), ["Open"], "a short pause");
+        assert!(words(1.0, 0.0).contains(&"Turned down"), "a long release");
+    }
+
+    #[test]
+    fn what_is_not_measured_goes_at_once() {
+        let mut slow = Slow::default();
+        slow.look(&Meters { frames: 1, denoise_db: 3.0, reason: "voice", ..Default::default() }, 9.0);
+        slow.look(&Meters { frames: 2, denoise_db: 5.0, reason: "quiet", ..Default::default() }, 9.1);
+        assert_eq!((slow.m.denoise_db, slow.m.reason), (3.0, "voice"));
+        slow.look(&Meters { frames: 3, reason: "bypassed", ..Default::default() }, 9.2);
+        assert_eq!((slow.m.denoise_db, slow.m.reason), (0.0, "bypassed"));
+    }
 
     #[test]
     fn the_trace_starts_over_for_another_step_and_after_a_restart() {

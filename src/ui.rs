@@ -777,11 +777,12 @@ pub struct Btn<'a> {
     tip: &'a str,
     min_width: f32,
     left: bool,
+    tip_up: bool,
 }
 
 impl<'a> Btn<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0, left: false }
+        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0, left: false, tip_up: false }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = icon;
@@ -828,6 +829,11 @@ impl<'a> Btn<'a> {
     /// Its icon and text start at the left, so they stay put when the text changes.
     pub fn left(mut self) -> Self {
         self.left = true;
+        self
+    }
+    /// Its tooltip opens over it: a plugin's own window under it would hide it.
+    pub fn tip_up(mut self, up: bool) -> Self {
+        self.tip_up = up;
         self
     }
 
@@ -901,7 +907,13 @@ impl<'a> Btn<'a> {
                 ui.label(text);
             }
         };
-        resp.on_hover_ui(says).on_disabled_hover_ui(says)
+        for mut tip in [egui::Tooltip::for_enabled(&resp), egui::Tooltip::for_disabled(&resp)] {
+            if self.tip_up {
+                tip.popup = tip.popup.align(egui::RectAlign::TOP_START);
+            }
+            tip.show(says);
+        }
+        resp
     }
 }
 

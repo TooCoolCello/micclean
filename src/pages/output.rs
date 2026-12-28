@@ -4,8 +4,8 @@ use super::*;
 use os::cable;
 
 impl App {
-    pub fn output(&mut self, ui: &mut egui::Ui, m: &Meters) {
-        self.step_header(ui, Node::Output, m);
+    pub fn output(&mut self, ui: &mut egui::Ui) {
+        self.step_header(ui, Node::Output);
         frame::scroll(ui, |ui| {
             ui::card(ui, |ui| {
                 level_row(ui, "Going out", self.meter_out_smooth, Some(ui::GOOD));

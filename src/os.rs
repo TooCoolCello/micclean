@@ -154,7 +154,7 @@ mod imp {
         pub const STEPS: &[&str] = &[
             "1. In your voice or recording app, set Input Device to CABLE Output.",
             "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
-            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet mutes between words.",
+            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet's Gate mutes between words.",
             "4. In Windows Sound settings, set CABLE Input and CABLE Output to 48000 Hz (Properties → Advanced).",
             "5. Windows Settings → System → Sound → your mic: Audio enhancements off.",
         ];
@@ -322,7 +322,7 @@ mod imp {
         pub const STEPS: &[&str] = &[
             "1. In your voice or recording app, set Input Device to MicClean. Not in the list? Quit and reopen that app.",
             "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
-            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet mutes between words.",
+            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet's Gate mutes between words.",
         ];
 
         /// As a mic, MicClean would hear itself.

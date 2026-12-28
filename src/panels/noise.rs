@@ -15,12 +15,12 @@ pub fn show(ui: &mut egui::Ui, pr: &mut Params, noises: &mut [NoiseProfile], cx:
     let (mic, stays) = graph::before_after(ui, cx.on);
     let keeps = cx.on && pr.denoise_guard > 0.0;
     let note = if tone::steady(ui, "a held note", keeps && m.holding, 1.0) && keeps { "Keeping your note" } else { "" };
-    let taken = if cx.on { format!("{:.0} dB", m.denoise_db.abs()) } else { "−".into() };
+    let taken = if cx.on { format!("{:.0} dB", cx.slow.denoise_db.abs()) } else { "−".into() };
     let keys = [(Mark::Fill, mic, "From your mic"), (Mark::Fill, stays, "What stays"), (Mark::Dash, p.text2, "Your room")];
     // Off, only your mic is drawn.
     graph::legend(ui, if cx.on { &keys } else { &keys[..1] }, &[("", 110.0, note.into()), ("Taken away", 44.0, taken)]);
     graph::controls(ui, |ui| {
-        ui::columns(ui, &["How much", "How much of it where", "Engine"], 260.0, |ui, i| match i {
+        ui::columns(ui, &["How much", "How much of it where", "Engine"], 230.0, |ui, i| match i {
             0 => amounts(ui, pr),
             1 => bands(ui, pr),
             _ => engine(ui, pr, cx),

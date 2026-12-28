@@ -930,21 +930,26 @@ impl EqEditor {
                 write(Pos2::new(rect.left() + 6.0, map.y_sound(level)), Align2::LEFT_CENTER, format!("−{:.0}", -level), 11.0, pal.text2);
             }
         }
-        self.dots(&painter, map, t, hot, pal, live);
-        if let Some(Drag { what: Hit::Empty, from, at, moved: true, .. }) = &self.drag {
-            painter.rect(Rect::from_two_pos(*from, *at), 0.0, pal.accent.gamma_multiply(0.08), Stroke::new(1.0, pal.accent.gamma_multiply(0.6)), StrokeKind::Inside);
-        }
 
-        // What's under the pointer.
-        let corner = rect.left_top() + Vec2::new(36.0, 6.0);
-        if let Some(at) = resp.hover_pos().or(self.drag.as_ref().map(|d| d.at)).filter(|at| rect.contains(*at)) {
+        // What's under the pointer, in the corner it's further from: it's looking at what is there.
+        let at = resp.hover_pos().or(self.drag.as_ref().map(|d| d.at)).filter(|at| rect.contains(*at));
+        let says = at.map_or(heard.map(|what| (what, pal.warn)), |at| {
             painter.vline(at.x, rect.y_range(), Stroke::new(1.0, pal.text2.gamma_multiply(0.35)));
             let f = map.f(at.x);
             let sound = self.spectrum.level(f).map_or_else(String::new, |(l, _)| format!(" · sound −{:.0} dB", l.abs()));
-            let text = format!("{} · {}\ncurve {}{sound}", hz(f), note_name(f), db(self.curves.at(f)));
-            write(corner, Align2::LEFT_TOP, text, 12.0, pal.text2);
-        } else if let Some(what) = heard {
-            write(corner, Align2::LEFT_TOP, what, 12.0, pal.warn);
+            Some((format!("{} · {}\ncurve {}{sound}", hz(f), note_name(f), db(self.curves.at(f))), pal.text2))
+        });
+        let (corner, align) = match at {
+            Some(at) if at.x < rect.center().x => (rect.right_top() + Vec2::new(-6.0, 6.0), Align2::RIGHT_TOP),
+            _ => (rect.left_top() + Vec2::new(36.0, 6.0), Align2::LEFT_TOP),
+        };
+        let taken = says.as_ref().map_or(Rect::NOTHING, |(text, color)| align.anchor_size(corner, painter.layout_no_wrap(text.clone(), FontId::proportional(12.0), *color).size()));
+        self.dots(&painter, map, t, hot, pal, live, taken);
+        if let Some(Drag { what: Hit::Empty, from, at, moved: true, .. }) = &self.drag {
+            painter.rect(Rect::from_two_pos(*from, *at), 0.0, pal.accent.gamma_multiply(0.08), Stroke::new(1.0, pal.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+        }
+        if let Some((text, color)) = says {
+            write(corner, align, text, 12.0, color);
         }
     }
 
@@ -980,15 +985,17 @@ impl EqEditor {
         })
     }
 
-    /// The bands' dots, the far ends of their ranges, the lit peaks and the label of what's pointed at.
-    fn dots(&self, painter: &egui::Painter, map: Map, t: &Tone, hot: Hit, pal: &ui::Palette, live: bool) {
+    /// The bands' dots, the far ends of their ranges, the lit peaks and the label of what's pointed
+    /// at. No peak is named where something else is written (`taken`).
+    #[allow(clippy::too_many_arguments)]
+    fn dots(&self, painter: &egui::Painter, map: Map, t: &Tone, hot: Hit, pal: &ui::Palette, live: bool, taken: Rect) {
         for (i, p) in self.peaks.iter().enumerate() {
             let at = Pos2::new(map.x(p.freq), map.y_sound(p.db));
             let on = hot == Hit::Peak(i);
             painter.circle(at, if on { 6.0 } else { 4.5 }, if on { pal.text } else { pal.graph }, Stroke::new(1.5, pal.text));
             // About where the label goes; a band's dot in there would hide it.
             let label = Rect::from_center_size(at + Vec2::new(0.0, if at.y > map.rect.top() + 52.0 { -33.0 } else { 33.0 }), Vec2::new(60.0, 38.0));
-            if t.bands.iter().flatten().any(|b| label.expand(DOT).contains(map.node(b))) {
+            if label.intersects(taken) || t.bands.iter().flatten().any(|b| label.expand(DOT).contains(map.node(b))) {
                 continue;
             }
             let note = note_name(p.freq);
@@ -1803,6 +1810,18 @@ mod tests {
         // The keys are the page's again once something else was clicked.
         s.act(&format!("wait 0.5; click {}; click 200,600; key Delete", at(&s, c[0].freq, c[0].gain_db)));
         assert_eq!(bands(&s), [c[0]]);
+    }
+
+    /// What's written about the pointer keeps out of its way.
+    #[test]
+    fn the_readout_is_in_the_corner_the_pointer_is_not_in() {
+        let mut s = shot(&[Some(Band::new(BandKind::Bell, 100.0, 1.0, 9.0))], silence(), [720, 520]);
+        for (freq, right) in [(100.0, true), (8000.0, false)] {
+            s.act(&format!("move {}; wait 0.2", at(&s, freq, 9.0)));
+            let (_, says) = s.texts().find(|t| t.0.contains("\ncurve ")).expect("nothing written");
+            let rect = map(&s).rect;
+            assert!(if right { says.left() > rect.center().x } else { says.right() < rect.center().x }, "{freq}: {says:?} in {rect:?}");
+        }
     }
 
     #[test]

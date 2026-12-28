@@ -8,7 +8,7 @@ use crate::ui::{self, Mark, Slider};
 use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, Sense};
 
 pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
-    let (p, m) = (ui::pal(ui), cx.m);
+    let (p, m) = (ui::pal(ui), cx.slow);
     let (left, right) = graph::square(graph::room(ui));
     curve(ui, l, cx, left);
     // Its own scale: a limiter that takes off more than this is working on every word.

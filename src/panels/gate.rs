@@ -5,7 +5,7 @@ use super::graph::{self, Past, Plot, pull};
 use crate::dsp::{GateMode, Listen, Meters, Params, Part, gate_curve_db};
 use crate::graphs::{self, History};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, CursorIcon, Id, Pos2, Rangef, Rect, Sense};
+use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, Sense};
 
 pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<(f32, bool), N>, cx: &mut Cx) {
     let p = ui::pal(ui);
@@ -26,9 +26,7 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<
         (Mark::Dash, p.text, opens.as_str()),
         (Mark::Dash, p.text3, closes.as_str()),
     ];
-    let frame = cx.m.frames;
-    let reason = ui.data_mut(|d| steady(d.get_temp_mut_or_default(Id::unique("gate opened for")), cx.m.reason, frame));
-    graph::legend(ui, &keys, &live(cx.m, reason, pr.gate_mode));
+    graph::legend(ui, &keys, &live(cx.slow, pr.gate_mode));
     graph::controls(ui, |ui| ui::sheet(ui, |ui| controls(ui, pr, pitch, cx)));
 }
 
@@ -151,7 +149,7 @@ pub(super) fn delay_line(ui: &mut egui::Ui, ms: f32) {
 /// Why it's open or not, from the reason of this audio frame. Between two syllables it's held open
 /// for a moment all the time: only after 0.3 s of that is it more than talking. `last`: the latest
 /// other reason, and when.
-fn steady(last: &mut (&'static str, u64), reason: &'static str, frame: u64) -> &'static str {
+pub(super) fn steady(last: &mut (&'static str, u64), reason: &'static str, frame: u64) -> &'static str {
     if reason != "hold" {
         *last = (reason, frame);
     }
@@ -160,10 +158,10 @@ fn steady(last: &mut (&'static str, u64), reason: &'static str, frame: u64) -> &
 }
 
 /// Open or not and why, and what it goes by. While there's nothing to say their places stay, empty.
-fn live(m: &Meters, reason: &str, mode: GateMode) -> [(&'static str, f32, String); 4] {
+fn live(m: &Meters, mode: GateMode) -> [(&'static str, f32, String); 4] {
     let all = |state: String, voice, level, gain| [("", 210.0, state), ("Voice", 34.0, voice), ("Level", 52.0, level), ("Gain", 52.0, gain)];
     let only = |state: &str| all(state.into(), String::new(), String::new(), String::new());
-    let why = match reason {
+    let why = match m.reason {
         "no audio" => return only("Not running, no sound comes in"),
         "bypassed" => return only("Bypassed, everything goes through"),
         "gate off" => return only(""), // the page's header says so
@@ -176,14 +174,20 @@ fn live(m: &Meters, reason: &str, mode: GateMode) -> [(&'static str, f32, String
         "not voice" => "loud, but not a voice",
         other => other,
     };
-    let is = match (m.gate_open, m.gate_gain_db) {
-        (true, _) => "Open",
-        (_, g) if g > -20.0 => "Turned down",
-        _ => "Muted",
-    };
     let gain = if m.gate_gain_db > -0.05 { 0.0 } else { m.gate_gain_db };
     let voice = if mode == GateMode::Voice { format!("{:.0}%", m.vad * 100.0) } else { String::new() };
-    all(format!("{is}, {why}"), voice, db(m.gate_level_db), db(gain))
+    // The graph ends there too, and a longer number wouldn't fit.
+    let level = if m.gate_level_db < -90.0 { "Silent".into() } else { db(m.gate_level_db) };
+    all(format!("{}, {why}", state(m)), voice, level, db(gain))
+}
+
+/// What the gate does, in a word or two.
+pub fn state(m: &Meters) -> &'static str {
+    match (m.gate_open, m.gate_gain_db) {
+        (true, _) => "Open",
+        (_, g) if g > crate::SHUT_DB => "Turned down",
+        _ => "Muted",
+    }
 }
 
 /// "−12.3 dB"
@@ -341,6 +345,23 @@ pub(super) mod tests {
             s.app.saved.params.bypass = true;
             s.run(1.0, vec![]);
             assert!(s.find(live).is_none() && s.find("Bypassed").is_some(), "{page:?}");
+        }
+    }
+
+    /// The widest each live value gets still fits its place beside the graph.
+    #[test]
+    fn the_live_values_fit() {
+        let font = |ctx: &egui::Context, text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), egui::FontId::proportional(12.0), egui::Color32::WHITE).size().x);
+        let s = open(Page::Gate, Params::default(), Vec::new(), [720, 520]);
+        for (level, says) in [(-88.8, "−88.8 dB"), (-106.0, "Silent"), (-120.0, "Silent")] {
+            for reason in ["voice", "singing", "learned voice", "hold", "quiet", "learned noise", "not voice", "loud enough", "no audio", "bypassed"] {
+                let m = Meters { gate_level_db: level, gate_gain_db: -88.8, vad: 1.0, reason, ..Default::default() };
+                let values = live(&m, GateMode::Voice);
+                assert!(values[2].2 == says || values[2].2.is_empty());
+                for (name, slot, value) in values {
+                    assert!(font(&s.ctx, &value) <= slot, "{name} {value}");
+                }
+            }
         }
     }
 
