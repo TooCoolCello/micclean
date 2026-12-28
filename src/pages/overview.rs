@@ -185,9 +185,13 @@ impl App {
         let why = if self.saved.params.bypass { "Turn Bypass off first" } else { "Needs audio running, and no test recording running" };
         let resp = ui::button(ui, can_start, text).on_hover_text("Others hear silence while it listens").on_disabled_hover_text(why);
         if resp.clicked() {
-            self.calib = Some(Calib { start: Instant::now(), frame: 0, quiet: Vec::new(), talk: Vec::new(), audio: None, taps: None });
-            self.shared.lock().unwrap().record = Some(vec![0.0; (CALIB_END as usize - 1) * dsp::SR as usize]);
+            self.start_smart();
         }
+    }
+
+    pub fn start_smart(&mut self) {
+        self.calib = Some(Calib { start: Instant::now(), frame: 0, quiet: Vec::new(), talk: Vec::new(), audio: None, taps: None });
+        self.shared.lock().unwrap().record = Some(vec![0.0; (CALIB_END as usize - 1) * dsp::SR as usize]);
     }
 
     /// Over every page while Smart setup listens: what to do now and how far it is.

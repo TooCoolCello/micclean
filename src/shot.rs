@@ -7,8 +7,10 @@
 //! MC_WAV   what plays (default: the pink noise fixture); MC_AT = seconds of it (default 6)
 //! MC_PAGE  overview (default), mic, echo, noise, gate, level, fx0 to fx7 (the rack's places),
 //!          limiter, output, tools, testmic, learn, scope, setup, settings, tray for the tray's
-//!          own little window, or update for the window that offers one
-//! MC_SIZE  1320x820, in points; MC_SCALE=1.5 paints that many pixels per point
+//!          own little window, or update for the window that offers one; easy for Easy view, and
+//!          first1, first2 or first3 for its first steps
+//! MC_STATE what [Shot::state] does once the recording has played, ' ' between several: "muted tuned"
+//! MC_SIZE  1320x820 (Easy view 440x620), in points; MC_SCALE=1.5 paints that many pixels per point
 //! MC_LIGHT=1 for the light theme; MC_ACCENT=mint or graphite; MC_HEAR=1 turns Hear myself on
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
 //!          "move 700,400; click 700,400; rclick 700,400; dclick 700,400; drag 700,400 760,350;
@@ -148,12 +150,14 @@ pub struct Shot {
     pub ms: Vec<[f32; 2]>,
     /// The texts in view and where, for the mouse to aim at.
     texts: Vec<(String, Rect)>,
+    /// What the window was told: sizes, places, to close.
+    pub sent: Vec<ViewportCommand>,
 }
 
 impl Shot {
     pub fn new(saved: Saved, clip: Vec<f32>, size: [usize; 2], dark: bool) -> Self {
         let ctx = egui::Context::default();
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), false);
         app.saved = saved;
         app.saved.setup_done = true;
         app.saved.theme = if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light };
@@ -166,7 +170,7 @@ impl Shot {
         chain.scope = Some(app.shared.lock().unwrap().scope.clone());
         // Silence until a recording plays, as live_meters() says without audio.
         (chain.meters.in_db, chain.meters.out_db) = (-120.0, -120.0);
-        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), tray: false, mods: Modifiers::NONE, prims: Vec::new(), ms: Vec::new(), texts: Vec::new() }
+        Self { app, ctx, canvas, chain, clip, frame: 0, start: Instant::now(), tray: false, mods: Modifiers::NONE, prims: Vec::new(), ms: Vec::new(), texts: Vec::new(), sent: Vec::new() }
     }
 
     /// `secs` of the recording and the frames painted meanwhile, the first with `events`.
@@ -229,10 +233,55 @@ impl Shot {
                     self.texts.push((t.galley.text().into(), t.visual_bounding_rect()));
                 }
             }
+            self.sent.extend(out.viewport_output.get(&egui::ViewportId::ROOT).iter().flat_map(|v| v.commands.iter().cloned()));
             let t = Instant::now();
             self.prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
             self.ms.push([ui_ms, t.elapsed().as_secs_f32() * 1000.0]);
             self.canvas.upload(out.textures_delta);
+        }
+    }
+
+    /// Puts the app in a state Easy view shows, by a short name.
+    pub fn state(&mut self, name: &str) {
+        let a = &mut self.app;
+        let level = |a: &App, db| (a.shared.lock().unwrap().stats.voiced, a.shared.lock().unwrap().stats.out_peak) = (500, db);
+        match name {
+            "muted" => a.saved.muted = true,
+            "nomic" => a.saved.devices.input.clear(),
+            "gone" => a.inputs.clear(),
+            "nocable" => a.saved.devices.output.clear(),
+            "miccable" => {
+                a.inputs.push("CABLE Output".into());
+                a.saved.devices.input = "CABLE Output".into();
+            }
+            // The first steps: from the second on you said what you listen on, the last has the cable.
+            "first1" | "first2" | "first3" => {
+                (a.first_start, a.saved.auto_update, a.saved.setup_done, a.listen_picked) = (true, cfg!(windows), false, name != "first1");
+                if name == "first2" {
+                    a.outputs.retain(|n| !n.contains(os::cable::SEND));
+                    a.saved.devices.output.clear();
+                }
+            }
+            "bypass" => a.saved.params.bypass = true,
+            "recording" => a.shared.lock().unwrap().record_progress = Some(0.4),
+            "clip" => a.clip = Some(vec![0.0; 100]),
+            "playing" => (a.clip, a.plays_cleaned, a.rendering) = (Some(vec![0.0; 100]), true, Some(std::thread::spawn(Vec::new))),
+            "tuning" => a.start_smart(),
+            "tuned" => (a.smart_report, a.smart_undo, a.saved.smart) = (vec!["Gate".into()], Some(Params::default()), Some(Params::default())),
+            "tuned_before" => a.saved.smart = Some(Params::default()),
+            "tuning_failed" => (a.smart_report, a.smart_undo) = (vec!["Too quiet".into()], None),
+            "pc_into_cable" => a.default_is_cable = true,
+            "hears_itself" => (a.saved.devices.monitor, a.saved.devices.echo_ref) = (Some("Headphones".into()), Some("Headphones".into())),
+            "good" => level(a, -12.0),
+            "low" => level(a, -26.0),
+            "loud" => level(a, -2.0),
+            // Nothing from the mic, for longer than a pause.
+            "silent" => {
+                self.clip.clear();
+                (self.chain.meters.in_db, self.chain.meters.out_db) = (-120.0, -120.0);
+                (a.raw_hold, a.heard) = (-120.0, Instant::now() - Duration::from_secs(60));
+            }
+            _ => panic!("no such state: {name}"),
         }
     }
 
@@ -331,7 +380,10 @@ impl Shot {
 fn screenshot() {
     let var = |k: &str| std::env::var(k).ok();
     let params = var("MC_SET").map_or_else(Params::default, |f| ron::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
-    let size = var("MC_SIZE").unwrap_or("1320x820".into());
+    let mut page = var("MC_PAGE").unwrap_or("overview".into());
+    let first = page.starts_with("first").then(|| std::mem::replace(&mut page, "easy".into()));
+    let easy = page == "easy";
+    let size = var("MC_SIZE").unwrap_or(if easy { "440x620" } else { "1320x820" }.into());
     let (w, h) = size.split_once('x').expect("MC_SIZE=1320x820");
     let clip = dsp::tests::read_wav(&var("MC_WAV").unwrap_or("tests/fixtures/pink.wav".into()));
     let mut devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Default::default() };
@@ -345,7 +397,10 @@ fn screenshot() {
         Some(a) => panic!("no such accent: {a}"),
     };
     s.zoom(var("MC_SCALE").map_or(1.0, |s| s.parse().unwrap()));
-    let mut page = var("MC_PAGE").unwrap_or("overview".into());
+    s.app.saved.easy = easy;
+    if easy {
+        page = "overview".into();
+    }
     if page == "update" {
         s.app.updater.set(update::State::Available(update::Release::sample("9.9.9")));
         s.app.update_prompt = true;
@@ -358,6 +413,8 @@ fn screenshot() {
         s.app.page = page_named(&page, &s.app.saved.params);
     }
     s.run(var("MC_AT").map_or(6.0, |s| s.parse().unwrap()), vec![]);
+    first.iter().for_each(|name| s.state(name));
+    var("MC_STATE").unwrap_or_default().split_whitespace().for_each(|name| s.state(name));
     s.act(&var("MC_DO").unwrap_or_default());
     std::thread::sleep(Duration::from_millis(250)); // the app's own slides go by the clock
     s.run(0.1, vec![]);

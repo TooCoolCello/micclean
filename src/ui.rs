@@ -147,6 +147,7 @@ icons! {
     CLOSE "\u{E711}" "✖"
     CHEVRON_DOWN "\u{E70D}" "⏷"
     CHEVRON_UP "\u{E70E}" "⏶"
+    CHEVRON_RIGHT "\u{E76C}" "⏵"
     WIN_MIN "\u{E921}" "–"
     WIN_MAX "\u{E922}" "🗖"
     WIN_RESTORE "\u{E923}" "🗗"
@@ -1435,7 +1436,7 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     card_with(ui, Margin { left: 20, right: 20, top: 12, bottom: 14 }, add)
 }
 
-fn card_with<R>(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn card_with<R>(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
     let p = pal(ui);
     egui::Frame::new()
         .fill(p.card)

@@ -221,6 +221,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("", "options preferences"),
         ("Theme", "dark light mode look appearance windows"),
         ("Accent color", "colour blue mint graphite look"),
+        ("Easy view", "simple small basic window beginner mode"),
         (os::AUTOSTART, "autostart boot login sign in launch startup"),
         ("When I close the window", "tray minimize quit exit"),
         ("Updates", "tacet version check new download"),
