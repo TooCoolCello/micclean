@@ -258,7 +258,7 @@ impl Shot {
             "first1" | "first2" | "first3" => {
                 (a.first_start, a.saved.auto_update, a.saved.setup_done, a.listen_picked) = (true, cfg!(windows), false, name != "first1");
                 if name == "first2" {
-                    a.outputs.retain(|n| !n.contains(os::cable::SEND));
+                    a.outputs.retain(|n| !os::cable::is_send(n));
                     a.saved.devices.output.clear();
                 }
             }

@@ -1,3 +1,5 @@
+<img src="assets/logo.png" width="96" alt="Tacet logo">
+
 # Tacet
 
 A small Windows and Mac app that cleans up your microphone before Discord (or anything else) hears it.
@@ -44,9 +46,25 @@ The Mac version is new and untested so far; it has everything except plugins.
   setting by name with Ctrl+F
 - The bar at the bottom is always there: mute, Hear myself, hold to bypass, loudness and the levels
   in and out
+- Mute stays on through a restart or an update, until you unmute
 - Presets for the whole sound, and undo for everything
 - Dark or light like Windows, with a blue, mint or graphite accent
 - Lives in the tray, can start with Windows, reconnects if the mic is unplugged
+- The logo in the tray shows what others get: mint while they can hear you, dark while nothing goes
+  out, amber and struck through while you're muted
+
+## Easy view and Detailed view
+
+The list above is Detailed view, the whole window. Easy view is a small one with just the basics. It
+says whether you sound right to others and what to do if you don't, and has your mic, headphones or
+speakers, and how much background noise goes. You can also record yourself to hear how you sound,
+and tune Tacet to your voice. "Detailed view" at its bottom opens the whole window; Settings → Look →
+Easy view goes back. Both use the same settings, so your sound stays the same.
+
+If you're new, Tacet starts in Easy view with three steps: your mic and what you listen on, the
+virtual cable, and what to set in Discord. From then on it starts with Windows, so Discord always has
+its mic, and updates by itself (not on a Mac). The last step has a switch for the updates, Settings
+has both. If you already have settings, you skip the steps and stay in Detailed view.
 
 ## Install
 
@@ -84,8 +102,9 @@ Nothing changes on a Mac.
 ## Use it with Discord
 
 Tacet sends its output to a virtual cable. Install the free [VB-Cable](https://vb-audio.com/Cable/)
-(not bundled, its license doesn't allow that), then open Setup (F9). The steps for Discord
-itself are under "Set up Discord or OBS" (Show steps) on the output's page, the last step in the list.
+(not bundled, its license doesn't allow that). The first start walks you through it, and so does Setup
+(F9) in Detailed view. The steps for Discord itself are there too, under "Set up Discord or OBS" (Show
+steps) on the output's page, the last step in the list.
 
 On a Mac, Tacet brings its own virtual device, "Tacet": Setup's Install button adds it (macOS asks
 for your password once, and all sound pauses for a moment while Core Audio restarts). Then pick

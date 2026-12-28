@@ -120,7 +120,6 @@ fn main() -> eframe::Result {
     // Looked at before the window is made, so it opens at its right size.
     let first = first_start(&os::settings_dir());
     let hidden = std::env::args().any(|a| a == "--minimized");
-    let app_title = if os::TEST_FEED.is_some() { "TacetTest" } else { "Tacet" };
     let options = eframe::NativeOptions {
         // eframe's own default on Windows; on a Mac it would skip the data folder.
         persistence_path: Some(os::settings_dir().join("app.ron")),
@@ -129,14 +128,14 @@ fn main() -> eframe::Result {
             // Easy view's. The view it opens in sets its own in its first frame.
             .with_min_inner_size([EASY.x, 400.0])
             .with_decorations(false)
-            .with_title(app_title)
+            .with_title(APP_NAME)
             // None of eframe's: ui::setup_window takes the exe's, a Mac the app's.
             .with_icon(Arc::new(egui::IconData::default()))
             .with_visible(!hidden),
         ..Default::default()
     };
     eframe::run_native(
-        app_title,
+        APP_NAME,
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc, first);
@@ -152,6 +151,7 @@ fn main() -> eframe::Result {
 /// Detailed view.
 const EASY: egui::Vec2 = egui::vec2(440.0, 620.0);
 const FULL: egui::Vec2 = egui::vec2(1320.0, 820.0);
+const FULL_MIN: egui::Vec2 = egui::vec2(720.0, 520.0);
 
 /// Nothing was ever saved here. A settings file that can't be read is no first start, also once
 /// backup::run has put it aside.
@@ -1120,7 +1120,7 @@ impl App {
         let (easy, max) = (self.saved.easy, self.saved.full_max);
         if !easy {
             send(ViewportCommand::MaxInnerSize(egui::Vec2::INFINITY));
-            send(ViewportCommand::MinInnerSize(egui::vec2(720.0, 520.0)));
+            send(ViewportCommand::MinInnerSize(FULL_MIN));
             send(ViewportCommand::Resizable(true));
             if !switched {
                 return;
@@ -1128,7 +1128,7 @@ impl App {
         }
         let ppp = ctx.pixels_per_point();
         let screen = self.hwnd.and_then(ui::monitor_work_area).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32, t as f32), Pos2::new(r as f32, b as f32)) / ppp);
-        let mut size = if easy { EASY } else { self.saved.full_size.map_or(FULL, |s| egui::vec2(s[0], s[1]).max(egui::vec2(720.0, 520.0))) };
+        let mut size = if easy { EASY } else { self.saved.full_size.map_or(FULL, |s| egui::vec2(s[0], s[1]).max(FULL_MIN)) };
         if let Some(s) = screen.filter(|_| easy) {
             size.y = size.y.min(s.height() - 16.0);
         }
@@ -1247,14 +1247,13 @@ impl App {
     /// short without a word: it waits for them to finish. Without audio those can't finish
     /// (and their state is stale), so nothing waits then.
     fn busy(&self) -> bool {
-        self.engine.is_some() && (self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some())
+        self.running() && (self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some())
     }
 
     /// An update may install by itself: never before you're set up, in the middle of a sentence,
     /// nor while Smart setup, a recording, a learn or a playback is going.
     fn may_update(&self) -> bool {
-        let busy = self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some() || self.playing();
-        self.installed && self.saved.setup_done && !busy && self.last_voice.elapsed() > Duration::from_secs(10)
+        self.installed && self.saved.setup_done && !self.occupied() && self.last_voice.elapsed() > Duration::from_secs(10)
     }
 
     /// The recording plays, or is being cleaned to play.
@@ -1264,7 +1263,7 @@ impl App {
 
     /// Something is under way that swapping the view would lose sight of.
     fn occupied(&self) -> bool {
-        self.running() && (self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some()) || self.playing()
+        self.busy() || self.playing()
     }
 
     /// Loads and unloads plugins as the rack changes, hands the list to the audio thread and

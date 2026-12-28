@@ -119,7 +119,7 @@ impl App {
         let ready = severity != Severity::Critical;
         self.hear(ui, ready && !self.occupied());
         ui.add_space(8.0);
-        self.tune(ui, ready && !self.occupied() && !self.saved.params.bypass, button.is_none());
+        self.tune(ui, ready && !self.occupied() && !self.saved.params.bypass, matches!(severity, Severity::Good | Severity::Info));
         if self.saved.devices.monitor.is_some() {
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
             frame::inside(ui, row.with_min_x(row.left() + 16.0), |ui| ui.colored_label(ui::pal(ui).text2, "You also hear yourself."));
