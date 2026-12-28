@@ -2400,6 +2400,16 @@ impl Host {
         self.loaded.iter_mut().find(|(k, _)| *k == key).map(|(_, r)| r).filter(|r| r.as_ref().map_or(true, |i| i.ready))
     }
 
+    /// For tests of the window: this plugin runs (as a hidden process that only waits), or why not.
+    #[cfg(test)]
+    pub fn pretend(&mut self, key: u32, info: &Info, runs: Result<(), &str>) {
+        let inst = runs.map_err(String::from).and_then(|()| Instance::spawn(Path::new("cmd.exe"), key, info, &[]));
+        self.loaded.push((key, inst.map(|mut i| {
+            (i.ready, i.editor) = (true, true);
+            i
+        })));
+    }
+
     /// Hides every docked plugin editor except `keep_key`.
     pub fn hide_all_docked_except(&mut self, keep_key: Option<u32>) {
         for (key, r) in &mut self.loaded {

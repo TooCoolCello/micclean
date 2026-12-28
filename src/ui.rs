@@ -585,7 +585,7 @@ pub fn flash(ctx: &egui::Context, name: &str) {
 
 /// The name still looked for, once the page had one whole frame without it: "More" rows open
 /// themselves to look.
-fn still_looking(ctx: &egui::Context) -> bool {
+pub fn still_looking(ctx: &egui::Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     ctx.data(|d| d.get_temp::<Flash>(flash_id())).is_some_and(|f| f.since.is_none() && frame > f.asked + 1)
 }
@@ -740,7 +740,7 @@ pub fn choice_with<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T,
 }
 
 /// The 16x3 accent line under a picked choice or a held button.
-fn picked_line(ui: &Ui, rect: Rect) {
+pub fn picked_line(ui: &Ui, rect: Rect) {
     let line = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 1.5), Vec2::new(16.0, 3.0));
     ui.painter().rect_filled(line, 1.5, pal(ui).accent);
 }
@@ -762,12 +762,13 @@ pub struct Btn<'a> {
     on: bool,
     chevron: bool,
     icon_only: bool,
+    tip: &'a str,
     min_width: f32,
 }
 
 impl<'a> Btn<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, min_width: 0.0 }
+        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0 }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = icon;
@@ -787,7 +788,7 @@ impl<'a> Btn<'a> {
         self.enabled = enabled;
         self
     }
-    /// Held or switched on: a fill and an accent line.
+    /// Held or switched on: a fill and an accent line. With an arrow, that points up instead.
     pub fn on(mut self, on: bool) -> Self {
         self.on = on;
         self
@@ -800,6 +801,11 @@ impl<'a> Btn<'a> {
     /// Only the icon; the text becomes its tooltip and its name for screen readers.
     pub fn icon_only(mut self, only: bool) -> Self {
         self.icon_only = only;
+        self
+    }
+    /// What its tooltip says. With `icon_only` it goes under the name, in the same box.
+    pub fn tip(mut self, tip: &'a str) -> Self {
+        self.tip = tip;
         self
     }
     pub fn min_width(mut self, w: f32) -> Self {
@@ -856,15 +862,36 @@ impl<'a> Btn<'a> {
             }
             if self.chevron {
                 let color = if enabled && self.fill != Fill::Accent { p.text2 } else { text };
-                painter.text(Pos2::new(x + 14.0, y), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(10.0), color);
+                let arrow = if self.on { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
+                painter.text(Pos2::new(x + 14.0, y), Align2::CENTER_CENTER, arrow, icon_font(10.0), color);
             }
-            if self.on {
+            if self.on && !self.chevron {
                 picked_line(ui, rect);
             }
             focus_ring(ui, &resp, 4.0);
         }
         spot(ui, self.text, rect);
-        if self.icon_only { resp.on_hover_text(self.text) } else { resp }
+        let name = if self.icon_only { self.text } else { "" };
+        if name.is_empty() && self.tip.is_empty() {
+            return resp;
+        }
+        let says = |ui: &mut Ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for text in [name, self.tip].into_iter().filter(|t| !t.is_empty()) {
+                ui.label(text);
+            }
+        };
+        resp.on_hover_ui(says).on_disabled_hover_ui(says)
+    }
+}
+
+/// A frequency, in as few characters as say it well.
+pub fn hz(f: f32) -> String {
+    match f {
+        ..1000.0 => format!("{f:.0} Hz"),
+        ..9995.0 => format!("{:.2} kHz", f / 1000.0),
+        _ => format!("{:.1} kHz", f / 1000.0),
     }
 }
 
@@ -885,12 +912,9 @@ pub fn hold_button(ui: &mut Ui, btn: Btn, tip: &str) -> bool {
     // Its look follows the press of this very frame, so it is known a frame ago.
     let id = ui.next_auto_id().with("held");
     let was = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-    let resp = btn.on(was).show(ui);
+    let resp = btn.on(was).tip(tip).show(ui);
     let held = resp.is_pointer_button_down_on() || resp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space));
     ui.data_mut(|d| d.insert_temp(id, held));
-    if !tip.is_empty() {
-        resp.on_hover_text(tip).on_disabled_hover_text(tip);
-    }
     held
 }
 
@@ -981,11 +1005,7 @@ impl<'a> Slider<'a> {
             return format!("{:.0}%", (v * 100.0).round());
         }
         if self.unit == "Hz" {
-            return if v >= 1000.0 {
-                format!("{:.2} kHz", v / 1000.0)
-            } else {
-                format!("{:.0} Hz", v)
-            };
+            return hz(v);
         }
         let d = self.decimals;
         let abs = v.abs();
@@ -1612,6 +1632,11 @@ pub fn menu_line(ui: &mut Ui) {
 
 /// A drop-down: shows what is picked; add fills its list with [pick_item]s.
 pub fn combo(ui: &mut Ui, name: &str, picked: &str, width: f32, add: impl FnOnce(&mut Ui)) -> Response {
+    combo_after(ui, name, picked, width, 0.0, add)
+}
+
+/// The same with this much room before the text, for whoever calls it to draw in.
+pub fn combo_after(ui: &mut Ui, name: &str, picked: &str, width: f32, room: f32, add: impl FnOnce(&mut Ui)) -> Response {
     let p = pal(ui);
     let width = width.min(ui.available_width());
     let sense = if ui.is_enabled() { Sense::click() } else { Sense::hover() };
@@ -1620,7 +1645,7 @@ pub fn combo(ui: &mut Ui, name: &str, picked: &str, width: f32, add: impl FnOnce
     let fill = if resp.hovered() { p.control_hover } else { p.control };
     ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
     ui.painter().hline(rect.x_range().shrink(3.0), rect.bottom() - 0.5, Stroke::new(1.0, p.control_edge));
-    let text = Rect::from_min_max(rect.min + Vec2::new(12.0, 0.0), rect.max - Vec2::new(32.0, 0.0));
+    let text = Rect::from_min_max(rect.min + Vec2::new(12.0 + room, 0.0), rect.max - Vec2::new(32.0, 0.0));
     line_at(ui, text, Align2::LEFT_CENTER, picked, FontId::proportional(14.0), if ui.is_enabled() { p.text } else { p.text4 });
     ui.painter().text(rect.right_center() - Vec2::new(17.0, 0.0), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(12.0), p.text2);
     focus_ring(ui, &resp, 4.0);

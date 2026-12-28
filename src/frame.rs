@@ -268,7 +268,14 @@ impl App {
             Node::Noise => p.denoise = on,
             Node::Gate => p.gate = on,
             Node::Level => p.agc = on,
-            Node::Fx(i) => p.rack[i].iter_mut().for_each(|s| s.on = on),
+            Node::Fx(i) => {
+                let Some(s) = &mut p.rack[i] else { return };
+                s.on = on;
+                // A plugin that crashed is tried again.
+                if let Fx::Plugin { key } = s.fx {
+                    self.saved.plugins.iter_mut().filter(|e| e.key == key).for_each(|e| e.crashed &= !on);
+                }
+            }
             Node::Input | Node::Limiter | Node::Output => {}
         }
     }
@@ -968,7 +975,7 @@ impl App {
             Node::Noise => Some(Stage::Denoise),
             Node::Gate => Some(Stage::Gate),
             Node::Level => Some(Stage::Agc),
-            Node::Fx(i) if plugin.is_none() => Some(Stage::Fx(i)),
+            Node::Fx(i) => Some(Stage::Fx(i)),
             _ => None,
         };
         let docked = plugin.is_some_and(|key| self.plugins.get_mut(key).is_some_and(|p| p.as_ref().is_ok_and(|p| !p.is_popped_out())));
@@ -981,10 +988,24 @@ impl App {
             }
             if let Node::Fx(i) = n {
                 let more = Btn::new("More").icon(icon::MORE).subtle().icon_only(true).show(ui);
-                change = ui::menu(&more, |ui| {
-                    pop_out |= docked && ui::menu_item(ui, true, icon::POP_OUT, "Open in its own window", "").clicked();
-                    move_items(ui, i, rack)
-                })
+                change = if let Some(dsp::Slot { id, fx: Fx::Eq(t), .. }) = &mut self.saved.params.rack[i] {
+                    // It has settings in there as well, so a click doesn't close it.
+                    self.eq_ui.spots(ui, more.rect);
+                    let room = ui.ctx().content_rect().bottom() - more.rect.bottom() - 24.0;
+                    let can_hear = self.saved.devices.monitor.is_some();
+                    ui::flyout(&more, 300.0, |ui| {
+                        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                            self.eq_ui.whole(ui, t, *id, can_hear, self.listen_shown, &mut self.listen_hold);
+                            ui::menu_line(ui);
+                            move_items(ui, i, rack)
+                        }).inner
+                    })
+                } else {
+                    ui::menu(&more, |ui| {
+                        pop_out |= docked && ui::menu_item(ui, true, icon::POP_OUT, "Open in its own window", "").clicked();
+                        move_items(ui, i, rack)
+                    })
+                }
                 .flatten()
                 .map(|by| (i, by));
             }

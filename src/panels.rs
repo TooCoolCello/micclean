@@ -13,7 +13,7 @@ mod spectrum;
 mod tone;
 mod warmth;
 
-pub use eq::EqEditor;
+pub use eq::{EqEditor, show as eq};
 pub use gate::show as gate;
 pub use level::show as level;
 pub use limiter::show as limiter;
@@ -48,7 +48,13 @@ impl Cx<'_> {
     }
 
     pub fn hold(&mut self, ui: &mut egui::Ui, label: &str, about: &str, what: Listen) {
-        let btn = ui::Btn::new(label).icon(ui::icon::HEADPHONE).enabled(self.can_hear).on(self.heard == what);
+        self.hold_as(ui, ui::Btn::new(label), about, what);
+    }
+
+    /// The same with a button that looks like this one.
+    pub fn hold_as(&mut self, ui: &mut egui::Ui, btn: ui::Btn, about: &str, what: Listen) {
+        let btn = btn.icon(ui::icon::HEADPHONE).on(self.heard == what);
+        let btn = if self.can_hear { btn } else { btn.enabled(false) };
         let tip = if self.can_hear { format!("{about}. Others hear silence meanwhile.") } else { "Turn on Hear myself to listen".into() };
         if ui::hold_button(ui, btn, &tip) {
             *self.listen = what;
@@ -56,15 +62,14 @@ impl Cx<'_> {
     }
 }
 
-/// A rack effect's controls. Plugins have none of ours: main.rs shows their own window.
-pub fn effect(ui: &mut egui::Ui, fx: &mut Fx, eq: &mut EqEditor, cx: &mut Cx) {
+/// A rack effect's controls. The EQ has a page of its own and plugins have their own window.
+pub fn effect(ui: &mut egui::Ui, fx: &mut Fx, cx: &mut Cx) {
     match fx {
-        Fx::Eq(t) => eq::show(ui, eq, t, cx),
         Fx::Deess(d) => deess::show(ui, d, cx),
         Fx::Warmth(w) => warmth::show(ui, w, cx),
         Fx::Air(a) => air::show(ui, a, cx),
         Fx::Comp(c) => comp::show(ui, c, cx),
-        Fx::Plugin { .. } => {}
+        Fx::Eq(_) | Fx::Plugin { .. } => {}
     }
 }
 
