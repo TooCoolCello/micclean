@@ -6,11 +6,15 @@ impl App {
     pub fn scope_page(&mut self, ui: &mut egui::Ui, m: &Meters) {
         self.tool_header(ui, "What comes in and what goes out, by pitch");
         let p = ui::pal(ui);
-        frame::scroll(ui, |ui| {
-            ui::card(ui, |ui| {
-                ui::legend(ui, &[(ui::Mark::Fill, p.accent, "Going out"), (ui::Mark::Line, p.text2, "From your mic"), (ui::Mark::Line, p.warn, "EQ")]);
-                spectrum(ui, m, &self.saved.params);
-            });
+        // The graph takes what the cards leave, and stays when they have to scroll.
+        let id = ui.scope_id().with("cards");
+        let cards = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+        let height = (ui.available_height() - cards - frame::Fit::of(ui).gap() - 54.0).max(150.0);
+        ui::card(ui, |ui| {
+            ui::legend(ui, &[(ui::Mark::Fill, p.accent, "Going out"), (ui::Mark::Line, p.text2, "From your mic"), (ui::Mark::Line, p.warn, "EQ")]);
+            spectrum(ui, m, &self.saved.params, height);
+        });
+        let used = frame::scroll(ui, |ui| {
             ui::columns(ui, &["Levels", "Gate"], 280.0, |ui, i| match i {
                 0 => {
                     level_row(ui, "In", m.in_db, None);
@@ -39,28 +43,32 @@ impl App {
             ui::setting(ui, icon::POWER, "Bypass", desc, |ui| {
                 ui::switch(ui, &mut self.saved.params.bypass, "Bypass");
             });
+            ui.min_rect().height()
         });
+        remember_height(ui, id, cards, used);
     }
 }
 
 /// What goes out (bars), what comes in (line) and the EQ curve (on its own scale of 18 dB each way).
-fn spectrum(ui: &mut egui::Ui, m: &Meters, p: &Params) {
+fn spectrum(ui: &mut egui::Ui, m: &Meters, p: &Params, height: f32) {
     let pal = ui::pal(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 220.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect(rect, 4.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let rect = all.with_max_y(all.bottom() - 20.0); // the numbers stand under the plot
+    let painter = ui.painter_at(all);
+    painter.rect_filled(rect, 4.0, pal.graph);
     let x_of = |f: f32| rect.left() + rect.width() * ((f / SPEC_LO).ln() / SPEC_SPAN.ln()).clamp(0.0, 1.0);
     let y_db = |db: f32| rect.bottom() - rect.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0);
     let y_eq = |db: f32| rect.center().y - rect.height() * 0.5 * (db / 18.0).clamp(-1.0, 1.0);
-    for (f, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
+    for (f, label) in [(50.0, "50 Hz"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1e3, "1k"), (2e3, "2k"), (5e3, "5k"), (1e4, "10k")] {
         let x = x_of(f);
         painter.vline(x, rect.y_range(), Stroke::new(1.0, pal.grid));
-        painter.text(Pos2::new(x + 4.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.0), pal.text2);
+        painter.text(Pos2::new(x, rect.bottom() + 11.0), Align2::CENTER_CENTER, label, FontId::proportional(11.0), pal.text2);
     }
+    painter.hline(rect.x_range(), y_eq(0.0), Stroke::new(1.0, pal.grid));
     let w = rect.width() / SPEC_BINS as f32;
     for (i, &db) in m.spec_out.0.iter().enumerate() {
         let x = rect.left() + i as f32 * w;
-        painter.rect_filled(Rect::from_x_y_ranges(x + 0.5..=x + w - 0.5, y_db(db)..=rect.bottom()), 1.0, pal.accent.gamma_multiply(0.8));
+        painter.rect_filled(Rect::from_x_y_ranges(x + 0.5..=x + w - 0.5, y_db(db)..=rect.bottom()), 1.0, pal.graph.lerp_to_gamma(pal.accent, 0.55));
     }
     let input = m.spec_in.0.iter().enumerate().map(|(i, &db)| Pos2::new(rect.left() + (i as f32 + 0.5) * w, y_db(db))).collect();
     painter.add(egui::Shape::line(input, Stroke::new(1.0, pal.text2)));

@@ -17,11 +17,15 @@ impl App {
                     self.goto(Page::Gate);
                 }
             }
-            self.learned_noises(ui);
-            self.learned_voice(ui);
-            ui::columns(ui, &["How close a match has to be"], 280.0, |ui, _| {
-                ui::Slider::new("Looseness", &mut self.saved.params.learn_match, 1.0, 8.0, 0.2, 3.0, "").show(ui);
-                ui::caption(ui, "Higher means more sounds count as the learned ones.");
+            rows(ui, |ui| {
+                self.learned_noises(ui);
+                self.learned_voice(ui);
+                ui::setting(ui, icon::COMPARE, "Looseness", "Higher means more sounds count as the learned ones", |ui| {
+                    let loose = &mut self.saved.params.learn_match;
+                    ui::Slider::new("Looseness", loose, 1.0, 8.0, 0.2, 3.0, "").width(96.0).number_box(ui);
+                    ui.add_space(4.0);
+                    ui::Slider::new("Looseness", loose, 1.0, 8.0, 0.2, 3.0, "").width(200.0).bare(ui);
+                });
             });
             if !self.learn_msg.is_empty() {
                 ui::caption(ui, self.learn_msg.as_str());
@@ -40,7 +44,7 @@ impl App {
         let looseness = self.saved.params.learn_match;
         let name = &mut self.noise_name;
         let control = |ui: &mut egui::Ui| {
-            learn = ui::accent_button(ui, can, "Learn (5 s)").on_disabled_hover_text(WHY).clicked();
+            learn = ui::button(ui, can, "Learn (5 s)").on_disabled_hover_text(WHY).clicked();
             ui::text_box(ui, name, "Name, like keyboard", 180.0);
         };
         let noises = &mut self.saved.profiles.noises;
@@ -85,7 +89,7 @@ impl App {
         };
         let (mut learn, mut forget) = (false, false);
         let control = |ui: &mut egui::Ui| {
-            learn = ui::accent_button(ui, can, "Learn (10 s)").on_disabled_hover_text(WHY).clicked();
+            learn = ui::button(ui, can, "Learn (10 s)").on_disabled_hover_text(WHY).clicked();
             forget = learned && ui::button(ui, true, "Forget").clicked();
         };
         ui::group(ui, icon::MUSIC, "Learn your voice", desc, control, |ui| {

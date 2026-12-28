@@ -140,7 +140,7 @@ pub struct Shot {
     frame: usize,
     start: Instant,
     /// Paint the tray's window instead of the main one.
-    tray: bool,
+    pub tray: bool,
     /// The keys a script holds down.
     mods: Modifiers,
     prims: Vec<egui::ClippedPrimitive>,
@@ -181,11 +181,17 @@ impl Shot {
                 self.chain.process(&params, &profiles, &mut out);
                 self.frame += 1;
             }
-            self.app.shared.lock().unwrap().meters = self.chain.meters.clone();
+            let now = self.start + Duration::from_millis(self.frame as u64 * 10);
+            let mut sh = self.app.shared.lock().unwrap();
+            sh.meters = self.chain.meters.clone();
+            if !self.clip.is_empty() {
+                sh.stats.look(&self.chain.meters, &self.app.saved.params, 0.0, now);
+            }
+            drop(sh);
             // The part of logic() that isn't about devices, updates or the tray.
             self.app.sync(0.5);
             self.app.meters = self.chain.meters.clone();
-            let now = self.start + Duration::from_millis(self.frame as u64 * 10);
+            self.app.watch(1.0);
             self.app.agc_hist.push(self.app.meters.agc_db, now);
             self.app.pitch_hist.push((self.app.meters.pitch_hz.unwrap_or(f32::NAN), self.app.meters.gate_open), now);
             let scale = self.canvas.scale;
@@ -201,6 +207,7 @@ impl Shot {
             let out = self.ctx.clone().run_ui(input, |ui| {
                 let t = Instant::now();
                 if self.tray {
+                    self.app.meter_out_smooth = self.app.meters.out_db; // the main window eases it
                     self.app.tray_flyout(ui, &self.app.meters.clone());
                 } else {
                     eframe::App::ui(&mut self.app, ui, &mut frame);

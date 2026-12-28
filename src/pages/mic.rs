@@ -8,34 +8,34 @@ const RAW: (f32, f32) = (-24.0, -9.0);
 impl App {
     pub fn mic(&mut self, ui: &mut egui::Ui, m: &Meters) {
         self.step_header(ui, Node::Input, m);
-        frame::scroll(ui, |ui| {
-            self.mic_device(ui);
-            self.mic_channels(ui);
-            ui::columns(ui, &["Level", "Gain"], 280.0, |ui, i| match i {
-                0 => {
-                    level_row(ui, "Before gain", self.raw_hold, Some(RAW));
-                    level_row(ui, "After gain", m.in_db, Some(ui::GOOD));
-                    ui::caption(ui, self.mic_advice());
-                }
-                _ => {
-                    ui::Slider::new("Input gain", &mut self.saved.params.input_gain_db, -20.0, 30.0, 0.5, 0.0, "dB").show(ui);
-                    ui::caption(ui, "Comes before everything else. The gain knob on your mic or audio interface is cleaner: turn that up first.");
-                }
+        self.trace.push(u32::MAX - 4, m.frames, m.in_db, 0.0);
+        over_graph(ui, 190.0, |ui| {
+            rows(ui, |ui| {
+                self.mic_device(ui);
+                self.mic_channels(ui);
+                let about = "Set the knob on your mic or audio interface first, that's cleaner. Then trim here";
+                gain_setting(ui, icon::VOLUME, "Input gain", about, &mut self.saved.params.input_gain_db, -20.0);
+            });
+            ui::card(ui, |ui| {
+                level_row(ui, "Before gain", self.raw_hold, Some(RAW));
+                level_row(ui, "After gain", m.in_db, Some(ui::GOOD));
+                level_note(ui, self.mic_advice());
             });
         });
+        history(ui, &self.trace, ui.available_height(), None);
     }
 
     /// The microphone to use, and a warning when it doesn't run at our rate. Also in Setup.
     pub fn mic_device(&mut self, ui: &mut egui::Ui) {
-        ui::setting(ui, icon::MIC, "Microphone", "Your mic or audio interface", |ui| {
-            if ui::button(ui, true, "Refresh").on_hover_text("Plugged something in?").clicked() {
-                self.refresh_devices();
-            }
+        ui::setting(ui, icon::MIC, "Device", "Your mic or audio interface", |ui| {
             let d = &mut self.saved.devices;
             let before = d.input.clone();
             device_combo(ui, "Your microphone", &mut d.input, &self.inputs, 300.0);
             if d.input != before {
                 d.input_channel = None;
+            }
+            if refresh_button(ui) {
+                self.refresh_devices();
             }
         });
         if let Some(r) = self.rates[0].filter(|&r| r != dsp::SR as u32) {

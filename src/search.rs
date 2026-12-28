@@ -24,6 +24,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("", "microphone input device mic audio interface"),
         ("Your microphone", "input device choose interface usb"),
         ("Input gain", "volume louder quiet boost microphone preamp"),
+        ("Input to use", "left right both stereo channel jack"),
     ]),
     (Where::At(Page::Echo), &[
         ("", "aec speakers acoustic echo canceller"),
@@ -131,15 +132,19 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("", "device virtual cable vb-cable send"),
         ("Send to", "output device virtual cable vb-cable"),
         ("Loudness", "volume output gain louder quieter"),
-        ("Hear myself", "monitor sidetone headphones listen f5"),
+        ("Hear myself", "monitor sidetone headphones listen"),
         ("Test tone", "beep check sound"),
         ("Keep my voice out of screen shares", "exclusive discord stream"),
-        ("In your voice app", "discord obs microphone krisp steps"),
+        ("Set up Discord or OBS", "voice app microphone krisp steps help"),
     ]),
-    (Where::At(Page::Tools), &[("", "help extras")]),
+    (Where::At(Page::Tools), &[
+        ("", "help extras"),
+        ("Presets", "save load delete name profile f5 manage"),
+        ("Restart audio", "stuck frozen no sound device reconnect f12"),
+    ]),
     (Where::At(Page::TestMic), &[("", "record playback try hear"), ("Hear the difference", "record play original cleaned before after")]),
-    (Where::At(Page::Learn), &[("", "teach profile noise voice"), ("Learn a noise", "teach mute dog click sound"), ("Learn your voice", "teach profile speaker")]),
-    (Where::At(Page::Scope), &[("", "spectrum meters pitch analyzer levels"), ("Pitch", "note singing tuner"), ("Bypass", "off compare original f12 everything")]),
+    (Where::At(Page::Learn), &[("", "teach profile noise voice"), ("Learn a noise", "teach mute dog click sound"), ("Learn your voice", "teach profile speaker"), ("Looseness", "how close a match strict")]),
+    (Where::At(Page::Scope), &[("", "spectrum meters pitch analyzer levels"), ("Pitch", "note singing tuner"), ("Bypass", "off compare original everything")]),
     (Where::At(Page::Setup), &[("", "first start wizard steps begin"), ("Headphones or speakers", "echo")]),
     (Where::At(Page::Settings), &[
         ("", "options preferences"),
@@ -147,9 +152,11 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("Accent colour", "color blue mint graphite look"),
         (os::AUTOSTART, "autostart boot login sign in launch startup"),
         ("When I close the window", "tray minimize quit exit"),
-        ("Tacet updates", "version check new download"),
+        ("Updates", "tacet version check new download"),
+        ("Look for updates once a day", "automatic check"),
+        ("Tell me when one is ready", "update popup window notify"),
         ("Install updates automatically", "auto update"),
-        ("Settings backups", "restore export import save"),
+        ("Backups", "settings restore export import save folder"),
         ("Plugin folders", "vst vst3 clap scan search"),
         ("Reset all settings", "default factory clear"),
         ("Licenses", "open source third party about"),
@@ -267,7 +274,9 @@ impl App {
     fn offers(&self, control: &str) -> bool {
         match control {
             "Keep my voice out of screen shares" => crate::audio::can_be_exclusive(&self.saved.devices.output),
+            "Input to use" => self.in_channels > 1,
             "Plugin folders" => crate::plugins::SUPPORTED,
+            "Install updates automatically" => crate::update::ONE_CLICK,
             _ => true,
         }
     }

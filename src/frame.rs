@@ -886,15 +886,6 @@ impl App {
     /// The first problem with its fix, on every page, and a plugin search while it runs.
     fn info_bars(&mut self, ui: &mut Ui) {
         self.scan_bar(ui);
-        if self.calib.is_some() && self.page != Page::Overview {
-            let mut show = false;
-            ui::info_bar(ui, ui::Severity::Info, "Smart setup is listening", "Follow its steps on the overview.", false, |ui| {
-                show = ui::button(ui, true, "Show").clicked();
-            });
-            if show {
-                self.goto(Page::Overview);
-            }
-        }
         let Some((id, title, desc, fix)) = self.problem() else { return };
         if self.page == Page::Setup && matches!(fix, Some(Fix::Setup)) {
             return;
