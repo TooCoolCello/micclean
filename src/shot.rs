@@ -7,7 +7,8 @@
 //! MC_WAV   what plays (default: the pink noise fixture); MC_AT = seconds of it (default 6)
 //! MC_PAGE  overview (default), mic, echo, noise, gate, level, fx0 to fx7 (the rack's places),
 //!          limiter, output, tools, testmic, learn, scope, setup, settings, tray for the tray's
-//!          own little window, or update for the window that offers one; easy for Easy view
+//!          own little window, or update for the window that offers one; easy for Easy view, and
+//!          first1, first2 or first3 for its first steps
 //! MC_STATE what [Shot::state] does once the recording has played, ' ' between several: "muted tuned"
 //! MC_SIZE  1320x820 (Easy view 440x620), in points; MC_SCALE=1.5 paints that many pixels per point
 //! MC_LIGHT=1 for the light theme; MC_ACCENT=mint or graphite; MC_HEAR=1 turns Hear myself on
@@ -156,7 +157,7 @@ pub struct Shot {
 impl Shot {
     pub fn new(saved: Saved, clip: Vec<f32>, size: [usize; 2], dark: bool) -> Self {
         let ctx = egui::Context::default();
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), false);
         app.saved = saved;
         app.saved.setup_done = true;
         app.saved.theme = if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light };
@@ -252,6 +253,14 @@ impl Shot {
             "miccable" => {
                 a.inputs.push("CABLE Output".into());
                 a.saved.devices.input = "CABLE Output".into();
+            }
+            // The first steps: from the second on you said what you listen on, the last has the cable.
+            "first1" | "first2" | "first3" => {
+                (a.first_start, a.saved.auto_update, a.saved.setup_done, a.listen_picked) = (true, cfg!(windows), false, name != "first1");
+                if name == "first2" {
+                    a.outputs.retain(|n| !n.contains(os::cable::SEND));
+                    a.saved.devices.output.clear();
+                }
             }
             "bypass" => a.saved.params.bypass = true,
             "recording" => a.shared.lock().unwrap().record_progress = Some(0.4),
@@ -372,6 +381,7 @@ fn screenshot() {
     let var = |k: &str| std::env::var(k).ok();
     let params = var("MC_SET").map_or_else(Params::default, |f| ron::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
     let mut page = var("MC_PAGE").unwrap_or("overview".into());
+    let first = page.starts_with("first").then(|| std::mem::replace(&mut page, "easy".into()));
     let easy = page == "easy";
     let size = var("MC_SIZE").unwrap_or(if easy { "440x620" } else { "1320x820" }.into());
     let (w, h) = size.split_once('x').expect("MC_SIZE=1320x820");
@@ -403,6 +413,7 @@ fn screenshot() {
         s.app.page = page_named(&page, &s.app.saved.params);
     }
     s.run(var("MC_AT").map_or(6.0, |s| s.parse().unwrap()), vec![]);
+    first.iter().for_each(|name| s.state(name));
     var("MC_STATE").unwrap_or_default().split_whitespace().for_each(|name| s.state(name));
     s.act(&var("MC_DO").unwrap_or_default());
     std::thread::sleep(Duration::from_millis(250)); // the app's own slides go by the clock

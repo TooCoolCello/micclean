@@ -117,15 +117,15 @@ fn main() -> eframe::Result {
     }
 
     backup::run(&os::settings_dir());
-    // No settings yet: looked at before the window is made, so it opens at its right size.
-    let first_start = ["app.ron", "settings.ron"].iter().all(|f| !os::settings_dir().join(f).exists());
+    // Looked at before the window is made, so it opens at its right size.
+    let first = first_start(&os::settings_dir());
     let hidden = std::env::args().any(|a| a == "--minimized");
     let app_title = if os::TEST_FEED.is_some() { "TacetTest" } else { "Tacet" };
     let options = eframe::NativeOptions {
         // eframe's own default on Windows; on a Mac it would skip the data folder.
         persistence_path: Some(os::settings_dir().join("app.ron")),
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(if first_start && NEW_PEOPLE_START_EASY { EASY } else { FULL })
+            .with_inner_size(if first { EASY } else { FULL })
             // Easy view's. The view it opens in sets its own in its first frame.
             .with_min_inner_size([EASY.x, 400.0])
             .with_decorations(false)
@@ -139,11 +139,10 @@ fn main() -> eframe::Result {
         "MicClean",
         options,
         Box::new(move |cc| {
-            let mut app = App::new(cc);
-            // eframe shows the window after its first paint whatever with_visible says,
-            // so a hidden start hides it again on frame 2. ponytail: costs a one-frame flash.
-            // It stays when Easy view still has its first steps to show.
-            app.hide_in = if hidden && (app.saved.setup_done || !app.saved.easy) { 2 } else { 0 };
+            let mut app = App::new(cc, first);
+            if hidden {
+                app.start_hidden();
+            }
             Ok(Box::new(app))
         }),
     )
@@ -153,8 +152,12 @@ fn main() -> eframe::Result {
 /// Detailed view.
 const EASY: egui::Vec2 = egui::vec2(440.0, 620.0);
 const FULL: egui::Vec2 = egui::vec2(1320.0, 820.0);
-/// A first start opens in Easy view. Off until its first steps are built.
-const NEW_PEOPLE_START_EASY: bool = false;
+
+/// Nothing was ever saved here. A settings file that can't be read is no first start, also once
+/// backup::run has put it aside.
+fn first_start(settings_dir: &std::path::Path) -> bool {
+    ["app.ron", "settings.ron", "app.broken.ron"].iter().all(|f| !settings_dir.join(f).exists())
+}
 
 /// Everything that survives a restart (eframe stores it in os::settings_dir).
 #[derive(Default, Serialize, Deserialize)]
@@ -476,7 +479,9 @@ enum Fix {
     EchoEverything,
     /// Start a plugin that crashed again, by its slot's id.
     Plugin(u32),
-    /// Easy view's own: start every plugin that crashed again, go back on air, stop hearing yourself.
+    /// Easy view's own: the first steps from the cable on, start every plugin that crashed again,
+    /// go back on air, stop hearing yourself.
+    Cable,
     Plugins,
     Unmute,
     MonitorOff,
@@ -819,10 +824,15 @@ struct App {
     heard: Instant,
     /// The PC plays its sound into the cable (Easy view looks, on Windows).
     default_is_cable: bool,
+    /// Nothing was saved before this start.
+    first_start: bool,
+    /// Easy view's first steps, in this run: you said what you listen on, the cable can wait.
+    listen_picked: bool,
+    cable_later: bool,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, first_start: bool) -> Self {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let _ = CTX.set(cc.egui_ctx.clone());
         ui::install(&cc.egui_ctx);
@@ -831,9 +841,12 @@ impl App {
             _ => None,
         });
         logfile::line(&format!("MicClean {} started", update::VERSION));
-        let saved = cc.storage.map(load).unwrap_or_default();
-        // Nothing saved yet. (No storage at all isn't one: it would turn autostart on each start.)
-        let first_start = cc.storage.is_some_and(|s| s.get_string(eframe::APP_KEY).is_none());
+        let mut saved = cc.storage.map(load).unwrap_or_default();
+        if first_start {
+            // New people get the small window, and on Windows updates by themselves: its last step
+            // shows the switch, and nothing installs before that.
+            (saved.easy, saved.auto_update) = (true, cfg!(windows));
+        }
         let shared = Shared {
             params: saved.params.clone(),
             profiles: saved.profiles.clone(),
@@ -991,6 +1004,9 @@ impl App {
             sized: false,
             heard: now,
             default_is_cable: false,
+            first_start,
+            listen_picked: false,
+            cable_later: false,
         };
         if app.installed {
             // The install from before Velopack (0.11 and older), if it's still there.
@@ -1018,7 +1034,8 @@ impl App {
         // A save with a mic in it is from before Setup existed: that person is set up.
         // Not in Easy view: its first steps pick one, and end by themselves.
         app.saved.setup_done |= !app.saved.devices.input.is_empty() && !app.saved.easy;
-        if first_start && app.installed && !app.autostart {
+        // Without a place to save it would do this at each start.
+        if first_start && cc.storage.is_some() && app.installed && !app.autostart {
             // On unless turned off (Setup's last step and Settings have the switch): Discord
             // listens to the cable from sign-in, and a silent one sounds like a broken mic.
             app.autostart = autostart::set(true);
@@ -1030,6 +1047,15 @@ impl App {
         app.restart();
         app.first_search();
         app
+    }
+
+    /// For a start in the tray. eframe shows the window after its first paint whatever with_visible
+    /// says, so this hides it again on frame 2. ponytail: costs a one-frame flash.
+    /// It stays when Easy view still has its first steps to show.
+    fn start_hidden(&mut self) {
+        if self.saved.setup_done || !self.saved.easy {
+            self.hide_in = 2;
+        }
     }
 
     /// A mic and the cable, where none is picked.
@@ -1120,6 +1146,9 @@ impl App {
     }
 
     fn refresh_devices(&mut self) {
+        if cfg!(test) {
+            return; // tests keep their own list, not this PC's
+        }
         self.inputs = audio::device_names(true);
         self.outputs = audio::device_names(false);
     }
@@ -1175,7 +1204,7 @@ impl App {
                 self.refresh_devices();
                 self.pick_devices();
             }
-            if cfg!(windows) && !self.hidden {
+            if cfg!(windows) && !cfg!(test) && !self.hidden {
                 self.default_is_cable = audio::default_output_name().is_some_and(|n| plays_into_cable(&n));
             }
         }
@@ -1210,6 +1239,13 @@ impl App {
     /// (and their state is stale), so nothing waits then.
     fn busy(&self) -> bool {
         self.engine.is_some() && (self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some())
+    }
+
+    /// An update may install by itself: never before you're set up, in the middle of a sentence,
+    /// nor while Smart setup, a recording, a learn or a playback is going.
+    fn may_update(&self) -> bool {
+        let busy = self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some() || self.playing();
+        self.installed && self.saved.setup_done && !busy && self.last_voice.elapsed() > Duration::from_secs(10)
     }
 
     /// The recording plays, or is being cleaned to play.
@@ -1754,11 +1790,7 @@ impl eframe::App for App {
             // On a Mac without one-click updates, an update is a download you drag in, so it's
             // never started for you.
             if update::ONE_CLICK && self.saved.auto_update {
-                // Never in the middle of a sentence, nor while Smart setup, a recording, a learn
-                // or a playback is going.
-                let quiet = now - self.last_voice > Duration::from_secs(10);
-                let busy = self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some() || self.playing();
-                if self.installed && quiet && !busy && self.saved.setup_done {
+                if self.may_update() {
                     self.start_update(r.clone());
                 }
             } else if !self.saved.update_popup_off {
@@ -2108,16 +2140,59 @@ mod tests {
         assert_eq!(load(&store).params.bands(), edited.params.bands());
     }
 
+    /// The app as it starts with this in its settings file.
+    fn start(first_start: bool, saved: &str) -> App {
+        let store = Mem(saved.into());
+        let mut cc = eframe::CreationContext::_new_kittest(Default::default());
+        cc.storage = Some(&store);
+        App::new(&cc, first_start)
+    }
+
+    /// Only who has nothing saved gets the small window and its first steps.
+    #[test]
+    fn only_a_first_start_opens_in_easy_view() {
+        let root = std::env::temp_dir().join(format!("tacet-first-start-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        backup::run(&data);
+        assert!(first_start(&data));
+        for (name, text) in [("app.ron", "{}"), ("settings.ron", "{}"), ("app.ron", "cut o")] {
+            std::fs::write(data.join(name), text).unwrap();
+            backup::run(&data);
+            assert!(!first_start(&data), "{name}: {text}");
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let app = start(true, "");
+        assert!(app.saved.easy && !app.saved.setup_done && app.first_step() == Some(1));
+        assert_eq!(app.saved.auto_update, cfg!(windows));
+        // Settings that can't be read, and a save from before Setup was through.
+        for old in ["cut o", &ron::to_string(&Saved::default()).unwrap()] {
+            let app = start(false, old);
+            assert!(!app.saved.easy && !app.saved.auto_update && app.page == Page::Setup, "{old}");
+        }
+    }
+
+    /// The PC restarted for the cable: Tacet starts in the tray, but its steps aren't through.
+    #[test]
+    fn a_hidden_start_shows_the_first_steps() {
+        for (easy, setup_done, hides) in [(true, false, false), (true, true, true), (false, false, true), (false, true, true)] {
+            let devices = Devices { input: "Microphone".into(), ..Default::default() };
+            let mut app = start(false, &ron::to_string(&Saved { easy, setup_done, devices, ..Default::default() }).unwrap());
+            app.start_hidden();
+            assert_eq!(app.hide_in > 0, hides, "easy {easy}, set up {setup_done}");
+            assert_eq!(easy && app.first_step() == Some(1), !hides);
+        }
+    }
+
     /// An update restarts the app by itself: whoever pressed Mute before is still muted, from the
     /// first sample, and the tray says so.
     #[test]
     fn mute_outlives_a_restart() {
-        let start = |saved: &Saved| {
-            let store = Mem(ron::to_string(saved).unwrap());
-            let mut cc = eframe::CreationContext::_new_kittest(Default::default());
-            cc.storage = Some(&store);
-            App::new(&cc)
-        };
+        let start = |saved: &Saved| start(false, &ron::to_string(saved).unwrap());
         let app = start(&Saved { muted: true, setup_done: true, ..Default::default() });
         assert!(app.saved.muted && app.shared.lock().unwrap().mute_sent && app.tray_shows == Look::Muted);
         let app = start(&Saved::default());
@@ -2149,7 +2224,8 @@ mod tests {
         // this, or the whole file fails and every setting goes back to defaults.
         let old = r#"(devices:(input:"Loop-back 1/2 (Audient iD24)",input_channel:None,output:"CABLE Input (VB-Audio Virtual Cable)",monitor:None,echo_ref:Some("Analogue 1/2 (Audient iD24)"),exclusive_output:true),params:(bypass:false,input_gain_db:16.0,denoise:true,denoise_strength:1.0,sing_protect:0.75,gate:false,gate_threshold_db:-66.0,vad_threshold:0.5,gate_hold_ms:400.0,gate_floor_db:-60.0,gate_attack_ms:3.0,gate_release_ms:60.0,gate_hysteresis_db:6.0,learn_match:3.9,agc:true,agc_target_db:-22.0,agc_max_gain_db:15.0,eq:true,bands:(Some((kind:LowCut,freq:170.0,gain_db:0.0,q:0.71,on:true)),None,None,Some((kind:Bell,freq:3200.0,gain_db:1.0,q:1.0,on:true)),None),deess:true,deess_threshold_db:-39.0,comp:true,comp_threshold_db:-30.0,comp_ratio:3.0,comp_attack_ms:5.0,comp_release_ms:120.0,comp_makeup_db:4.0,output_gain_db:4.0),profiles:(noises:[],keep:None),update_check_off:false,update_popup_off:false,auto_update:true,presets:[(name:"Talking",params:(bypass:false,input_gain_db:16.0,denoise:true,denoise_strength:1.0,sing_protect:0.3,gate:true,gate_threshold_db:-67.0,vad_threshold:0.5,gate_hold_ms:400.0,gate_floor_db:-12.0,gate_attack_ms:2.0,gate_release_ms:60.0,gate_hysteresis_db:6.0,learn_match:3.0,agc:true,agc_target_db:-14.0,agc_max_gain_db:15.0,eq:true,bands:(Some((kind:LowCut,freq:165.0,gain_db:0.0,q:0.71,on:true)),None,Some((kind:Bell,freq:300.0,gain_db:2.8,q:1.0,on:true)),Some((kind:HighShelf,freq:4271.0,gain_db:3.0,q:0.71,on:true)),None),deess:true,deess_threshold_db:-24.0,comp:true,comp_threshold_db:-21.0,comp_ratio:3.0,comp_attack_ms:5.0,comp_release_ms:120.0,comp_makeup_db:0.0,output_gain_db:6.0))],presets_seeded:true,nav_compact:false,smart:Some((bypass:false,input_gain_db:16.0,denoise:true,denoise_strength:0.85,sing_protect:0.3,gate:true,gate_threshold_db:-66.0,vad_threshold:0.5,gate_hold_ms:400.0,gate_floor_db:-60.0,gate_attack_ms:3.0,gate_release_ms:60.0,gate_hysteresis_db:6.0,learn_match:3.9,agc:false,agc_target_db:-18.7,agc_max_gain_db:15.0,eq:true,bands:(Some((kind:LowCut,freq:170.0,gain_db:0.0,q:0.707,on:true)),None,None,None,Some((kind:HighShelf,freq:8000.0,gain_db:-2.0,q:0.707,on:true))),deess:true,deess_threshold_db:-39.0,comp:true,comp_threshold_db:-30.0,comp_ratio:3.0,comp_attack_ms:5.0,comp_release_ms:120.0,comp_makeup_db:4.0,output_gain_db:4.0)),setup_done:true)"#;
         let s = parse_saved(Some(old)).unwrap();
-        assert!(!s.easy, "who has settings keeps the whole window");
+        let app = start(false, old);
+        assert!(!app.saved.easy && app.first_step().is_none(), "who has settings keeps the whole window");
         assert_eq!(s.devices.echo_ref.as_deref(), Some("Analogue 1/2 (Audient iD24)"));
         assert_eq!((s.params.input_gain_db, s.params.learn_match, s.params.agc_target_db), (16.0, 3.9, -22.0));
         assert_eq!((s.presets.len(), s.presets[0].params.gate_floor_db), (1, -12.0));

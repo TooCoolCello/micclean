@@ -989,12 +989,12 @@ impl App {
             self.dismissed.push(id);
         }
         if let Some(f) = fix.filter(|_| act) {
-            self.fix(ui.ctx(), f);
+            self.fix(f);
         }
     }
 
     /// Does what a problem's button says.
-    pub fn fix(&mut self, ctx: &egui::Context, fix: Fix) {
+    pub fn fix(&mut self, fix: Fix) {
         // Turned by this much, then measured again at the new level.
         let turn = |app: &mut Self, db: f32| {
             let g = &mut app.saved.params.output_gain_db;
@@ -1002,10 +1002,7 @@ impl App {
             app.shared.lock().unwrap().stats = Stats::default();
         };
         match fix {
-            Fix::Setup => {
-                self.set_easy(ctx, false); // Easy view has no Setup page
-                self.goto(Page::Setup);
-            }
+            Fix::Setup => self.goto(Page::Setup),
             Fix::Restart => self.restart(),
             Fix::BypassOff => self.saved.params.bypass = false,
             Fix::SoundSettings => os::sound_settings(),
@@ -1019,6 +1016,12 @@ impl App {
                         self.set_on(Node::Fx(i), true);
                     }
                 }
+            }
+            Fix::Cable => {
+                // Nothing picked, or it's gone: the cable takes its place, now or once it shows up.
+                self.saved.devices.output.clear();
+                self.pick_devices();
+                (self.saved.setup_done, self.listen_picked, self.cable_later) = (false, true, false);
             }
             Fix::Unmute => self.saved.muted = false,
             Fix::MonitorOff => self.saved.devices.monitor = None,
