@@ -15,6 +15,10 @@ pub const NAME: &str = if TEST_FEED.is_some() { "MicCleanTest" } else { "MicClea
 /// %APPDATA%\MicClean on Windows, ~/Library/Application Support/MicClean on a Mac: the log,
 /// backups and update notes. The settings live in its data folder.
 pub fn app_dir() -> PathBuf {
+    if cfg!(test) {
+        // Tests never touch the settings, backups or log of the copy on this PC.
+        return std::env::temp_dir().join("tacet-tests");
+    }
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
     #[cfg(not(windows))]
@@ -84,6 +88,13 @@ mod imp {
     /// Windows' classic Sound dialog, where Properties → Advanced sets a device's rate.
     pub fn sound_settings() {
         let _ = Command::new(crate::install::windows_exe(crate::install::CONTROL)).arg("mmsys.cpl").spawn();
+    }
+
+    /// How many pixels wide the tray draws its icons.
+    pub fn tray_px() -> u32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        // SAFETY: only reads a number.
+        unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32
     }
 
     /// "Start with Windows" = a value under the per-user Run key, written with reg.exe.
@@ -252,6 +263,11 @@ mod imp {
         let mut cmd = Command::new("/usr/bin/open");
         cmd.args(["-b", "com.apple.audio.AudioMIDISetup"]);
         run(cmd);
+    }
+
+    /// How many pixels wide the menu bar draws its icons: 18 points, on a Retina screen.
+    pub fn tray_px() -> u32 {
+        36
     }
 
     /// "Open at login" = a LaunchAgent that starts this copy hidden when you log in.

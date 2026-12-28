@@ -142,10 +142,10 @@ impl App {
         ui.scope_builder(at(124.0, 32.0).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let half = (width - 8.0) / 2.0;
-            let (text, glyph) = if self.mute_output { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
+            let (text, glyph) = if self.saved.muted { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
             let btn = ui::Btn::new(text).icon(glyph).min_width(half);
-            if if self.mute_output { btn.accent() } else { btn }.show(ui).clicked() {
-                self.mute_output = !self.mute_output;
+            if if self.saved.muted { btn.accent() } else { btn }.show(ui).clicked() {
+                self.saved.muted = !self.saved.muted;
             }
             let hear = self.saved.devices.monitor.is_some();
             if ui::Btn::new("Hear myself").icon(icon::HEADPHONE).on(hear).min_width(half).show(ui).clicked() {

@@ -22,7 +22,7 @@ impl App {
             let cards = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
             let left = room - FACTS_H - 2.0 * gap;
             let height = if left - cards >= 190.0 { left - cards } else { (left - 36.0).max(190.0) };
-            history(ui, &self.trace, height, Some(!self.mute_output));
+            history(ui, &self.trace, height, Some(!self.saved.muted));
             self.facts(ui);
             let used = rows(ui, |ui| {
                 self.smart_card(ui);
@@ -42,7 +42,7 @@ impl App {
         let problem = self.problem().map(|p| p.1);
         match live {
             Live::Problem => ("Nobody can hear you", problem.unwrap_or(line), Severity::Critical),
-            Live::Muted if !self.mute_output => ("Nobody can hear you", format!("{state}."), Severity::Warning),
+            Live::Muted if !self.saved.muted => ("Nobody can hear you", format!("{state}."), Severity::Warning),
             Live::Muted => ("Nobody can hear you", "Press Unmute below when you want to talk.".into(), Severity::Warning),
             Live::Bypassed => ("Nothing is cleaned right now", format!("{line}."), Severity::Warning),
             _ if heard && level == Severity::Warning => (title, advice.into(), level),
@@ -102,7 +102,7 @@ impl App {
         let p = ui::pal(ui);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), FACTS_H), Sense::hover());
         ui.painter().rect(rect, 4.0, p.card, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
-        let (color, color2) = if running && !self.mute_output { (p.text, p.text2) } else { (p.text3, p.text3) };
+        let (color, color2) = if running && !self.saved.muted { (p.text, p.text2) } else { (p.text3, p.text3) };
         let (width, pad) = (rect.width() / 4.0, if frame::Fit::of(ui).narrow { 13.0 } else { 20.0 });
         for (i, (what, value, note)) in facts.into_iter().enumerate() {
             let cell = Rect::from_min_size(rect.min + vec2(width * i as f32, 12.0), vec2(width, 60.0));

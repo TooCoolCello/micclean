@@ -40,6 +40,6 @@ impl App {
                 self.stop_playback();
             }
         });
-        history(ui, &self.trace, ui.available_height(), Some(!self.mute_output));
+        history(ui, &self.trace, ui.available_height(), Some(!self.saved.muted));
     }
 }

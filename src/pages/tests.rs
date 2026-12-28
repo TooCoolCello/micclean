@@ -145,7 +145,7 @@ fn the_headline_goes_by_the_level() {
     let mut s = shot(Page::Overview, [1320, 820]);
     let mut says = |voiced, out_peak, muted| {
         (s.app.stats.voiced, s.app.stats.out_peak, s.app.stats.raw_peak) = (voiced, out_peak, -18.0);
-        s.app.mute_output = muted;
+        s.app.saved.muted = muted;
         let m = s.app.meters.clone();
         s.app.headline(&m).0
     };
@@ -291,7 +291,7 @@ fn the_trays_buttons_work() {
     let (open, quit) = (s.find("Open Tacet").unwrap(), s.find("Quit").unwrap());
     assert!(quit.top() - open.top() > 28.0, "Quit lies over Open Tacet");
     click(&mut s, "Mute");
-    assert!(s.app.mute_output && s.find("Unmute").is_some());
+    assert!(s.app.saved.muted && s.find("Unmute").is_some());
     click(&mut s, "Hear myself");
     assert!(s.app.saved.devices.monitor.is_none());
     let y = s.find("Loudness").unwrap().center().y;

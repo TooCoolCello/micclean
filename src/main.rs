@@ -23,10 +23,11 @@ mod shot;
 mod ui;
 mod update;
 
+use appicon::Look;
 use audio::{Devices, Engine, Shared, Stats};
 use dsp::{Band, BandKind, Denoiser, Fx, FxKind, FxMeter, Kind, Listen, Meters, NoiseProfile, Params, Profiles, SPEC_BINS, SPEC_LO, SPEC_SPAN};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Stroke, ViewportCommand};
-use frame::Page;
+use frame::{Live, Page};
 use pages::tray;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -126,7 +127,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([720.0, 520.0])
             .with_decorations(false)
             .with_title(app_title)
-            .with_icon(Arc::new(egui::IconData { rgba: icon_rgba(true), width: ICON, height: ICON }))
+            // None of eframe's: ui::setup_window takes the exe's, a Mac the app's.
+            .with_icon(Arc::new(egui::IconData::default()))
             .with_visible(!hidden),
         ..Default::default()
     };
@@ -185,6 +187,8 @@ struct Saved {
     last_preset: String,
     /// The menu button folded the list to its icons.
     list_folded: bool,
+    /// You pressed Mute. It outlives a restart: an update must not put you back on air.
+    muted: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -653,13 +657,13 @@ struct App {
     record_progress: Option<f32>,
     playback: Option<(cpal::Stream, Instant)>,
     tray: Option<TrayIcon>,
-    /// The tray's icon with its dot off and on.
-    tray_icons: [Option<tray_icon::Icon>; 2],
-    /// When the dot may change again.
+    /// The tray's logo per Look.
+    tray_icons: [Option<tray_icon::Icon>; 3],
+    /// When it may change again.
     next_dot: Instant,
     tray_events: Receiver<TrayIconEvent>,
     menu_events: Receiver<MenuEvent>,
-    tray_open: bool,
+    tray_shows: Look,
     show_id: MenuId,
     quit_id: MenuId,
     quitting: bool,
@@ -711,8 +715,8 @@ struct App {
     find: search::Find,
     /// Bypass is held down.
     bypass_hold: bool,
-    /// Mute output toggle.
-    mute_output: bool,
+    /// `saved.muted` as last written to disk.
+    muted_kept: bool,
     /// Smoothed levels for the live bar's meters (dBFS).
     meter_in_smooth: f32,
     meter_out_smooth: f32,
@@ -787,6 +791,7 @@ impl App {
         let shared = Shared {
             params: saved.params.clone(),
             profiles: saved.profiles.clone(),
+            mute_sent: saved.muted, // from the first sample on
             gate_moved: relay(Duration::from_millis(250), wake),
             ..Default::default()
         };
@@ -810,10 +815,14 @@ impl App {
             let _ = tx.send(e);
             wake();
         }));
-        let tray_icons = [false, true].map(|on| tray_icon::Icon::from_rgba(icon_rgba(on), ICON, ICON).ok());
+        let tray_icons = [Look::Live, Look::Quiet, Look::Muted].map(|look| {
+            let n = os::tray_px();
+            tray_icon::Icon::from_rgba(appicon::rgba(look, n), n, n).ok()
+        });
+        let tray_shows = if saved.muted { Look::Muted } else { Look::Quiet };
         // No tray (e.g. no shell running) just means closing the window quits.
-        let mut tray = TrayIconBuilder::new().with_tooltip(APP_NAME).with_menu(Box::new(menu)).with_menu_on_left_click(false);
-        if let Some(icon) = &tray_icons[0] {
+        let mut tray = TrayIconBuilder::new().with_tooltip(tray_tip(tray_shows)).with_menu(Box::new(menu)).with_menu_on_left_click(false);
+        if let Some(icon) = &tray_icons[tray_shows as usize] {
             tray = tray.with_icon(icon.clone());
         }
         // Tests make no tray icon.
@@ -828,6 +837,7 @@ impl App {
         let now = Instant::now();
         let updater = update::Updater::new();
         let installed = updater.installed();
+        let muted_kept = saved.muted;
         let mut app = Self {
             saved,
             scope: shared.scope.clone(),
@@ -858,7 +868,7 @@ impl App {
             next_dot: now,
             tray_events,
             menu_events,
-            tray_open: false,
+            tray_shows,
             show_id: show.id().clone(),
             quit_id: quit.id().clone(),
             quitting: false,
@@ -891,7 +901,7 @@ impl App {
             preset_edit: None,
             find: Default::default(),
             bypass_hold: false,
-            mute_output: false,
+            muted_kept,
             meter_in_smooth: -60.0,
             meter_out_smooth: -60.0,
             typing: false,
@@ -1096,6 +1106,18 @@ impl App {
         }
     }
 
+    /// The tray's logo says what the window says: only mint while others can hear you.
+    fn tray_look(&self) -> Look {
+        let m = self.live_meters();
+        match self.live(&m).0 {
+            Live::Muted => Look::Muted,
+            Live::Bypassed => Look::Live,
+            // `gate_shut` waits for the gate's release, and nothing wakes the app at its end.
+            Live::On if m.gate_open || !self.saved.params.gate => Look::Live,
+            _ => Look::Quiet,
+        }
+    }
+
     /// Why nothing goes out although nobody pressed Mute.
     pub fn held_back(&self) -> Option<&'static str> {
         if self.calib.is_some() {
@@ -1136,7 +1158,7 @@ impl App {
         sh.viz = self.viz || self.calib.is_some();
         sh.listen = if self.viz { self.listen_shown } else { Listen::Off };
         sh.watch = self.fx_shown;
-        sh.mute_sent = self.mute_output || self.held_back().is_some();
+        sh.mute_sent = self.saved.muted || self.held_back().is_some();
         self.latency_us = (sh.latency.capture_us.load(Ordering::Relaxed), sh.latency.output_us.load(Ordering::Relaxed));
         // Dropped here, on the GUI thread: the audio thread never frees anything.
         (sh.old_profiles, sh.discarded, sh.old_plugins) = (None, None, None);
@@ -1508,6 +1530,7 @@ impl App {
             return;
         }
         loaded.devices = self.saved.devices.clone();
+        loaded.muted = self.saved.muted;
         loaded.setup_done = true;
         self.saved = loaded;
         (self.smart_report, self.smart_undo, self.reset_undo, self.preset_edit) = (Vec::new(), None, None, None);
@@ -1524,6 +1547,7 @@ impl eframe::App for App {
         self.plugin_tick();
         self.rendered_tick();
         self.sync(fall);
+        let look = self.tray_look();
         self.viz = false; // set again by ui() if the window still draws
         self.watchdog();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -1662,12 +1686,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
-        // Tray dot: green while the gate lets you through to Discord. At most five changes a
-        // second: each one is a call into Explorer.
-        let dot_late = self.tray.is_some() && self.meters.gate_open != self.tray_open;
-        if let Some(tray) = self.tray.as_ref().filter(|_| dot_late && now >= self.next_dot) {
-            (self.tray_open, self.next_dot) = (self.meters.gate_open, now + Duration::from_millis(200));
-            let _ = tray.set_icon(self.tray_icons[self.tray_open as usize].clone());
+        // At most five changes of the tray's logo a second: each one is a call into Explorer.
+        if let Some(tray) = self.tray.as_ref().filter(|_| look != self.tray_shows && now >= self.next_dot) {
+            let _ = tray.set_icon(self.tray_icons[look as usize].clone());
+            if tray_tip(look) != tray_tip(self.tray_shows) {
+                let _ = tray.set_tooltip(Some(tray_tip(look)));
+            }
+            (self.tray_shows, self.next_dot) = (look, now + Duration::from_millis(200));
         }
         if self.playback.as_ref().is_some_and(|(_, end)| Instant::now() >= *end) {
             self.stop_playback();
@@ -1675,14 +1700,15 @@ impl eframe::App for App {
         let unseen = self.hidden || minimized;
         if unseen {
             self.plugins.hide_all_docked_except(None);
-            // eframe saves every 30 s, but only when it draws.
-            if now >= self.next_save
-                && let Some(storage) = frame.storage_mut()
-            {
-                self.next_save = now + Duration::from_secs(30);
-                self.save(storage);
-                storage.flush();
-            }
+        }
+        // eframe saves every 30 s, but only when it draws. Mute is kept at once: after a crash
+        // you're still muted.
+        if (unseen && now >= self.next_save || self.saved.muted != self.muted_kept)
+            && let Some(storage) = frame.storage_mut()
+        {
+            self.next_save = now + Duration::from_secs(30);
+            self.save(storage);
+            storage.flush();
         }
         // Something on screen or under way: 30 a second (eframe makes that 10 with no window up).
         // Otherwise a housekeeping pass a second, and the watchdog's on time; the tray, audio
@@ -1697,7 +1723,7 @@ impl eframe::App for App {
             || self.rendering.is_some()
             || self.search.is_some()
             || self.plugins.settling()
-            || self.meters.gate_open != self.tray_open && self.tray.is_some();
+            || look != self.tray_shows && self.tray.is_some();
         ctx.request_repaint_after(match self.next_check.saturating_duration_since(now) {
             _ if live => Duration::from_millis(33),
             check if !check.is_zero() => check.min(Duration::from_secs(1)),
@@ -1765,6 +1791,7 @@ impl eframe::App for App {
             .collect();
         self.saved.plugins.retain(|e| used.contains(&e.key));
         eframe::set_value(storage, eframe::APP_KEY, &self.saved);
+        self.muted_kept = self.saved.muted;
         // eframe saves every 30 s; the safe copy is only rewritten when something changed.
         if let Ok(text) = ron::to_string(&self.saved)
             && text != self.kept
@@ -1788,10 +1815,12 @@ fn standard_plugin_folders() -> Vec<(std::path::PathBuf, &'static str)> {
     plugins::default_dirs().into_iter().map(|(d, f)| (d, f.name())).collect()
 }
 
-const ICON: u32 = appicon::SIZE;
-
-fn icon_rgba(open: bool) -> Vec<u8> {
-    appicon::rgba(open, ICON)
+/// What the tray's logo says when pointed at.
+fn tray_tip(look: Look) -> &'static str {
+    match look {
+        Look::Muted => "Tacet: muted, nobody hears you",
+        _ => APP_NAME,
+    }
 }
 
 #[cfg(test)]
@@ -1888,6 +1917,29 @@ mod tests {
         eframe::set_value(&mut store, eframe::APP_KEY, &edited);
         assert!(!store.0.contains("low_cut_hz"));
         assert_eq!(load(&store).params.bands(), edited.params.bands());
+    }
+
+    /// An update restarts the app by itself: whoever pressed Mute before is still muted, from the
+    /// first sample, and the tray says so.
+    #[test]
+    fn mute_outlives_a_restart() {
+        let start = |saved: &Saved| {
+            let store = Mem(ron::to_string(saved).unwrap());
+            let mut cc = eframe::CreationContext::_new_kittest(Default::default());
+            cc.storage = Some(&store);
+            App::new(&cc)
+        };
+        let app = start(&Saved { muted: true, setup_done: true, ..Default::default() });
+        assert!(app.saved.muted && app.shared.lock().unwrap().mute_sent && app.tray_shows == Look::Muted);
+        let app = start(&Saved::default());
+        assert!(!app.saved.muted && !app.shared.lock().unwrap().mute_sent && app.tray_shows == Look::Quiet);
+        // Someone's settings file, or a backup, neither mutes you nor puts you on air.
+        let path = std::env::temp_dir().join("tacet-mute-test.ron");
+        let file = std::collections::HashMap::from([(eframe::APP_KEY, ron::to_string(&Saved::default()).unwrap())]);
+        std::fs::write(&path, ron::to_string(&file).unwrap()).unwrap();
+        let mut app = start(&Saved { muted: true, ..Default::default() });
+        app.load_settings_file(&path);
+        assert!(app.saved.muted && app.saved.setup_done);
     }
 
     #[test]

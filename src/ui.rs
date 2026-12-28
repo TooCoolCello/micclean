@@ -7,6 +7,7 @@ use eframe::egui::{
     Theme, Ui, Vec2, WidgetInfo,
 };
 use eframe::egui::epaint::text::{FontTweak, VariationCoords};
+use crate::appicon;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -559,20 +560,23 @@ pub fn reading(ui: &mut Ui, width: f32, text: impl Into<String>) -> Response {
     resp
 }
 
-/// Logo A: the rest-bar-on-a-staff mark in a rounded accent square, size px wide.
+/// The Tacet logo, `size` points wide: mint whatever the accent colour is.
 pub fn draw_logo(ui: &mut Ui, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = pal(ui);
-    let painter = ui.painter();
-    let s = size / 32.0;
-    // Small, the sign takes more of the square, or it blurs away.
-    let big = if size < 20.0 { 1.25 } else { 1.0 };
-    let pt = |x: f32, y: f32| rect.center() + Vec2::new(x - 16.0, y - 17.0) * s * big;
-    painter.rect_filled(rect, 8.0 * s, p.accent);
-    painter.rect_filled(Rect::from_min_max(pt(9.5, 15.0), pt(22.5, 19.0)), 0.0, p.on_accent);
-    let st = Stroke::new((1.7 * s).max(1.0), p.on_accent);
-    painter.line_segment([pt(9.5, 12.2), pt(9.5, 21.8)], st);
-    painter.line_segment([pt(22.5, 12.2), pt(22.5, 21.8)], st);
+    let ppp = ui.pixels_per_point();
+    let n = (size * ppp).round() as usize;
+    let id = egui::Id::unique(("logo", n));
+    let logo = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let px = appicon::rgba(appicon::Look::Live, n as u32);
+        let image = egui::ColorImage::from_rgba_unmultiplied([n, n], &px);
+        let logo = ui.ctx().load_texture("logo", image, egui::TextureOptions::NEAREST);
+        ui.data_mut(|d| d.insert_temp(id, logo.clone()));
+        logo
+    });
+    // On whole pixels, or its staff blurs.
+    let min = Pos2::new((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp);
+    let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    ui.painter().image(logo.id(), Rect::from_min_size(min, Vec2::splat(n as f32 / ppp)), whole, Color32::WHITE);
     resp
 }
 
@@ -1951,12 +1955,17 @@ pub fn meter(ui: &Ui, rect: Rect, db: f32, zone: Option<(f32, f32)>) {
     }
 }
 
-/// Applies Win11 dark/light caption attribute and rounded corners.
+/// Applies Win11 dark/light caption attribute and rounded corners, and the exe's icon in the size
+/// Windows asks for (eframe would scale one drawing).
 #[cfg(windows)]
 pub fn setup_window(hwnd: isize, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
     };
     let bar = Palette::of(dark).mica;
     let dark_i = dark as i32;
@@ -1982,6 +1991,11 @@ pub fn setup_window(hwnd: isize, dark: bool) {
             (&round as *const i32).cast(),
             4,
         );
+        for (kind, n) in [(ICON_BIG, GetSystemMetrics(SM_CXICON)), (ICON_SMALL, GetSystemMetrics(SM_CXSMICON))] {
+            // Resource 1 is build.rs's .ico; shared icons are never freed.
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, IMAGE_ICON, n, n, LR_SHARED);
+            SendMessageW(hwnd as _, WM_SETICON, kind as usize, icon as isize);
+        }
     }
 }
 

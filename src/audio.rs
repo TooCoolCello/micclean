@@ -413,10 +413,12 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     // ponytail: dev-only (keep-clips), allocated on this thread when a recording starts.
     let taps_ok = crate::clips::keep() && rate == SR as u32 && echo.as_ref().is_some_and(|e| e.1 == SR as u32);
     let mut taps = None::<(Vec<f32>, Vec<f32>)>;
-    let (mut mute_monitor, mut mute_sent) = (false, false);
     let channel = dev.input_channel.map(usize::from);
     let (mut looks, mut mic_peak, mut gate_open) = (0, 0.0f32, false);
-    let gate_moved = shared.lock().map_err(es)?.gate_moved.clone();
+    let (gate_moved, mut mute_monitor, mut mute_sent) = {
+        let sh = shared.lock().map_err(es)?;
+        (sh.gate_moved.clone(), sh.mute_monitor, sh.mute_sent)
+    };
     let sh = shared.clone();
     let mic_peaks = peaks.clone();
     let stop = Arc::new(AtomicBool::new(false));

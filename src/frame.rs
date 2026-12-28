@@ -229,7 +229,7 @@ impl App {
             (Live::Problem, "Problem", "Nothing is going out".into())
         } else if self.saved.devices.output.is_empty() {
             (Live::Problem, "No output yet", "Pick where your voice goes".into())
-        } else if self.mute_output {
+        } else if self.saved.muted {
             (Live::Muted, "Muted by you", "Nothing is going out".into())
         } else if let Some(why) = self.held_back() {
             (Live::Muted, why, "Others hear silence".into())
@@ -244,7 +244,7 @@ impl App {
 
     /// The level going out, nothing while muted.
     pub fn out_db(&self, m: &Meters) -> f32 {
-        if self.mute_output || self.held_back().is_some() { -60.0 } else { m.out_db.clamp(-60.0, 0.0) }
+        if self.saved.muted || self.held_back().is_some() { -60.0 } else { m.out_db.clamp(-60.0, 0.0) }
     }
 
     pub fn gate_shut(&self, m: &Meters) -> bool {
@@ -907,10 +907,10 @@ impl App {
                 self.bypass_button(ui, fit);
                 self.hear_button(ui, fit);
             }
-            let (text, glyph) = if self.mute_output { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
+            let (text, glyph) = if self.saved.muted { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
             let btn = Btn::new(text).icon(glyph).min_width(104.0).left();
-            if if self.mute_output { btn.accent() } else { btn }.show(ui).clicked() {
-                self.mute_output = !self.mute_output;
+            if if self.saved.muted { btn.accent() } else { btn }.show(ui).clicked() {
+                self.saved.muted = !self.saved.muted;
             }
         });
     }
@@ -1474,13 +1474,25 @@ mod tests {
         let mut s = shot(Params { gate: false, ..Params::default() }, false, [1320, 820]);
         let state = |s: &crate::shot::Shot| s.app.live(&s.app.meters);
         assert_eq!(state(&s).0, Live::On);
+        // The tray says the same: mint only while something goes out, never while muted.
+        let tray = |s: &mut crate::shot::Shot| {
+            [true, false].map(|open| {
+                s.app.meters.gate_open = open;
+                s.app.tray_look()
+            })
+        };
+        assert_eq!(tray(&mut s), [Look::Live, Look::Live]);
+        s.app.saved.params.gate = true;
+        assert_eq!(tray(&mut s), [Look::Live, Look::Quiet]);
+        s.app.saved.params.gate = false;
         s.app.saved.params.bypass = true;
         assert_eq!(state(&s).0, Live::Bypassed);
         (s.app.viz, s.app.listen_shown) = (true, Listen::Denoise);
         assert_eq!((state(&s).0, state(&s).1), (Live::Muted, "Muted while you listen"));
         assert_eq!(s.app.out_db(&Meters { out_db: -10.0, ..Default::default() }), -60.0);
-        s.app.mute_output = true;
+        s.app.saved.muted = true;
         assert_eq!((state(&s).0, state(&s).1), (Live::Muted, "Muted by you"));
+        assert_eq!(tray(&mut s), [Look::Muted, Look::Muted]);
         s.app.saved.devices.output.clear();
         assert_eq!(state(&s).0, Live::Problem);
     }

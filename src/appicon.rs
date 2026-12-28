@@ -1,115 +1,131 @@
-//! The app icon: a white mic on a disc, green while the gate is open and grey when closed.
-//! Drawn in code at any size, for the window, the tray and the .ico embedded in the exe.
+//! The Tacet logo: a long rest on a staff, in a rounded square of mint. One drawing for the title
+//! bar, the tray, the exe's .ico, the Mac's .icns and the README, in whole pixels at every size.
 
-pub const SIZE: u32 = 32;
-const SUPER: u32 = 4;
+/// The signature mint. The accent colour picked in Settings doesn't change it.
+const MINT: [f32; 3] = [126.0, 220.0, 176.0];
+const INK: [f32; 3] = [12.0, 20.0, 16.0];
+const DARK: [f32; 3] = [31.0, 44.0, 40.0];
+const AMBER: [f32; 3] = [255.0, 200.0, 90.0];
 
-/// RGBA pixels, n x n. Drawn on a 32-unit grid and supersampled so every size has smooth edges.
-pub fn rgba(open: bool, n: u32) -> Vec<u8> {
-    let bg = if open { [70.0, 190.0, 110.0] } else { [120.0, 120.0, 130.0] };
-    let mut px = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let (mut disc, mut white) = (0u32, 0u32);
-            for sy in 0..SUPER {
-                for sx in 0..SUPER {
-                    let u = (x as f32 + (sx as f32 + 0.5) / SUPER as f32) * 32.0 / n as f32 - 16.0;
-                    let v = (y as f32 + (sy as f32 + 0.5) / SUPER as f32) * 32.0 / n as f32;
-                    let ring = u.hypot(v - 16.0);
-                    if ring > 15.5 {
-                        continue;
-                    }
-                    disc += 1;
-                    let capsule = u.hypot(v - v.clamp(11.0, 16.0)) < 4.5;
-                    let holder = v >= 16.0 && (6.2..=8.0).contains(&ring);
-                    let stem = u.abs() < 1.2 && (22.0..24.5).contains(&v);
-                    let base = u.abs() < 5.5 && (24.0..25.8).contains(&v);
-                    white += (capsule || holder || stem || base) as u32;
-                }
-            }
-            let t = if disc == 0 { 0.0 } else { white as f32 / disc as f32 };
-            let c = |b: f32| (b + (255.0 - b) * t).round() as u8;
-            px.extend_from_slice(&[c(bg[0]), c(bg[1]), c(bg[2]), (disc * 255 / (SUPER * SUPER)) as u8]);
-        }
-    }
-    px
+/// What the logo says in the tray. Everywhere else it is Live.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Look {
+    /// Others can hear you.
+    Live,
+    /// Mint on dark: nothing is going out right now.
+    Quiet,
+    /// Struck through, on amber: muted.
+    Muted,
 }
 
-#[cfg(test)]
-const ICO_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 128];
+const SUPER: i32 = 4;
 
-/// A .ico with one uncompressed 32-bit image per size (no PNG encoder needed below 256 px).
-#[cfg(test)]
-fn ico(sizes: &[u32]) -> Vec<u8> {
-    let mut head = vec![0, 0, 1, 0];
-    head.extend((sizes.len() as u16).to_le_bytes());
-    let mut offset = 6 + 16 * sizes.len() as u32;
-    let mut images = Vec::new();
-    for &n in sizes {
-        let mut img = Vec::new();
-        img.extend(40u32.to_le_bytes()); // BITMAPINFOHEADER
-        img.extend(n.to_le_bytes());
-        img.extend((2 * n).to_le_bytes()); // height counts the AND mask too
-        img.extend(1u16.to_le_bytes());
-        img.extend(32u16.to_le_bytes());
-        img.extend([0u8; 24]); // no compression, size, resolution or palette
-        for row in rgba(true, n).chunks(n as usize * 4).rev() {
-            for p in row.chunks(4) {
-                img.extend([p[2], p[1], p[0], p[3]]); // BGRA, bottom row first
+/// RGBA pixels, n x n. Sizes are on a grid of 32, rounded to whole pixels, so that the staff is
+/// still five clear lines at 16 px. Only the corners and the strike are smoothed.
+pub fn rgba(look: Look, n: u32) -> Vec<u8> {
+    let (tile, sign, faint) = match look {
+        Look::Live => (MINT, INK, 0.42),
+        Look::Quiet => (DARK, MINT, 0.5),
+        Look::Muted => (AMBER, INK, 0.42),
+    };
+    let staff: [f32; 3] = std::array::from_fn(|c| tile[c] + (sign[c] - tile[c]) * faint);
+    let size = n as f32;
+    let n = n as i32;
+    let px = |units: f32, least: i32| ((size * units / 32.0).round() as i32).max(least);
+    let (pitch, line) = (px(4.5, 2), px(0.75, 1));
+    let top = (n - 4 * pitch - line + 1) / 2;
+    // The rest lies on the middle line, its posts reach from the second to the fourth.
+    let mut bar = px(4.0, line + 2);
+    bar += (bar - line) % 2;
+    let bar_top = top + 2 * pitch - (bar - line) / 2;
+    let (left, post, margin) = (px(8.0, 1), px(2.0, 1), px(3.5, 2));
+    let radius = size / 4.0;
+    let strike = (size * 2.4 / 32.0).max(1.3);
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            // From the nearer side.
+            let side = x.min(n - 1 - x);
+            let on_bar = side >= left && (bar_top..bar_top + bar).contains(&y);
+            let on_post = (left..left + post).contains(&side) && (top + pitch..top + 3 * pitch + line).contains(&y);
+            let on_line = side >= margin && (0..5).any(|i| (0..line).contains(&(y - top - i * pitch)));
+            let here = if on_bar || on_post { sign } else if on_line { staff } else { tile };
+            let (mut sum, mut inside) = ([0.0; 3], 0);
+            for sub in 0..SUPER * SUPER {
+                let at = |p: i32, s: i32| p as f32 + (s as f32 + 0.5) / SUPER as f32;
+                let (u, v) = (at(x, sub % SUPER), at(y, sub / SUPER));
+                let past = |p: f32| (radius - p.min(size - p)).max(0.0);
+                if past(u).hypot(past(v)) > radius {
+                    continue;
+                }
+                inside += 1;
+                // How far off the strike's middle, and along it.
+                let (off, along) = ((u + v - size).abs() * 0.707, (u - v).abs() * 0.707);
+                let c = if look != Look::Muted || along > size * 0.467 || off > strike * 1.3 {
+                    here
+                } else if off > strike / 2.0 {
+                    tile
+                } else {
+                    sign
+                };
+                sum = std::array::from_fn(|k| sum[k] + c[k]);
             }
+            out.extend(sum.map(|s| (s / inside.max(1) as f32).round() as u8));
+            out.push((inside * 255 / (SUPER * SUPER)) as u8);
         }
-        img.resize(img.len() + (n.div_ceil(32) * 4 * n) as usize, 0); // AND mask: alpha does the work
-        head.extend([n as u8, n as u8, 0, 0]);
-        head.extend(1u16.to_le_bytes());
-        head.extend(32u16.to_le_bytes());
-        head.extend((img.len() as u32).to_le_bytes());
-        head.extend(offset.to_le_bytes());
-        offset += img.len() as u32;
-        images.push(img);
     }
-    head.extend(images.concat());
-    head
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn mic_is_white_on_a_coloured_disc() {
-        let px = rgba(true, 32);
-        let at = |x: usize, y: usize| &px[(y * 32 + x) * 4..][..4];
-        assert_eq!(at(0, 0)[3], 0, "corner should be transparent");
-        assert_eq!(at(4, 16), &[70, 190, 110, 255], "disc colour");
-        assert_eq!(at(16, 12), &[255, 255, 255, 255], "mic capsule");
+    /// Exact sizes for the title bar, the taskbar, the tray and Explorer at 100 to 200%.
+    const ICO_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+
+    fn png(n: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, n, n);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().unwrap().write_image_data(rgba).unwrap();
+        out
     }
 
-    /// build.rs embeds assets/micclean.ico. WRITE_ICO=1 cargo test embedded_ico regenerates it.
-    #[test]
-    fn embedded_ico_is_current() {
-        let want = ico(&ICO_SIZES);
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/micclean.ico");
-        if std::env::var_os("WRITE_ICO").is_some() {
-            std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/assets")).unwrap();
-            std::fs::write(path, &want).unwrap();
+    /// A .ico with one PNG per size.
+    fn ico() -> Vec<u8> {
+        let mut head = vec![0, 0, 1, 0];
+        head.extend((ICO_SIZES.len() as u16).to_le_bytes());
+        let mut offset = 6 + 16 * ICO_SIZES.len() as u32;
+        let mut images = Vec::new();
+        for n in ICO_SIZES {
+            let img = png(n, &rgba(Look::Live, n));
+            head.extend([n as u8, n as u8, 0, 0]); // 256 is written as 0
+            head.extend(1u16.to_le_bytes());
+            head.extend(32u16.to_le_bytes());
+            head.extend((img.len() as u32).to_le_bytes());
+            head.extend(offset.to_le_bytes());
+            offset += img.len() as u32;
+            images.extend(img);
         }
-        assert!(std::fs::read(path).is_ok_and(|have| have == want), "run with WRITE_ICO=1 to regenerate {path}");
+        head.extend(images);
+        head
     }
 
-    /// The Mac app icon: an .icns of PNGs, (type, size) per entry, 16 to 512 pt at 1x and 2x.
+    /// The Mac app icon: an .icns of PNGs, (type, size) per entry, 16 to 512 pt at 1x and 2x,
+    /// with the empty border Mac icons have.
     fn icns() -> Vec<u8> {
-        let png = |n: u32| {
-            let mut out = Vec::new();
-            let mut e = png::Encoder::new(&mut out, n, n);
-            e.set_color(png::ColorType::Rgba);
-            e.set_depth(png::BitDepth::Eight);
-            e.write_header().unwrap().write_image_data(&rgba(true, n)).unwrap();
-            out
-        };
         let sizes = [(b"icp4", 16), (b"ic11", 32), (b"icp5", 32), (b"ic12", 64), (b"ic07", 128), (b"ic13", 256), (b"ic08", 256), (b"ic14", 512), (b"ic09", 512), (b"ic10", 1024)];
         let mut body = Vec::new();
         for (kind, n) in sizes {
-            let data = png(n);
+            let edge = (n as f32 * 0.1).round() as usize;
+            let tile = n as usize - 2 * edge;
+            let mut all = vec![0; (n * n * 4) as usize];
+            for (y, row) in rgba(Look::Live, tile as u32).chunks(tile * 4).enumerate() {
+                all[((y + edge) * n as usize + edge) * 4..][..tile * 4].copy_from_slice(row);
+            }
+            let data = png(n, &all);
             body.extend(kind);
             body.extend((data.len() as u32 + 8).to_be_bytes());
             body.extend(data);
@@ -120,30 +136,46 @@ mod tests {
         out
     }
 
-    /// build-mac.sh puts assets/micclean.icns in the app. WRITE_ICNS=1 cargo test embedded_icns
-    /// regenerates it.
+    /// Every PNG in a file, decoded: the encoder's bytes change with the features other crates turn
+    /// on in its compressor, the picture doesn't.
+    fn pictures(file: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let starts = file.windows(8).enumerate().filter(|(_, w)| w == b"\x89PNG\r\n\x1a\n");
+        starts
+            .map(|(i, _)| {
+                let mut reader = png::Decoder::new(std::io::Cursor::new(&file[i..])).read_info().unwrap();
+                let mut px = vec![0; reader.output_buffer_size().unwrap()];
+                let n = reader.next_frame(&mut px).unwrap().width;
+                (n, px)
+            })
+            .collect()
+    }
+
     #[test]
-    fn embedded_icns_is_current() {
-        let want = icns();
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/micclean.icns");
-        if std::env::var_os("WRITE_ICNS").is_some() {
-            std::fs::write(path, &want).unwrap();
+    fn the_logo_has_its_staff_at_every_size() {
+        for n in [16, 20, 24, 32, 36, 40, 48, 64, 128, 256] {
+            let px = rgba(Look::Live, n);
+            let at = |x: u32, y: u32| &px[((y * n + x) * 4) as usize..][..4];
+            assert_eq!(at(0, 0)[3], 0, "{n}: the corner is see-through");
+            assert_eq!(at(n / 2, 1), [126, 220, 176, 255], "{n}: mint");
+            assert_eq!(at(n / 2, n / 2)[..3], [12, 20, 16], "{n}: the rest");
+            // Beside the rest: five lines with mint between them.
+            let x = n * 3 / 16;
+            let lines = (1..n).filter(|&y| at(x, y)[1] < 200 && at(x, y)[3] == 255 && at(x, y - 1)[1] > 200).count();
+            assert_eq!(lines, 5, "{n}");
         }
-        // Compared as entries of decoded pixels: the PNG encoder's bytes change with the
-        // features other crates turn on in its compressor, the picture doesn't.
-        let pixels = |icns: &[u8]| {
-            let mut out = Vec::new();
-            let mut i = 8;
-            while i + 8 <= icns.len() {
-                let n = u32::from_be_bytes(icns[i + 4..i + 8].try_into().unwrap()) as usize;
-                let mut reader = png::Decoder::new(std::io::Cursor::new(&icns[i + 8..i + n])).read_info().unwrap();
-                let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-                reader.next_frame(&mut buf).unwrap();
-                out.push((icns[i..i + 4].to_vec(), buf));
-                i += n;
+    }
+
+    /// build.rs, build-mac.sh and the README use these. WRITE_ICONS=1 cargo test the_icon_files
+    /// draws them again.
+    #[test]
+    fn the_icon_files_are_current() {
+        let logo = png(256, &rgba(Look::Live, 256));
+        for (name, want) in [("micclean.ico", ico()), ("micclean.icns", icns()), ("logo.png", logo)] {
+            let path = format!("{}/assets/{name}", env!("CARGO_MANIFEST_DIR"));
+            if std::env::var_os("WRITE_ICONS").is_some() {
+                std::fs::write(&path, &want).unwrap();
             }
-            out
-        };
-        assert!(std::fs::read(path).is_ok_and(|have| pixels(&have) == pixels(&want)), "run with WRITE_ICNS=1 to regenerate {path}");
+            assert!(std::fs::read(&path).is_ok_and(|have| pictures(&have) == pictures(&want)), "run with WRITE_ICONS=1 to draw {path} again");
+        }
     }
 }

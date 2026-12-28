@@ -17,7 +17,7 @@ impl App {
             let eqs: Vec<_> = rack.filter_map(|s| if let Fx::Eq(t) = &s.fx { Some(t) } else { None }).collect();
             let keys = [(ui::Mark::Fill, p.accent, "Going out"), (ui::Mark::Line, p.text2, "From your mic"), (ui::Mark::Line, p.warn, "EQ")];
             ui::legend(ui, if eqs.is_empty() { &keys[..2] } else { &keys });
-            spectrum(ui, m, !self.mute_output, &eqs, height);
+            spectrum(ui, m, !self.saved.muted, &eqs, height);
         });
         let used = frame::scroll(ui, |ui| {
             ui::columns(ui, &["Levels", "Gate"], 280.0, |ui, i| match i {
