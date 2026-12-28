@@ -4,6 +4,7 @@
 use crate::*;
 use egui::{Align2, FontId, Sense, vec2};
 
+mod easy;
 mod echo;
 mod learn;
 mod mic;
@@ -272,7 +273,7 @@ fn refresh_button(ui: &mut egui::Ui) -> bool {
 }
 
 /// A drop-down with the devices there are.
-pub fn device_combo(ui: &mut egui::Ui, name: &str, picked: &mut String, devices: &[String], width: f32) {
+pub fn device_combo(ui: &mut egui::Ui, name: &str, picked: &mut String, devices: &[String], width: f32) -> egui::Response {
     let shown = if picked.is_empty() { "Pick one" } else { picked.as_str() }.to_string();
     ui::combo(ui, name, &shown, width, |ui| {
         for d in devices {
@@ -280,7 +281,7 @@ pub fn device_combo(ui: &mut egui::Ui, name: &str, picked: &mut String, devices:
                 picked.clone_from(d);
             }
         }
-    });
+    })
 }
 
 /// The same for something that can be off, with a name to show for each device.

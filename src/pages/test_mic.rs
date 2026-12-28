@@ -28,7 +28,7 @@ impl App {
                 }
             });
             if record {
-                self.shared.lock().unwrap().record = Some(vec![0.0; clips::record_secs(RECORD_SECS) * dsp::SR as usize]);
+                self.start_recording();
             }
             if original {
                 self.play(false);
@@ -41,5 +41,9 @@ impl App {
             }
         });
         history(ui, &self.trace, ui.available_height(), Some(!self.saved.muted));
+    }
+
+    pub(super) fn start_recording(&mut self) {
+        self.shared.lock().unwrap().record = Some(vec![0.0; clips::record_secs(RECORD_SECS) * dsp::SR as usize]);
     }
 }

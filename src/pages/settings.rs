@@ -58,6 +58,12 @@ impl App {
         ui::setting(ui, icon::ACCENT, "Accent color", "For what's picked, what's on, and what goes out", |ui| {
             ui::choice(ui, &mut self.saved.accent, &accents);
         });
+        ui::setting(ui, icon::POP_OUT, "Easy view", "A small window with just the basics. Your sound stays the same.", |ui| {
+            let open = ui::button(ui, !self.occupied(), "Open").on_disabled_hover_text("Not while Tacet listens, records or plays");
+            if open.clicked() {
+                self.set_easy(ui.ctx(), true);
+            }
+        });
     }
 
     /// Also in Setup.

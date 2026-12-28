@@ -980,26 +980,48 @@ impl App {
                 Some(Fix::Quieter) => "3 dB quieter",
                 Some(Fix::EchoEverything) => "Use Everything you hear",
                 Some(Fix::Plugin(_)) => "Open its page",
-                None => return,
+                // The others are Easy view's.
+                _ => return,
             };
             act = ui::button(ui, true, label).clicked();
         });
         if dismissed {
             self.dismissed.push(id);
         }
-        match fix.filter(|_| act) {
-            Some(Fix::Setup) => self.goto(Page::Setup),
-            Some(Fix::Restart) => self.restart(),
-            Some(Fix::BypassOff) => self.saved.params.bypass = false,
-            Some(Fix::SoundSettings) => os::sound_settings(),
-            Some(Fix::Quieter) => {
-                let g = &mut self.saved.params.output_gain_db;
-                *g = (*g - 3.0).max(-20.0);
-                self.shared.lock().unwrap().stats = Stats::default(); // measure again at the new level
+        if let Some(f) = fix.filter(|_| act) {
+            self.fix(ui.ctx(), f);
+        }
+    }
+
+    /// Does what a problem's button says.
+    pub fn fix(&mut self, ctx: &egui::Context, fix: Fix) {
+        // Turned by this much, then measured again at the new level.
+        let turn = |app: &mut Self, db: f32| {
+            let g = &mut app.saved.params.output_gain_db;
+            *g = (*g + db).clamp(-20.0, 30.0);
+            app.shared.lock().unwrap().stats = Stats::default();
+        };
+        match fix {
+            Fix::Setup => {
+                self.set_easy(ctx, false); // Easy view has no Setup page
+                self.goto(Page::Setup);
             }
-            Some(Fix::EchoEverything) => self.saved.devices.echo_ref = Some(audio::EVERYTHING.into()),
-            Some(Fix::Plugin(id)) => self.goto(Page::Fx(id)),
-            None => {}
+            Fix::Restart => self.restart(),
+            Fix::BypassOff => self.saved.params.bypass = false,
+            Fix::SoundSettings => os::sound_settings(),
+            Fix::Quieter => turn(self, -3.0),
+            Fix::Louder => turn(self, 3.0),
+            Fix::EchoEverything => self.saved.devices.echo_ref = Some(audio::EVERYTHING.into()),
+            Fix::Plugin(id) => self.goto(Page::Fx(id)),
+            Fix::Plugins => {
+                for i in 0..self.saved.params.rack.len() {
+                    if self.plugin_of(Node::Fx(i)).is_some_and(|(_, e)| e.is_some_and(|e| e.crashed)) {
+                        self.set_on(Node::Fx(i), true);
+                    }
+                }
+            }
+            Fix::Unmute => self.saved.muted = false,
+            Fix::MonitorOff => self.saved.devices.monitor = None,
         }
     }
 
