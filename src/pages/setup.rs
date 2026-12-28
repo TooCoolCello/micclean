@@ -25,7 +25,7 @@ impl App {
 
             rows(ui, |ui| {
                 step(ui, 3, "What you listen on", true);
-                let desc = "Speakers and open-back headphones leak into your mic, so others hear themselves. Tacet can cancel that";
+                let desc = "Speakers and open-back headphones leak into your mic. Tacet can cancel that echo";
                 let mut open = self.saved.devices.echo_ref.is_some();
                 let before = open;
                 ui::setting(ui, icon::HEADPHONE, "Headphones or speakers", desc, |ui| {

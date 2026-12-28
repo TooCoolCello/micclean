@@ -230,9 +230,12 @@ fn steps_button(ui: &mut egui::Ui) {
     let btn = ui::button(ui, true, "Show steps");
     ui::flyout(&btn, 360.0, |ui| {
         egui::Frame::new().inner_margin(12).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui::heading(ui, VOICE_APPS);
-            steps(ui);
+            // The menu it opens in stretches lines to its width.
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui::heading(ui, VOICE_APPS);
+                steps(ui);
+            });
         });
     });
 }

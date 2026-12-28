@@ -37,7 +37,7 @@ pub struct Quiet {
 pub struct Outcome {
     /// Applied straight away. Its EQ keeps bands you tuned yourself.
     pub params: Params,
-    /// The full EQ for your voice, for the Equalizer's Suggest button.
+    /// The full EQ for your voice, for the EQ's Suggest button.
     pub full_eq: Bands,
     pub notes: Vec<String>,
     /// What it measured, for the log file.
@@ -152,7 +152,7 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
     let raw = voice - p.input_gain_db;
     if raw < -50.0 {
         notes.push(format!(
-            "Your voice arrives very quiet ({raw:.0} dB before any gain here). If your mic or audio interface has a gain knob, turning it up there is cleaner than adding gain here."
+            "Your voice arrives very quiet (−{:.0} dB before any gain here). If your mic or audio interface has a gain knob, turning it up there is cleaner than adding gain here.", -raw
         ));
     }
     let shift = s.input_gain_db - p.input_gain_db;
@@ -189,7 +189,7 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
     let cut = low_cut(p, &avg, &room_bands, notes_hz);
     let full_eq = fit_eq(&avg, cut, notes_hz);
     // Bands you tuned yourself stay and only the low cut moves; the full EQ waits behind the
-    // Equalizer's Suggest button. Like everything below, it's the first EQ in the rack.
+    // EQ's Suggest button. Like everything below, it's the first EQ in the rack.
     if let Some(bands) = s.bands_mut() {
         let tuned = bands.iter().flatten().any(|b| b.kind != BandKind::LowCut);
         *bands = if tuned { with_low_cut(*bands, cut) } else { full_eq };

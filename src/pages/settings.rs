@@ -227,7 +227,7 @@ impl App {
         let desc = if self.reset_armed {
             "Put the mic, effects and loudness back to how they came?"
         } else {
-            "The mic, effects and loudness go back to how a new copy sounds. Presets and devices stay"
+            "The mic, effects and loudness. Your presets and devices stay"
         };
         ui::setting(ui, icon::UNDO, "Reset all settings", desc, |ui| {
             if self.reset_armed {
@@ -263,6 +263,7 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("notices")).backdrop_color(Color32::from_black_alpha(102)).frame(frame);
         let resp = modal.show(ctx, |ui| {
             let size = ctx.content_rect().size();
+            let height = size.y - 176.0;
             ui.set_width((size.x - 96.0).min(640.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Open-source licenses").font(ui::semibold(20.0)));
@@ -272,7 +273,7 @@ impl App {
             });
             ui.add_space(8.0);
             let row = ui.text_style_height(&egui::TextStyle::Monospace);
-            egui::ScrollArea::vertical().max_height(size.y - 176.0).auto_shrink(false).show_rows(ui, row, lines.len(), |ui, range| {
+            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink(false).show_rows(ui, row, lines.len(), |ui, range| {
                 for line in &lines[range] {
                     ui.add(egui::Label::new(RichText::new(*line).monospace()).extend());
                 }

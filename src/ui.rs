@@ -1778,7 +1778,7 @@ pub fn info_bar(ui: &mut Ui, severity: Severity, title: &str, desc: &str, can_di
                 ui.add_space(4.0);
                 let mut job = egui::text::LayoutJob::default();
                 job.append(title, 0.0, egui::TextFormat::simple(semibold(14.0), p.text));
-                job.append(desc, 8.0, egui::TextFormat::simple(FontId::proportional(14.0), p.text));
+                job.append(desc, if title.is_empty() { 0.0 } else { 8.0 }, egui::TextFormat::simple(FontId::proportional(14.0), p.text));
                 ui.add(egui::Label::new(job).wrap());
             });
         });

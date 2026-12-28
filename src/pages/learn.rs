@@ -104,7 +104,7 @@ impl App {
             if learned && !outdated {
                 let looseness = self.saved.params.learn_match;
                 ui::row(ui, "Sounds like you right now", |ui| {
-                    ui.add_space(84.0); // under the noises' meters, which have a switch and a button beside them
+                    ui.add_space(92.0); // under the noises' meters, which have a switch and a button beside them
                     match_bar(ui, self.meters.keep_dist, looseness);
                 });
             }
