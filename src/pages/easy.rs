@@ -22,18 +22,20 @@ fn words(id: &str) -> Option<Words> {
     let again = Some(("Try again", Fix::Restart));
     Some(match id {
         "no_input" => bad("No microphone found", "Plug one in. Tacet picks it up by itself.", None),
-        "gone" => bad("Your mic is unplugged", "Plug it back in and Tacet carries on. Or pick another one below.", None),
+        "gone" => bad("Your mic is unplugged", "Plug it back in and Tacet carries on. Or use another one.", None),
         "no_output" => bad("Your voice goes nowhere yet", "One free helper is missing.", Some(("Show me", Fix::Cable))),
-        "stopped" => bad("Tacet can't start", "Another app may be using your mic. Close it, then try again.", again),
+        // What is missing goes before its line.
+        "output_gone" => bad("Your voice goes nowhere right now", " isn't connected.", Some((if cfg!(windows) { "Use VB-Cable" } else { "Use the Tacet device" }, Fix::Cable))),
+        "stopped" => bad("Tacet can't start", "Another app may have your mic. Close it.", again),
         "tuning" => (Info, icon::PAUSE, "Others hear silence for a moment", "Tacet is listening to you.", None),
         "recording" => (Info, icon::MIC, "Talk now, like in a call", "Tacet records you to play it back.", None),
         "playing" => (Info, icon::PAUSE, "Others hear silence for a moment", "You are hearing the recording.", None),
         "muted" => (Warning, icon::PAUSE, "You are muted", "Nobody can hear you.", Some(("Unmute", Fix::Unmute))),
         "bypass" => warn("Cleaning is off", "Others hear your mic as it is.", Some(("Turn on", Fix::BypassOff))),
         "mic_cable" => warn("That isn't a microphone", "Pick your real mic below.", None),
-        "pc_into_cable" => warn("Can't hear your PC?", "Windows plays its sound into the helper. Pick your headphones or speakers in Sound settings.", sound),
+        "pc_into_cable" => warn("Can't hear your PC?", "In Sound settings, pick what you listen on.", sound),
         "clipping" => warn("Your mic is turned up too far", "Turn it down in Sound settings or on the mic.", sound),
-        "failed" => warn("Tacet can't hear your speakers", "Others may hear an echo. Use headphones, or try again.", again),
+        "failed" => warn("Tacet can't hear your speakers", "Others may hear an echo. Use headphones.", again),
         "plugin_crash" => warn("An added effect stopped", "Your mic works without it.", Some(("Try it again", Fix::Plugins))),
         "echo_monitor" => warn("You hear yourself, and it cuts into your voice", "Turn that off to sound better.", Some(("Turn it off", Fix::MonitorOff))),
         "quiet" => warn("Your mic is very quiet", "Turn it up in Sound settings, or move closer.", sound),
@@ -85,10 +87,20 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         let id = self.easy_state();
         let (severity, icon, title, line, button) = words(id).expect("a test goes through them");
-        hero(ui, severity, icon, title, line, button.is_some());
+        let missing = if id == "output_gone" { &self.saved.devices.output } else { "" };
+        hero(ui, severity, icon, title, &format!("{missing}{line}"));
+        // What was under the cursor a moment ago may have been another button.
+        let now = ui.input(|i| i.time);
+        let since = ui.data_mut(|d| {
+            let shown = d.get_temp_mut_or(egui::Id::unique("easy state"), (id, f64::NEG_INFINITY));
+            if shown.0 != id {
+                *shown = (id, now);
+            }
+            shown.1
+        });
         // Off while nobody hears you. While Tacet records or listens it moves: that is how you see it does.
         let out = if severity == Severity::Critical || matches!(id, "muted" | "playing") { -60.0 } else { self.meter_out_smooth };
-        if let Some(fix) = level(ui, out, button) {
+        if let Some(fix) = level(ui, out, button).filter(|_| now - since > 0.5) {
             self.fix(fix);
         }
         ui.add_space(10.0);
@@ -121,13 +133,9 @@ impl App {
         ui.add_space(8.0);
         self.tune(ui, ready && !self.occupied() && !self.saved.params.bypass, matches!(severity, Severity::Good | Severity::Info));
         if self.saved.devices.monitor.is_some() {
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-            frame::inside(ui, row.with_min_x(row.left() + 16.0), |ui| ui.colored_label(ui::pal(ui).text2, "You also hear yourself."));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(row.with_max_x(row.right() - 16.0)).layout(Layout::right_to_left(Align::Center)), |ui| {
-                if ui.link("Turn it off").clicked() {
-                    self.fix(Fix::MonitorOff);
-                }
-            });
+            if pair(ui, "You also hear yourself.", |ui| Btn::new("Turn it off").subtle().show(ui).clicked()) {
+                self.fix(Fix::MonitorOff);
+            }
         } else {
             ui.add_space(12.0);
         }
@@ -148,12 +156,12 @@ impl App {
         }
     }
 
-    /// Which of the three first steps is next, until the last one's Done. Worked out and not kept:
-    /// after a restart in between they go on by themselves.
+    /// Which of the three first steps is next, until the last one's Done or the cable is put off.
+    /// Worked out and not kept: after a restart in between they go on by themselves.
     pub fn first_step(&self) -> Option<u8> {
         let step = if self.saved.devices.input.is_empty() || !self.listen_picked {
             1
-        } else if !self.has_cable() && !self.cable_later {
+        } else if !self.has_cable() {
             2
         } else {
             3
@@ -242,13 +250,11 @@ impl App {
         let middle = Pos2::new(text.left() - 20.0, row.center().y);
         let arc = (0..=16).map(|i| middle + 7.0 * egui::Vec2::angled(turn + i as f32 * 0.25)).collect();
         ui.painter().line(arc, egui::Stroke::new(2.0, p.accent));
-        to_the_bottom(ui, room, 26.0);
-        ui.vertical_centered(|ui| {
-            if ui.link("Do this later").clicked() {
-                self.cable_later = true;
-            }
-        });
-        ui.add_space(22.0);
+        to_the_bottom(ui, room, 32.0);
+        if Btn::new("Do this later").subtle().min_width(ui.available_width()).show(ui).clicked() {
+            (self.saved.setup_done, self.page) = (true, Page::Overview);
+        }
+        ui.add_space(16.0);
     }
 
     /// What to set in Discord, and how Tacet goes on from here.
@@ -294,7 +300,8 @@ impl App {
         let states = [
             ("no_input", has("no_input")),
             ("gone", gone(&d.input, &self.inputs)),
-            ("no_output", has("no_output") || gone(&d.output, &self.outputs)),
+            ("no_output", has("no_output") || os::cable::is_send(&d.output) && gone(&d.output, &self.outputs)),
+            ("output_gone", gone(&d.output, &self.outputs)),
             ("stopped", has("stopped")),
             ("tuning", self.calib.is_some()),
             ("recording", self.record_progress.is_some()),
@@ -363,7 +370,7 @@ impl App {
             return;
         }
         let done = self.smart_undo.is_some();
-        let (icon, text) = if done { (icon::CHECK, "Tuned to your voice.") } else { (icon::WARNING, "That didn't work. Read the lines out loud.") };
+        let (icon, text) = if done { (icon::CHECK, "Tuned to your voice. Undo puts every setting back.") } else { (icon::WARNING, "That didn't work. Read the lines out loud.") };
         let (mut keep, mut undo, mut again) = (false, false, false);
         block(ui, icon, |ui, rect| {
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
@@ -412,7 +419,7 @@ fn easy_title(ui: &mut egui::Ui) {
 /// The way to the whole window.
 fn easy_foot(ui: &mut egui::Ui, enabled: bool) -> bool {
     let (p, bar) = (ui::pal(ui), ui.max_rect());
-    let resp = ui.interact(bar, ui.scope_id().with("detailed"), if enabled { Sense::click() } else { Sense::hover() });
+    let mut resp = ui.interact(bar, ui.scope_id().with("detailed"), if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Detailed view"));
     ui::spot(ui, "Detailed view", bar);
     if enabled && resp.hovered() {
@@ -424,7 +431,8 @@ fn easy_foot(ui: &mut egui::Ui, enabled: bool) -> bool {
     let name = ui::line_at(ui, row, Align2::LEFT_CENTER, "Detailed view", FontId::proportional(14.0), text);
     ui::line_at(ui, row.with_min_x(name.right() + 16.0), Align2::LEFT_CENTER, "Same sound, every control.", FontId::proportional(12.0), text2);
     ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, icon::CHEVRON_RIGHT, ui::icon_font(12.0), text);
-    ui::focus_ring(ui, &resp, -3.0);
+    resp.rect = bar.shrink(4.0); // around the bar the ring would be cut off
+    ui::focus_ring(ui, &resp, 4.0);
     if enabled { resp.clicked() } else { resp.on_hover_text("Not while Tacet listens, records or plays"); false }
 }
 
@@ -469,7 +477,7 @@ fn control_fill(p: &ui::Palette, resp: &egui::Response, enabled: bool) -> egui::
 }
 
 /// How your mic does, first thing in the window.
-fn hero(ui: &mut egui::Ui, severity: Severity, icon: &str, title: &str, line: &str, over_button: bool) {
+fn hero(ui: &mut egui::Ui, severity: Severity, icon: &str, title: &str, line: &str) {
     let p = ui::pal(ui);
     let room = ui.available_width() - 72.0;
     let mut head = ui.painter().layout_no_wrap(title.into(), ui::title_font(20.0), p.text);
@@ -478,9 +486,8 @@ fn hero(ui: &mut egui::Ui, severity: Severity, icon: &str, title: &str, line: &s
     }
     let body = ui.painter().layout(line.into(), FontId::proportional(14.0), p.text2, room);
     let text_h = head.size().y + body.size().y;
-    // Two lines stay within the space around it, so nothing below moves with the words. Only over
-    // a button there is no such space.
-    let height = if text_h > if over_button { 64.0 } else { 72.0 } { text_h + 4.0 } else { 64.0 };
+    // Two lines stay within the space around it, so nothing below moves with the words.
+    let height = if text_h > 72.0 { text_h + 4.0 } else { 64.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{title}. {line}")));
     let (fill, color) = match severity {
@@ -587,7 +594,7 @@ mod tests {
 
     fn click(s: &mut Shot, text: &str) {
         let at = s.find(text).unwrap_or_else(|| panic!("no {text}")).center();
-        s.act(&format!("click {},{}; wait 0.4", at.x, at.y));
+        s.act(&format!("click {},{}; wait 0.6", at.x, at.y));
     }
 
     fn shows(s: &Shot, text: &str) -> bool {
@@ -622,6 +629,54 @@ mod tests {
         assert!(same(&settings(&s), &before));
     }
 
+    /// What the window is told in one frame of this size, with a switch to the other view in it.
+    fn told(s: &mut Shot, max: bool, size: [f32; 2], easy: bool) -> Vec<ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        (window.maximized, window.inner_rect) = (Some(max), Some(Rect::from_min_size(Pos2::ZERO, size.into())));
+        let out = s.ctx.clone().run_ui(input, |ui| {
+            eframe::App::ui(&mut s.app, ui, &mut eframe::Frame::_new_kittest());
+            s.app.set_easy(ui.ctx(), easy);
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
+    }
+
+    #[test]
+    fn a_maximized_window_comes_back_as_it_was() {
+        let mut s = Shot::new(Saved::default(), Vec::new(), [1320, 820], true);
+        let limits = |c: &[ViewportCommand]| c.iter().any(|c| matches!(c, ViewportCommand::MinInnerSize(_) | ViewportCommand::MaxInnerSize(_)));
+        let buttons = |maximize| ViewportCommand::EnableButtons { close: true, minimized: true, maximize };
+        assert!(!limits(&told(&mut s, true, [1920.0, 1040.0], false)), "they would make it smaller than its screen");
+        assert!(limits(&told(&mut s, false, [1500.0, 900.0], false)));
+        let there = told(&mut s, true, [1920.0, 1040.0], true);
+        assert!(there.contains(&ViewportCommand::InnerSize(EASY)) && there.contains(&buttons(false)));
+        let back = told(&mut s, false, EASY.into(), false);
+        assert!(back.contains(&ViewportCommand::InnerSize(vec2(1500.0, 900.0))) && back.contains(&buttons(true)));
+        assert_eq!(back.last(), Some(&ViewportCommand::Maximized(true)));
+    }
+
+    /// Two devices that differ only at the end can be told apart, within the window.
+    #[test]
+    fn long_names_stay_in_the_window() {
+        let mut s = easy([440, 620], true, "good");
+        let names = ["", " (2)"].map(|n| format!("Microphone Array (Intel\u{ae} Smart Sound Technology for Digital Microphones){n}"));
+        (s.app.inputs, s.app.saved.devices.input) = (names.to_vec(), names[0].clone());
+        s.run(0.1, vec![]);
+        click(&mut s, &names[0]);
+        let at = s.texts().find(|t| t.0 == names[1]).expect("the list is open").1;
+        assert!(at.left() > 0.0 && at.right() < 440.0 && at.height() > 30.0, "{at:?}");
+        click(&mut s, &names[1]);
+        assert_eq!(s.app.saved.devices.input, names[1]);
+    }
+
+    #[test]
+    fn the_keyboard_scrolls_to_what_it_reaches() {
+        let mut s = easy([440, 480], true, "good");
+        assert!(!shows(&s, "Turn it off"));
+        s.act("hold shift; key Tab; hold none; wait 0.5");
+        assert!(shows(&s, "Turn it off"));
+    }
+
     /// Each control sets what it names, once more changes nothing, and nothing else moves.
     #[test]
     fn every_control_changes_only_its_own() {
@@ -642,7 +697,7 @@ mod tests {
         let mut s = easy([440, 620], true, "");
         for (state, button, change) in steps {
             s.state(if state.is_empty() { "good" } else { state });
-            s.run(0.1, vec![]);
+            s.run(0.6, vec![]);
             let mut want = settings(&s);
             change(&mut want);
             click(&mut s, button);
@@ -716,6 +771,8 @@ mod tests {
             ("hears_itself", "You hear yourself, and it cuts into your voice"),
             ("pc_into_cable", "Can't hear your PC?"),
             ("miccable", "That isn't a microphone"),
+            ("stopped", "Tacet can't start"),
+            ("output_gone", "Your voice goes nowhere right now"),
             ("nocable", "Your voice goes nowhere yet"),
             ("gone", "Your mic is unplugged"),
             ("nomic", "No microphone found"),
@@ -726,6 +783,73 @@ mod tests {
         }
         for (states, title) in [("bypass low", "Cleaning is off"), ("muted bypass", "You are muted"), ("recording muted", "Talk now, like in a call"), ("playing muted", "Others hear silence for a moment"), ("nocable muted", "Your voice goes nowhere yet")] {
             assert!(shows(&easy([440, 620], true, states), title), "{states}");
+        }
+    }
+
+    /// The device you picked stays picked while it's away. Only the button that says so changes that.
+    #[test]
+    fn your_own_output_can_come_back() {
+        let mut s = easy([440, 620], true, "good output_gone");
+        assert!(shows(&s, "Voicemeeter Input isn't connected.") && s.app.saved.setup_done);
+        s.app.outputs.push("Voicemeeter Input".into());
+        s.run(0.6, vec![]);
+        assert!(shows(&s, "Your mic sounds good"));
+        s.app.outputs.pop();
+        s.run(0.6, vec![]);
+        click(&mut s, "Use ");
+        assert!(s.app.saved.devices.output == "CABLE Input" && s.app.first_step() == Some(3));
+    }
+
+    /// A button that takes another's place isn't pressed by who meant that one.
+    #[test]
+    fn trying_again_twice_keeps_you_muted() {
+        let mut s = easy([440, 620], true, "muted stopped");
+        let at = s.find("Try again").unwrap().center();
+        s.act(&format!("click {0},{1}; click {0},{1}; wait 0.6", at.x, at.y));
+        assert!(shows(&s, "You are muted") && s.app.saved.muted);
+        click(&mut s, "Unmute");
+        assert!(!s.app.saved.muted);
+    }
+
+    /// One that stopped long ago and that you left off stays off.
+    #[test]
+    fn trying_again_turns_on_only_what_stopped_now() {
+        let mut s = easy([440, 620], true, "good");
+        let entry = |key: u32| plugins::Entry { key, info: plugins::Info { format: plugins::Format::Vst3, path: "none.vst3".into(), uid: key.to_string(), name: "An effect".into(), vendor: String::new() }, state: String::new(), crashed: true };
+        s.app.saved.plugins = vec![entry(1), entry(2)];
+        let slots = [1, 2].map(|key| Some(dsp::Slot { id: 900 + key, on: false, fx: Fx::Plugin { key } }));
+        s.app.saved.params.rack[..2].copy_from_slice(&slots);
+        s.app.plugin_crash = vec![(2, "An effect (it stopped)".into())];
+        s.run(0.6, vec![]);
+        click(&mut s, "Try it again");
+        assert_eq!([0, 1].map(|i| s.app.saved.params.rack[i].unwrap().on), [false, true]);
+    }
+
+    /// The download takes a while: what counts is what you're doing once it's there.
+    #[test]
+    fn an_update_waits_until_you_are_done() {
+        for (easy_view, doing) in [true, false].into_iter().flat_map(|e| ["nothing", "talking", "tuning", "recording", "playing", "setup"].map(|d| (e, d))) {
+            let mut s = easy([440, 620], true, "");
+            (s.app.saved.easy, s.app.installed, s.app.saved.auto_update) = (easy_view, true, true);
+            s.app.last_voice = Instant::now() - Duration::from_secs(if doing == "talking" { 1 } else { 11 });
+            match doing {
+                "setup" => s.app.saved.setup_done = false,
+                "playing" => s.app.rendering = Some(std::thread::spawn(|| { std::thread::park(); Vec::new() })),
+                "tuning" | "recording" => s.state(doing),
+                _ => (),
+            }
+            s.run(0.1, vec![]);
+            s.app.updater.set(update::State::Ready(update::Release::sample("9.9.9")));
+            // This copy can't really install one: trying to is what ends the wait.
+            let mut goes_in = |now| {
+                s.app.update_now = now;
+                s.app.next_update_check = Instant::now() + Duration::from_secs(3600); // never asks GitHub
+                let ctx = s.ctx.clone();
+                eframe::App::logic(&mut s.app, &ctx, &mut eframe::Frame::_new_kittest());
+                matches!(s.app.updater.state(), update::State::Failed(_))
+            };
+            assert_eq!(goes_in(false), doing == "nothing", "{doing}, easy {easy_view}");
+            assert!(goes_in(true), "{doing}: you asked for it");
         }
     }
 
@@ -790,28 +914,32 @@ mod tests {
         assert!(shows(&s, "I listen on") && shows(&s, "Tune to my voice") && s.app.saved.smart.is_none());
     }
 
-    /// Without the cable you get to the end too, and what is missing leads back to it.
+    /// Without the cable you get to the main screen too. What is missing leads back to it, and the
+    /// last step waits until there is something to pick in Discord.
     #[test]
     fn the_cable_can_wait() {
         let mut s = easy([440, 480], false, "first2");
+        (s.app.installed, s.app.last_voice) = (true, Instant::now() - Duration::from_secs(60));
         let to_its_end = "scroll 220,300 -40; wait 0.5";
         s.act(to_its_end);
         click(&mut s, "Do this later");
-        assert!(shows(&s, "Last step: tell Discord"), "a step starts at its top");
-        s.act(to_its_end);
-        click(&mut s, "Done");
-        assert!(shows(&s, "Your voice goes nowhere yet"));
+        assert!(shows(&s, "Your voice goes nowhere yet") && s.app.saved.setup_done);
+        assert!(!s.app.may_update(), "you haven't seen the switch for it");
         let before = settings(&s);
         click(&mut s, "Show me");
         assert!(s.app.first_step() == Some(2) && s.app.saved.easy);
+        s.act(to_its_end);
+        click(&mut s, "Do this later");
         plugged_in(&mut s, &["Microphone"], &[os::cable::SEND]);
+        assert!(shows(&s, "Last step: tell Discord"), "by itself, and at its top");
         s.act(to_its_end);
         click(&mut s, "Done");
         let want = Saved { devices: Devices { output: os::cable::SEND.into(), ..before.devices.clone() }, ..before };
         assert!(shows(&s, "Say something") && same(&settings(&s), &want), "nothing else moved");
+        assert!(s.app.may_update());
         // It was there and is gone.
         s.app.outputs.clear();
-        s.run(0.1, vec![]);
+        s.run(0.6, vec![]);
         click(&mut s, "Show me");
         assert_eq!(s.app.first_step(), Some(2));
     }
@@ -862,7 +990,7 @@ mod tests {
     #[test]
     fn every_state_fits() {
         for size in [[440, 620], [440, 480]] {
-            for (i, state) in ["", "nomic", "gone", "nocable", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
+            for (i, state) in ["", "nomic", "gone", "nocable", "output_gone", "stopped", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
                 let mut s = easy(size, i % 2 == 0, state);
                 let last = match state.split(' ').next() {
                     Some("first1") => "Open-back headphones count as speakers.",

@@ -27,7 +27,9 @@ impl App {
         }
     }
 
-    pub fn start_update(&self, r: update::Release) {
-        self.updater.install(r, self.hidden);
+    /// You asked for it, so it goes in as soon as it's downloaded, whatever you're doing.
+    pub fn start_update(&mut self, r: update::Release) {
+        self.update_now = true;
+        self.updater.download(r);
     }
 }

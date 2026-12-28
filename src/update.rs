@@ -30,7 +30,7 @@ static RESTARTED: AtomicBool = AtomicBool::new(false);
 
 /// Velopack's start-up work; the first thing in main. Its installer and updater run this exe
 /// with --veloapp-* arguments at install, update and uninstall time, and this answers them and
-/// exits. A downloaded update is only applied when Tacet asks (`install`), never on its own
+/// exits. A downloaded update is only applied when Tacet asks (`apply`), never on its own
 /// at start-up: plugin hosts are copies of this exe too, and one must never restart the app.
 pub fn startup() {
     let mut app = VelopackApp::build().set_auto_apply_on_startup(false).on_restarted(|_| RESTARTED.store(true, Ordering::Relaxed));
@@ -81,8 +81,9 @@ pub enum State {
     Checking,
     UpToDate,
     Available(Release),
-    /// Downloading the update.
-    Installing,
+    Downloading,
+    /// Downloaded: it goes in with [Updater::apply].
+    Ready(Release),
     /// Velopack's updater is waiting for this copy to close, so it can be replaced.
     Restarting,
     Failed(String),
@@ -131,7 +132,7 @@ impl Updater {
     /// Asks the update feed for the newest release, in the background. No-op while one is in
     /// flight.
     pub fn check(&self) {
-        if !self.installed || matches!(self.state(), State::Checking | State::Installing | State::Restarting) {
+        if !self.installed || matches!(self.state(), State::Checking | State::Downloading | State::Ready(_) | State::Restarting) {
             return;
         }
         self.set(State::Checking);
@@ -155,38 +156,46 @@ impl Updater {
         });
     }
 
-    /// Downloads the update, then hands it to Velopack's updater. The state turns `Restarting`:
-    /// this copy then closes itself (saving your settings), and the updater swaps the new
-    /// version in and starts it, back in the tray if `minimized`. If the swap fails, the
-    /// updater starts this version again.
-    pub fn install(&self, rel: Release, minimized: bool) {
+    /// Downloads the update in the background, and nothing more: that can take minutes, and by
+    /// then you may be talking. The state turns `Ready`. No-op once under way.
+    pub fn download(&self, rel: Release) {
+        if matches!(self.state(), State::Downloading | State::Ready(_) | State::Restarting) {
+            return;
+        }
         let info = match &rel.get {
             Get::Velopack(info) => info.clone(),
             Get::Browser(url) => return crate::os::open(url),
         };
         let Some(um) = self.um.clone() else { return };
-        if matches!(self.state(), State::Installing | State::Restarting) {
-            return;
-        }
-        self.set(State::Installing);
+        self.set(State::Downloading);
         let me = self.clone();
         std::thread::spawn(move || {
-            me.set(match download_and_apply(&um, &info, minimized) {
-                Ok(()) => State::Restarting,
-                Err(e) => State::Failed(e),
+            me.set(match um.download_updates(&info, None) {
+                Ok(()) => State::Ready(rel),
+                Err(e) => State::Failed(format!("couldn't download it: {e}")),
             });
         });
     }
-}
 
-fn download_and_apply(um: &UpdateManager, info: &UpdateInfo, minimized: bool) -> Result<(), String> {
-    um.download_updates(info, None).map_err(|e| format!("couldn't download it: {e}"))?;
-    // Noted before the updater runs, so not even one that dies silently gets retried forever.
-    let target = &info.TargetFullRelease;
-    std::fs::write(attempt_file(), &target.Version).map_err(|e| format!("couldn't note the update: {e}"))?;
-    let args: &[&str] = if minimized { &["--minimized"] } else { &[] };
-    um.wait_exit_then_apply_updates(target, true, true, args)
-        .map_err(|e| format!("couldn't start the updater: {e}"))
+    /// Hands a downloaded update to Velopack's updater. The state turns `Restarting`: this copy
+    /// then closes itself (saving your settings), and the updater swaps the new version in and
+    /// starts it, back in the tray if `minimized`. If the swap fails, the updater starts this
+    /// version again.
+    pub fn apply(&self, rel: &Release, minimized: bool) {
+        self.set(match self.start_updater(rel, minimized) {
+            Ok(()) => State::Restarting,
+            Err(e) => State::Failed(e),
+        });
+    }
+
+    fn start_updater(&self, rel: &Release, minimized: bool) -> Result<(), String> {
+        let (Some(um), Get::Velopack(info)) = (&self.um, &rel.get) else { return Err("this copy can't update itself".into()) };
+        // Noted before the updater runs, so not even one that dies silently gets retried forever.
+        let target = &info.TargetFullRelease;
+        std::fs::write(attempt_file(), &target.Version).map_err(|e| format!("couldn't note the update: {e}"))?;
+        let args: &[&str] = if minimized { &["--minimized"] } else { &[] };
+        um.wait_exit_then_apply_updates(target, true, true, args).map_err(|e| format!("couldn't start the updater: {e}"))
+    }
 }
 
 /// The version the last update tried to install. It stays until this copy is that version,

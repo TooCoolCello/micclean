@@ -112,7 +112,7 @@ impl Stats {
         if m.vad < 0.5 {
             return;
         }
-        if m.gate_level_db > p.gate_threshold_db {
+        if !p.gate || m.gate_level_db > p.gate_threshold_db {
             self.last_voice = Some(now);
         }
         if !p.bypass {
@@ -784,6 +784,11 @@ mod tests {
         assert!((s.raw_peak + 20.0).abs() < 0.01 && (s.out_peak + 10.0).abs() < 0.01 && (s.lim_busy - 1.0).abs() < 0.01);
         s.look(&talk, &Params { bypass: true, ..p.clone() }, 0.1, at(9030));
         assert_eq!((s.voiced, s.last_voice), (300, Some(at(9030))), "bypassed: talking, but not a level to judge");
+        let soft = Meters { gate_level_db: -90.0, ..talk };
+        s.look(&soft, &p, 0.1, at(9060));
+        assert_eq!(s.last_voice, Some(at(9030)), "the gate takes it for noise");
+        s.look(&soft, &Params { gate: false, ..p.clone() }, 0.1, at(9090));
+        assert_eq!(s.last_voice, Some(at(9090)), "no gate, so all of it goes out");
         // Two clips, and a third too long after the first, aren't a warning; three close ones are.
         for ms in [10_000, 12_000, 20_500] {
             s.look(&quiet, &p, 1.0, at(ms));

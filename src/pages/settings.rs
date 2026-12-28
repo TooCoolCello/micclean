@@ -94,13 +94,14 @@ impl App {
             State::Checking => ("Checking".to_string(), true),
             State::UpToDate => (format!("You have the newest version ({})", update::VERSION), false),
             State::Available(r) => (format!("Version {} is available", r.version), false),
-            State::Installing => ("Downloading and installing".to_string(), true),
+            State::Downloading => ("Downloading the update".to_string(), true),
+            State::Ready(r) => (format!("Version {} is ready to install", r.version), false),
             State::Restarting => ("Restarting into the new version".to_string(), true),
             State::Failed(e) => (format!("The update failed: {e}"), false),
         };
         let (mut install, mut check) = (None, false);
         let button = |ui: &mut egui::Ui| match &st {
-            State::Available(r) if installed => {
+            State::Available(r) | State::Ready(r) if installed => {
                 let verb = if update::ONE_CLICK { "Update to" } else { "Download" };
                 if ui::accent_button(ui, true, format!("{verb} {}", r.version)).clicked() {
                     install = Some(r.clone());

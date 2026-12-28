@@ -1012,7 +1012,9 @@ impl App {
             Fix::Plugin(id) => self.goto(Page::Fx(id)),
             Fix::Plugins => {
                 for i in 0..self.saved.params.rack.len() {
-                    if self.plugin_of(Node::Fx(i)).is_some_and(|(_, e)| e.is_some_and(|e| e.crashed)) {
+                    // Not one that stopped long ago and that you left off.
+                    let stopped = |key| self.plugin_crash.iter().any(|c| c.0 == key);
+                    if self.plugin_of(Node::Fx(i)).is_some_and(|(key, e)| stopped(key) && e.is_some_and(|e| e.crashed)) {
                         self.set_on(Node::Fx(i), true);
                     }
                 }
@@ -1021,7 +1023,7 @@ impl App {
                 // Nothing picked, or it's gone: the cable takes its place, now or once it shows up.
                 self.saved.devices.output.clear();
                 self.pick_devices();
-                (self.saved.setup_done, self.listen_picked, self.cable_later) = (false, true, false);
+                (self.saved.setup_done, self.listen_picked) = (false, true);
             }
             Fix::Unmute => self.saved.muted = false,
             Fix::MonitorOff => self.saved.devices.monitor = None,

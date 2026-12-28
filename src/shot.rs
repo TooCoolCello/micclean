@@ -250,6 +250,8 @@ impl Shot {
             "nomic" => a.saved.devices.input.clear(),
             "gone" => a.inputs.clear(),
             "nocable" => a.saved.devices.output.clear(),
+            "output_gone" => a.saved.devices.output = "Voicemeeter Input".into(),
+            "stopped" => a.needs_restart = true,
             "miccable" => {
                 a.inputs.push("CABLE Output".into());
                 a.saved.devices.input = "CABLE Output".into();

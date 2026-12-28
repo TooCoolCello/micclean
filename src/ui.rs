@@ -897,8 +897,9 @@ impl<'a> Btn<'a> {
             if self.on && !self.chevron {
                 picked_line(ui, rect);
             }
-            focus_ring(ui, &resp, 4.0);
         }
+        // Also when it's out of view: that is what brings it back in.
+        focus_ring(ui, &resp, 4.0);
         spot(ui, self.text, rect);
         let name = if self.icon_only { self.text } else { "" };
         // Not while it is pressed or held: it would hide what the press does.
@@ -1730,9 +1731,18 @@ pub fn item_with(ui: &mut Ui, enabled: bool, picked: bool, icon: &str, text: &st
     let note_g = ui.painter().layout_no_wrap(note.into(), FontId::proportional(12.0), note_color);
     let note_w = room + if note.is_empty() { 0.0 } else { note_g.size().x + 24.0 };
     let want = text_x + ui.painter().layout_no_wrap(text.into(), FontId::proportional(14.0), color).size().x + note_w + 16.0;
-    let width = if ui.is_sizing_pass() { want.max(168.0) } else { ui.available_width() };
+    // Never wider than the window. In a drop-down a longer name goes on in a second line.
+    let width = if ui.is_sizing_pass() { want.min(ui.ctx().content_rect().width() - 64.0).max(168.0) } else { ui.available_width() };
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(14.0), color);
+    let text_w = width - text_x - note_w - 12.0;
+    job.wrap = if ui.style().wrap_mode == Some(egui::TextWrapMode::Wrap) {
+        egui::text::TextWrapping { max_rows: 2, ..egui::text::TextWrapping::wrap_at_width(text_w) }
+    } else {
+        egui::text::TextWrapping::truncate_at_width(text_w)
+    };
+    let words = ui.painter().layout_job(job);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, words.size().y.max(20.0) + 16.0), sense);
     resp.widget_info(|| WidgetInfo::selected(Role::MenuItem, enabled, picked, text));
     let painter = ui.painter();
     if enabled && (resp.hovered() || resp.has_focus()) || picked {
@@ -1744,10 +1754,8 @@ pub fn item_with(ui: &mut Ui, enabled: bool, picked: bool, icon: &str, text: &st
     if !icon.trim().is_empty() {
         painter.text(rect.left_center() + Vec2::new(20.0, 0.0), Align2::CENTER_CENTER, icon, icon_font(16.0), color);
     }
-    let line = Rect::from_min_max(rect.min + Vec2::new(text_x, 0.0), rect.max - Vec2::new(note_w + 12.0, 0.0));
-    let words = one_line(ui, text, FontId::proportional(14.0), color, line.width());
     let cut = words.elided;
-    painter.galley(Align2::LEFT_CENTER.anchor_size(line.left_center(), words.size()).min, words, color);
+    painter.galley(Align2::LEFT_CENTER.anchor_size(rect.left_center() + Vec2::new(text_x, 0.0), words.size()).min, words, color);
     painter.galley(Pos2::new(rect.right() - 12.0 - note_g.size().x, rect.center().y - note_g.size().y / 2.0), note_g, note_color);
     if cut { resp.on_hover_text(text) } else { resp }
 }
@@ -1779,17 +1787,21 @@ pub fn combo_after(ui: &mut Ui, name: &str, picked: &str, width: f32, room: f32,
     ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
     ui.painter().hline(rect.x_range().shrink(3.0), rect.bottom() - 0.5, Stroke::new(1.0, p.control_edge));
     let text = Rect::from_min_max(rect.min + Vec2::new(12.0 + room, 0.0), rect.max - Vec2::new(32.0, 0.0));
-    line_at(ui, text, Align2::LEFT_CENTER, picked, FontId::proportional(14.0), if ui.is_enabled() { p.text } else { p.text4 });
+    let color = if ui.is_enabled() { p.text } else { p.text4 };
+    let words = one_line(ui, picked, FontId::proportional(14.0), color, text.width());
+    let cut = words.elided;
+    ui.painter().galley(Align2::LEFT_CENTER.align_size_within_rect(words.size(), text).min, words, color);
     ui.painter().text(rect.right_center() - Vec2::new(17.0, 0.0), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(12.0), p.text2);
     focus_ring(ui, &resp, 4.0);
     spot(ui, name, rect);
     // As wide as the box: 4 on each side are the frame's.
-    popup(&resp).width(width - 8.0).show(|ui| {
+    let list = popup(&resp).width(width - 8.0).show(|ui| {
         ui.set_min_width(width - 8.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, add);
     });
-    resp
+    if cut && list.is_none() { resp.on_hover_text(picked) } else { resp }
 }
 
 /// A line of text to type in, with a hint while it is empty.

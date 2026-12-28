@@ -276,6 +276,9 @@ fn refresh_button(ui: &mut egui::Ui) -> bool {
 pub fn device_combo(ui: &mut egui::Ui, name: &str, picked: &mut String, devices: &[String], width: f32) -> egui::Response {
     let shown = if picked.is_empty() { "Pick one" } else { picked.as_str() }.to_string();
     ui::combo(ui, name, &shown, width, |ui| {
+        if devices.is_empty() {
+            ui::menu_item(ui, false, "", "Nothing found", "");
+        }
         for d in devices {
             if ui::pick_item(ui, d == picked, d).clicked() {
                 picked.clone_from(d);

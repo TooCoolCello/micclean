@@ -117,7 +117,7 @@ fn main() -> eframe::Result {
     }
 
     backup::run(&os::settings_dir());
-    // Looked at before the window is made, so it opens at its right size.
+    // Looked at before the window is made, so a first start opens in Easy view's size.
     let first = first_start(&os::settings_dir());
     let hidden = std::env::args().any(|a| a == "--minimized");
     let options = eframe::NativeOptions {
@@ -125,7 +125,7 @@ fn main() -> eframe::Result {
         persistence_path: Some(os::settings_dir().join("app.ron")),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(if first { EASY } else { FULL })
-            // Easy view's. The view it opens in sets its own in its first frame.
+            // Easy view's. The view it opens in sets its own.
             .with_min_inner_size([EASY.x, 400.0])
             .with_decorations(false)
             .with_title(APP_NAME)
@@ -479,8 +479,8 @@ enum Fix {
     EchoEverything,
     /// Start a plugin that crashed again, by its slot's id.
     Plugin(u32),
-    /// Easy view's own: the first steps from the cable on, start every plugin that crashed again,
-    /// go back on air, stop hearing yourself.
+    /// Easy view's own: the first steps from the cable on, start the plugins that stopped in this
+    /// run again, go back on air, stop hearing yourself.
     Cable,
     Plugins,
     Unmute,
@@ -714,6 +714,8 @@ struct App {
     update_prompt: bool,
     /// Version the user said "Later" to; it isn't offered again until the next launch.
     update_dismissed: Option<String>,
+    /// You asked for the update that is downloading, so it doesn't wait for a quiet moment.
+    update_now: bool,
     /// A/B: the stage being held off this frame, and the one the audio got (and the button shows).
     ab_hold: Option<Stage>,
     ab_shown: Option<Stage>,
@@ -787,11 +789,11 @@ struct App {
     logged_update: Option<std::mem::Discriminant<update::State>>,
     hwnd: Option<isize>,
     title_dark: Option<bool>,
-    /// The loaded plugins (GUI side), a search in progress, and the plugin the last run
-    /// crashed in.
+    /// The loaded plugins (GUI side), a search in progress, and the plugins that stopped in this
+    /// run: key, name and why.
     plugins: plugins::Host,
     search: Option<Arc<Mutex<plugins::Search>>>,
-    plugin_crash: Option<String>,
+    plugin_crash: Vec<(u32, String)>,
     /// What the plugin list in "Add effect" is filtered by.
     plugin_filter: String,
     /// When the last plugin search ended, and how many effects it found.
@@ -826,9 +828,8 @@ struct App {
     default_is_cable: bool,
     /// Nothing was saved before this start.
     first_start: bool,
-    /// Easy view's first steps, in this run: you said what you listen on, the cable can wait.
+    /// Easy view's first steps, in this run: you said what you listen on.
     listen_picked: bool,
-    cable_later: bool,
 }
 
 impl App {
@@ -937,6 +938,7 @@ impl App {
             next_update_check: now + Duration::from_secs(3), // after the audio has started
             update_prompt: false,
             update_dismissed: None,
+            update_now: false,
             ab_hold: None,
             ab_shown: None,
             listen_hold: Listen::Off,
@@ -984,7 +986,7 @@ impl App {
             title_dark: None,
             plugins: plugins::Host::default(),
             search: None,
-            plugin_crash: None,
+            plugin_crash: Vec::new(),
             plugin_filter: String::new(),
             search_done: None,
             first_scan: false,
@@ -1006,7 +1008,6 @@ impl App {
             default_is_cable: false,
             first_start,
             listen_picked: false,
-            cable_later: false,
         };
         if app.installed {
             // The install from before Velopack (0.11 and older), if it's still there.
@@ -1072,6 +1073,10 @@ impl App {
         if d.output.is_empty() {
             // VB-Cable's playback side is what Discord then picks up as "CABLE Output".
             d.output = self.outputs.iter().find(|n| os::cable::is_send(n)).cloned().unwrap_or_default();
+            // Who put the cable off in Easy view still has its last step to do.
+            if self.saved.easy && self.saved.setup_done && !self.saved.devices.output.is_empty() {
+                (self.saved.setup_done, self.listen_picked) = (false, true);
+            }
         }
     }
 
@@ -1089,16 +1094,8 @@ impl App {
         if on == self.saved.easy || self.occupied() {
             return;
         }
-        if on {
-            let (window, max) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().maximized == Some(true)));
-            self.saved.full_max = max;
-            // Maximized, it doesn't say what size it goes back to: the last one known stays.
-            if let Some(r) = window.filter(|_| !max) {
-                self.saved.full_size = Some(r.size().into());
-            }
-            if self.smart_undo.is_none() {
-                self.smart_report.clear(); // only "Undone"
-            }
+        if on && self.smart_undo.is_none() {
+            self.smart_report.clear(); // only "Undone"
         }
         self.saved.easy = on;
         (self.list_over, self.preset_edit, self.find, self.own_noise) = (false, None, Default::default(), None);
@@ -1115,9 +1112,14 @@ impl App {
     /// The window's limits for the view it shows and, unless it only just opened in Detailed view,
     /// its size: with its top left corner where it is, or as near as the whole window fits its screen.
     fn size_window(&mut self, ctx: &egui::Context, switched: bool) {
-        self.sized = true;
         let send = |c| ctx.send_viewport_cmd(c);
         let (easy, max) = (self.saved.easy, self.saved.full_max);
+        // Limits make a maximized window smaller than its screen: they wait until it isn't.
+        if !easy && !switched && ctx.input(|i| i.viewport().maximized == Some(true)) {
+            return;
+        }
+        self.sized = true;
+        send(ViewportCommand::EnableButtons { close: true, minimized: true, maximize: !easy });
         if !easy {
             send(ViewportCommand::MaxInnerSize(egui::Vec2::INFINITY));
             send(ViewportCommand::MinInnerSize(FULL_MIN));
@@ -1250,10 +1252,12 @@ impl App {
         self.running() && (self.calib.is_some() || self.record_progress.is_some() || self.meters.learning.is_some())
     }
 
-    /// An update may install by itself: never before you're set up, in the middle of a sentence,
-    /// nor while Smart setup, a recording, a learn or a playback is going.
+    /// An update may install by itself: never before you're set up (who put the cable off hasn't
+    /// seen the switch for it yet), in the middle of a sentence, nor while Smart setup, a
+    /// recording, a learn or a playback is going.
     fn may_update(&self) -> bool {
-        self.installed && self.saved.setup_done && !self.occupied() && self.last_voice.elapsed() > Duration::from_secs(10)
+        let set_up = self.saved.setup_done && !(self.saved.easy && self.saved.devices.output.is_empty());
+        self.installed && set_up && !self.occupied() && self.last_voice.elapsed() > Duration::from_secs(10)
     }
 
     /// The recording plays, or is being cleaned to play.
@@ -1277,7 +1281,7 @@ impl App {
         for (key, why) in self.plugins.idle() {
             if let Some(e) = self.saved.plugins.iter_mut().find(|e| e.key == key) {
                 e.crashed = true;
-                self.plugin_crash = Some(format!("{} ({why})", e.info.name));
+                self.plugin_crash.push((key, format!("{} ({why})", e.info.name)));
                 self.dismissed.retain(|d| *d != "plugin_crash");
             }
             for s in self.saved.params.rack.iter_mut().flatten().filter(|s| s.fx == Fx::Plugin { key }) {
@@ -1500,7 +1504,8 @@ impl App {
             self.logged_update = Some(kind);
             match update {
                 update::State::Available(r) => logfile::line(&format!("Update {} available", r.version)),
-                update::State::Installing => logfile::line("Installing the update"),
+                update::State::Downloading => logfile::line("Downloading the update"),
+                update::State::Ready(r) => logfile::line(&format!("Update {} downloaded", r.version)),
                 update::State::Restarting => logfile::line("Closing so Velopack can install the update"),
                 update::State::Failed(e) => logfile::line(&format!("Update failed: {e}")),
                 _ => {}
@@ -1555,9 +1560,9 @@ impl App {
         }
         let crashed = |key| self.saved.plugins.iter().any(|e| e.key == key && e.crashed);
         // Its page says so itself, and removed from the list it's no problem any more.
-        if let Some(name) = &self.plugin_crash
-            && open("plugin_crash")
-            && let Some(slot) = self.saved.params.rack.iter().flatten().find(|s| matches!(s.fx, Fx::Plugin { key } if crashed(key)))
+        let slot = |key: u32| self.saved.params.rack.iter().flatten().find(|s| s.fx == Fx::Plugin { key } && crashed(key));
+        if open("plugin_crash")
+            && let Some((slot, name)) = self.plugin_crash.iter().rev().find_map(|(key, name)| Some((slot(*key)?, name)))
             && (self.saved.easy || self.page != Page::Fx(slot.id))
         {
             let desc = "Tacet kept running without it. It stays off until you try it again on its page.".into();
@@ -1698,7 +1703,7 @@ impl App {
 
     /// Audio is running (in tests, shot.rs plays a recording instead of a device).
     fn running(&self) -> bool {
-        self.engine.is_some() || cfg!(test)
+        self.engine.is_some() || cfg!(test) && !self.needs_restart
     }
 
     fn live_meters(&self) -> Meters {
@@ -1799,11 +1804,18 @@ impl eframe::App for App {
             // never started for you.
             if update::ONE_CLICK && self.saved.auto_update {
                 if self.may_update() {
-                    self.start_update(r.clone());
+                    self.update_now = false;
+                    self.updater.download(r.clone());
                 }
             } else if !self.saved.update_popup_off {
                 self.update_prompt = true;
             }
+        }
+        // The download took a while, so what counts is what you're doing now.
+        if let update::State::Ready(r) = &st
+            && (self.update_now || self.saved.auto_update && self.may_update())
+        {
+            self.updater.apply(r, self.hidden);
         }
         if st == update::State::Restarting && !self.quitting {
             // The updater waits for this copy to close; closing normally saves your settings first.
@@ -1956,6 +1968,12 @@ impl eframe::App for App {
         }
         if !self.saved.easy {
             ui::handle_window_resize(&ctx);
+            // What Easy view goes back to. A maximized window doesn't say what size it had before.
+            let (window, max) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().maximized == Some(true)));
+            self.saved.full_max = max;
+            if let Some(r) = window.filter(|r| !max && r.width() >= FULL_MIN.x) {
+                self.saved.full_size = Some(r.size().into());
+            }
         }
         // A settings file dropped on the window (a backup, or one a friend sent) loads.
         if !self.saved.easy
