@@ -1,7 +1,7 @@
 //! Noise removal's controls.
 
 use super::Cx;
-use super::graph;
+use super::{graph, tone};
 use crate::dsp::{Denoiser, GateMode, Listen, NOISE_BANDS, NoiseProfile, Params, SPEC_BINS, SPEC_LO, Spec};
 use crate::graphs::band_fill;
 use crate::ui::{self, Mark, Slider};
@@ -13,13 +13,12 @@ pub fn show(ui: &mut egui::Ui, pr: &mut Params, noises: &mut [NoiseProfile], cx:
     let room = graph::room(ui);
     spectrum(ui, room.with_max_y(room.bottom() - graph::UNDER), cx);
     let (mic, stays) = graph::before_after(ui, cx.on);
-    let note = if cx.on && m.holding { "Keeping your note" } else { "" };
+    let keeps = cx.on && pr.denoise_guard > 0.0;
+    let note = if tone::steady(ui, "a held note", keeps && m.holding, 1.0) && keeps { "Keeping your note" } else { "" };
     let taken = if cx.on { format!("{:.0} dB", m.denoise_db.abs()) } else { "−".into() };
-    graph::legend(
-        ui,
-        &[(Mark::Fill, mic, "From your mic"), (Mark::Fill, stays, "What stays"), (Mark::Dash, p.text2, "Your room")],
-        &[("", 110.0, note.into()), ("Taken away", 44.0, taken)],
-    );
+    let keys = [(Mark::Fill, mic, "From your mic"), (Mark::Fill, stays, "What stays"), (Mark::Dash, p.text2, "Your room")];
+    // Off, only your mic is drawn.
+    graph::legend(ui, if cx.on { &keys } else { &keys[..1] }, &[("", 110.0, note.into()), ("Taken away", 44.0, taken)]);
     graph::controls(ui, |ui| {
         ui::columns(ui, &["How much", "How much of it where", "Engine"], 260.0, |ui, i| match i {
             0 => amounts(ui, pr),
@@ -99,7 +98,7 @@ fn learned(ui: &mut egui::Ui, pr: &Params, noises: &mut [NoiseProfile]) -> bool 
             ui::bare_columns(ui, &vec![""; noises.len()], 180.0, |ui, i| {
                 let n = &mut noises[i];
                 let about = if n.profile.outdated() { crate::pages::OUTDATED } else { "Off lets this sound through for now" };
-                ui::check(ui, &mut n.enabled, &n.name).on_hover_text(about);
+                ui::check(ui, &mut n.enabled, &n.name).on_hover_text(format!("{}\n{about}", n.name));
             });
         });
     }
@@ -118,7 +117,7 @@ fn spectrum(ui: &egui::Ui, rect: Rect, cx: &Cx) {
         (0..SPEC_BINS + 2).map(|k| Pos2::new(rect.left() + rect.width() * at(k), y(of.0[k.clamp(1, SPEC_BINS) - 1]))).collect()
     };
     let fill = |of: &Spec, color: Color32| painter.add(band_fill(line(of).into_iter().map(|p| (p, Pos2::new(p.x, rect.bottom()))), color));
-    let (mic, stays) = graph::before_after(ui, cx.on);
+    let (mic, stays) = graph::fills(ui, cx.on);
     fill(&m.spec_in, mic);
     if cx.on {
         fill(&m.spec_clean, stays);
@@ -147,6 +146,21 @@ mod tests {
             "Find my level by itself", "Hears you", "Hear what it takes away", "Learned sounds", "Learn a sound",
         ];
         all_in_reach(Page::Noise, &texts);
+    }
+
+    #[test]
+    fn it_only_says_it_keeps_a_note_when_it_does() {
+        let note = |i: usize| {
+            let ph = std::f32::consts::TAU * 420.0 * i as f32 / dsp::SR;
+            0.02 * (ph.sin() + 0.15 * (2.0 * ph).sin())
+        };
+        for guard in [1.0, 0.0] {
+            let pr = Params { denoiser: Denoiser::RNNoise, denoise_guard: guard, ..Params::default() };
+            let mut s = open(Page::Noise, pr, (0..4 * dsp::FRAME * 100).map(note).collect(), [1320, 820]);
+            s.run(2.0, vec![]);
+            assert!(s.app.meters.holding, "there's a note");
+            assert_eq!(s.find("Keeping your note").is_some(), guard > 0.0, "Keep notes at {guard}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ impl App {
         panels::controls(ui, |ui| {
             let about = "Everything you hear leaves Hear myself out, so your own voice isn't cancelled";
             ui::setting(ui, icon::SPEAKERS, "What plays on your speakers", about, |ui| {
-                if ui::button(ui, true, "Refresh").on_hover_text("Plugged something in?").clicked() {
+                if refresh_button(ui) {
                     self.refresh_devices();
                 }
                 let choices = echo_choices(&self.outputs);

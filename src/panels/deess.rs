@@ -20,19 +20,20 @@ pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     let p = ui::pal(ui);
     let (before, after) = graph::before_after(ui, cx.on);
     let shown = ui::eased(ui, ui.scope_id().with("cut"), cx.fx.change_db, 0.15);
-    graph::legend(
-        ui,
-        &[
-            (Mark::Line, graph::acts(ui, cx.on), "What gets softened"),
-            (Mark::Fill, Freq::voice(ui), "Your voice"),
-            (Mark::Fill, before, "S sounds before"),
-            (Mark::Fill, after, "After"),
-            (Mark::Line, p.text, "Turned down, top scale"),
-            (Mark::Dash, p.text, "Threshold"),
-        ],
-        &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))],
-    );
-    graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where", "How fast"], 220.0, |ui, i| match i {
+    // Nothing as soon as the header says it leaves them alone.
+    let shown = if cx.fx.change_db.abs() > 0.05 { shown } else { 0.0 };
+    let mut keys = vec![
+        (Mark::Line, graph::acts(ui, cx.on), "What gets softened"),
+        (Mark::Fill, before, "S sounds before"),
+        (Mark::Fill, after, "After"),
+        (Mark::Line, if cx.on { p.text } else { p.text4 }, "Turned down, top scale"),
+    ];
+    // Off, there's none that goes by the voice.
+    if cx.on || !d.relative {
+        keys.push((Mark::Dash, if cx.on { p.text } else { p.text3 }, "Threshold"));
+    }
+    graph::legend(ui, &keys, &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))]);
+    graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where", "How fast"], 170.0, |ui, i| match i {
         0 => how_much(ui, d),
         1 => place(ui, d, cx),
         _ => timing(ui, d, cx),
@@ -56,8 +57,8 @@ fn how_much(ui: &mut egui::Ui, d: &mut Deess) {
         .log()
         .show(ui)
         .on_hover_text("How firmly it holds an S down once it's over the threshold. At 1:1 nothing happens.");
-    graph::check(ui, &mut d.relative, "Go by my voice", "").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
-    ui::caption_line(ui, if d.relative { "Judged against your voice, vowels left alone" } else { "Judged by a fixed level" });
+    graph::check(ui, &mut d.relative, "Go by my voice", "").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike, and vowels are left alone. Off: by a level you set.");
+    ui::caption_line(ui, if d.relative { "Judged against your voice" } else { "Judged by a fixed level" });
 }
 
 fn place(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
@@ -92,6 +93,7 @@ fn timing(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     Slider::new("Look ahead", &mut d.lookahead_ms, 0.0, LOOKAHEAD_MAX_MS, 0.1, 0.0, "ms")
         .show(ui)
         .on_hover_text("Gets ready before the S arrives, so not even its start slips through. Everything is late by as much.");
+    ui.add_space(9.0); // as high as the button beside it
     graph::line(ui, |ui| cx.listen_button(ui, "Hear what's cut", Part::Removed));
     super::gate::delay_line(ui, Fx::Deess(*d).latency_ms());
 }
@@ -108,7 +110,8 @@ enum Grip {
 /// The live sound under what it may cut, with both ends of the range and a dot to drag.
 fn range(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
     let p = ui::pal(ui);
-    let g = Freq::show(ui, cx, room, 3.0, -27.0, 6.0);
+    let about = "Your voice, and where S sounds are softened. Drag a line for where they start or end, or the dot for both and the most it takes off. Shift is finer. A double click puts it back.";
+    let g = Freq::show(ui, cx, room, 3.0, -27.0, 6.0, about);
     let dot = |d: &Deess| Pos2::new(g.x((d.lo_hz * d.hi_hz).sqrt()), g.y(-d.range_db));
     let (hot, act) = tone::grab(ui, &g.resp, *d, |p| {
         let ends = [(Grip::From, d.lo_hz), (Grip::To, d.hi_hz)].map(|(e, hz)| (e, (g.x(hz) - p.x).abs()));
@@ -166,17 +169,19 @@ fn range(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
     let cut = (-cx.fx.change_db * 10.0).round() / 10.0;
     let now = graph::once(ui, "de-esser's cut", (*d, cut), || tone::response(|hz| deess_response_db(d, cut, hz)));
     g.filter(&most, &now, color);
-    for (end, hz, says) in [(Grip::From, d.lo_hz, "from"), (Grip::To, d.hi_hz, "up to")] {
+    let ends = [(Grip::From, d.lo_hz, "from"), (Grip::To, d.hi_hz, "up to")];
+    for (end, hz, _) in ends {
         let (x, lit) = (g.x(hz), hot == Some(end));
         let color = if lit { p.text } else { color };
         g.painter.vline(x, g.rect.y_range(), Stroke::new(if lit { 2.0 } else { 1.0 }, color.gamma_multiply(0.7)));
         let grip = Pos2::new(x.clamp(g.rect.left() + 3.0, g.rect.right() - 3.0), g.rect.center().y);
         g.painter.rect_filled(Rect::from_center_size(grip, Vec2::new(5.0, 24.0)), 2.5, color);
-        if lit {
-            graph::tag(&g.painter, g.rect, p, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
-        }
     }
     g.handle(p, dot(d), color, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), graph::signed(-d.range_db, 1)));
+    // Over all of it.
+    if let Some((_, hz, says)) = ends.into_iter().find(|e| hot == Some(e.0)) {
+        graph::tag(&g.painter, g.rect, p, Pos2::new(g.x(hz), g.rect.center().y - 8.0), format!("S sounds {says} {}", khz(hz)));
+    }
 }
 
 fn khz(hz: f32) -> String {
@@ -352,6 +357,24 @@ mod tests {
         in_range(&s);
         s.act(&format!("dclick {},{}", p.x, p.y));
         assert_eq!((now(&s).relative_db, now(&s).threshold_db), (-6.0, -30.0));
+    }
+
+    /// The number under the graphs and the line under the title say the same.
+    #[test]
+    fn it_agrees_on_when_it_does_nothing() {
+        let mut s = open(Fx::Deess(Deess { threshold_db: -60.0, ..Deess::default() }), [1320, 820]);
+        let reads = |s: &Shot| {
+            let now = super::super::tone::tests::exactly(s, "Now");
+            s.texts().find(|t| t.1.left() > now.x && (t.1.center().y - now.y).abs() < 3.0).unwrap().0.clone()
+        };
+        assert!(s.find("Leaving them").is_none() && reads(&s) != "0.0 dB", "{}", reads(&s));
+        slide(&mut s, "Range", -900.0);
+        for _ in 0..60 {
+            s.run(0.0, vec![]);
+            assert!(s.find("Leaving them").is_none() || reads(&s) == "0.0 dB", "{}", reads(&s));
+        }
+        assert_eq!(reads(&s), "0.0 dB");
+        assert_eq!(at(&s, "Hear S sounds").y, at(&s, "Hear what's cut").y);
     }
 
     #[test]

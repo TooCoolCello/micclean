@@ -12,7 +12,7 @@ const OFF: &str = "Does nothing while Air is at 0";
 
 pub fn show(ui: &mut egui::Ui, a: &mut Air, cx: &mut Cx) {
     lift(ui, a, cx);
-    graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where and when", "Listen"], 220.0, |ui, i| match i {
+    graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where and when", "Listen"], 170.0, |ui, i| match i {
         0 => how_much(ui, a),
         1 => place(ui, a),
         _ => {
@@ -55,7 +55,8 @@ fn place(ui: &mut egui::Ui, a: &mut Air) {
 fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
     let p = ui::pal(ui);
     let room = graph::room(ui);
-    let g = Freq::show(ui, cx, room, 12.0, -12.0, 3.0);
+    let about = "Your voice, and how far its top end is lifted. Drag the dot sideways for where the lift starts, up or down for how much. Shift is finer. A double click puts it back.";
+    let g = Freq::show(ui, cx, room, 12.0, -12.0, 3.0, about);
     let dot = |a: &Air| Pos2::new(g.x(a.freq_hz), g.y(a.amount * AIR_MAX_DB));
     let (hot, act) = tone::grab(ui, &g.resp, *a, |p| (dot(a).distance(p) < 12.0).then_some(()));
     if hot.is_some() {
@@ -87,11 +88,9 @@ fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
     g.painter.line_segment([stem, dot(a)], Stroke::new(1.0, color));
     g.handle(p, dot(a), color, hot.is_some(), format!("{:.1} kHz · up to {} dB", a.freq_hz / 1000.0, graph::signed(up, 1)));
     let shown = ui::eased(ui, g.resp.id.with("lift"), cx.fx.change_db, 0.15);
-    graph::legend(
-        ui,
-        &[(Mark::Line, color, "What gets lifted"), (Mark::Fill, Freq::voice(ui), "Your voice"), (Mark::Line, p.text3, "Before the lift")],
-        &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))],
-    );
+    let keys = [(Mark::Line, color, "What gets lifted"), (Mark::Fill, p.text4, "Your voice"), (Mark::Line, p.text3, "Before the lift")];
+    // Off, no sound comes here to draw.
+    graph::legend(ui, if cx.on { &keys } else { &keys[..1] }, &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))]);
 }
 
 #[cfg(test)]
