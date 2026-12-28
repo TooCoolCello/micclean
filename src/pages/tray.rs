@@ -164,9 +164,10 @@ impl App {
         let items = Rect::from_min_size(Pos2::new(all.left() + 4.0, all.top() + 214.0), vec2(all.width() - 8.0, 74.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(items), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let open = ui::menu_item(ui, true, " ", "Open Tacet", "");
+            let (open, quit) = (ui::menu_item(ui, true, " ", "Open Tacet", ""), ui::menu_item(ui, true, icon::POWER, "Quit", ""));
+            // After both: what is put somewhere moves where the next item goes.
             ui.put(Rect::from_center_size(open.rect.left_center() + vec2(20.0, 0.0), vec2(16.0, 16.0)), |ui: &mut egui::Ui| ui::draw_logo(ui, 16.0));
-            (open.clicked(), ui::menu_item(ui, true, icon::POWER, "Quit", "").clicked())
+            (open.clicked(), quit.clicked())
         })
         .inner
     }

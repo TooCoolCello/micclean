@@ -63,7 +63,8 @@ impl App {
 
 /// "−23 dB", or "−∞ dB" at the bottom of a meter.
 pub fn level_text(db: f32) -> String {
-    if db <= -59.5 { "−∞ dB".into() } else { format!("{db:.0} dB").replace('-', "−") }
+    // The 0 added makes a rounded −0 a plain 0.
+    if db <= -59.5 { "−∞ dB".into() } else { format!("{:.0} dB", db.round() + 0.0).replace('-', "−") }
 }
 
 /// How much of a meter's line its name takes.
@@ -88,6 +89,24 @@ fn meter_line(ui: &mut egui::Ui, label: &str, value: &str) -> Rect {
     let bar = Rect::from_x_y_ranges(rect.left() + name_w..=rect.right() - 68.0, rect.y_range());
     ui::spot(ui, label, rect);
     bar.shrink2(vec2(0.0, 10.0))
+}
+
+/// A name and what it says now, as high as a level.
+fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    let p = ui::pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let name_w = name_width(rect.width());
+    ui::line_at(ui, rect.with_max_x(rect.left() + name_w - 8.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), p.text);
+    ui::line_at(ui, rect.with_min_x(rect.left() + name_w), Align2::RIGHT_CENTER, value, FontId::proportional(14.0), p.text2);
+    ui::spot(ui, label, rect);
+}
+
+/// Lines under a card's title, as far in as the title.
+fn notes(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().inner_margin(egui::Margin { left: 40, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        add(ui);
+    });
 }
 
 /// A level from -60 to 0 dB with its name and number, and the zone it should peak in.
@@ -158,17 +177,19 @@ fn history(ui: &mut egui::Ui, trace: &panels::Trace, height: f32, out: Option<bo
         area(&|l| l.2, p.graph.lerp_to_gamma(p.accent, 0.55));
     }
     if big {
-        words(Pos2::new(plot.right() - 10.0, y(ui::GOOD.1) + 12.0), Align2::RIGHT_CENTER, "Good level");
+        words(Pos2::new(plot.right() - 10.0, y(ui::GOOD.1) - 9.0), Align2::RIGHT_CENTER, "Good level");
     }
 }
 
-/// The controls of a page whose graph takes the room under them, at least `least` high. In a low
-/// window they scroll and the graph stays.
-fn over_graph(ui: &mut egui::Ui, least: f32, controls: impl FnOnce(&mut egui::Ui)) {
+/// The controls of a page whose graph takes the room under them. In a low window they scroll and
+/// the graph stays, lower than usual when a message on top of the page takes room too.
+fn over_graph(ui: &mut egui::Ui, controls: impl FnOnce(&mut egui::Ui)) {
     let id = ui.scope_id().with("over graph");
     let want = ui.data(|d| d.get_temp(id)).unwrap_or(f32::INFINITY);
     let mut room = ui.available_rect_before_wrap();
-    room.max.y = room.top() + want.min(room.height() - frame::Fit::of(ui).gap() - least);
+    let left = room.height() - frame::Fit::of(ui).gap();
+    let graph = 190.0_f32.min(left - want.min(160.0)).max(90.0);
+    room.max.y = room.top() + want.min(left - graph);
     let mut part = ui.new_child(egui::UiBuilder::new().max_rect(room));
     let used = frame::scroll(&mut part, |ui| {
         controls(ui);
@@ -218,9 +239,13 @@ fn steps_button(ui: &mut egui::Ui) {
 
 const VOICE_APPS: &str = "Set up Discord or OBS";
 
-/// Which microphone the other apps have to use.
-fn voice_apps(ui: &mut egui::Ui, control: impl FnOnce(&mut egui::Ui)) {
-    ui::setting(ui, icon::HELP, VOICE_APPS, &format!("Pick {} as the microphone there", os::cable::MIC), control);
+/// What to pick in the other apps, and how behind a button.
+fn voice_apps(ui: &mut egui::Ui) {
+    ui::setting(ui, icon::HELP, VOICE_APPS, &voice_apps_about(), steps_button);
+}
+
+fn voice_apps_about() -> String {
+    format!("Pick {} as the microphone there and turn off their noise suppression", os::cable::MIC)
 }
 
 fn steps(ui: &mut egui::Ui) {

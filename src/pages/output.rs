@@ -48,7 +48,7 @@ impl App {
             (true, false) => self.play_test_tone(),
             _ => {}
         }
-        voice_apps(ui, steps_button);
+        voice_apps(ui);
     }
 
     /// The device the clean voice goes to, and what a virtual cable still needs. Also in Setup.
@@ -62,14 +62,14 @@ impl App {
             rate_note(ui, &self.saved.devices.output, r, &converts());
         }
         let found = self.outputs.iter().find(|n| n.contains(cable::SEND));
-        let note = cable::note().unwrap_or_default();
+        let note = cable::note();
         match found {
-            Some(c) if self.saved.devices.output != *c => ui::setting(ui, icon::INFO, cable::FOUND, &note, |ui| {
+            Some(c) if self.saved.devices.output != *c => ui::setting(ui, icon::INFO, cable::FOUND, &note.unwrap_or_default(), |ui| {
                 if ui::accent_button(ui, true, format!("Use {}", cable::SEND)).clicked() {
                     self.saved.devices.output.clone_from(c);
                 }
             }),
-            None => ui::setting(ui, icon::INFO, cable::MISSING, &note, |ui| {
+            None => ui::setting(ui, icon::INFO, cable::MISSING, &note.unwrap_or(cable::MISSING_NOTE.into()), |ui| {
                 if ui::accent_button(ui, true, cable::GET).clicked() {
                     cable::get();
                 }

@@ -81,7 +81,7 @@ Nothing changes on a Mac.
 
 MicClean sends its output to a virtual cable. Install the free [VB-Cable](https://vb-audio.com/Cable/)
 (not bundled, its license doesn't allow that), then open Setup (F9). The steps for Discord
-itself are under "Discord and OBS" on the output's page, the last step in the list.
+itself are under "Set up Discord or OBS" (Show steps) on the output's page, the last step in the list.
 
 On a Mac, MicClean brings its own virtual device, "MicClean": Setup's Install button adds it (macOS asks
 for your password once, and all sound pauses for a moment while Core Audio restarts). Then pick

@@ -1,7 +1,7 @@
 Open-source licenses
 ====================
 
-MicClean is built with the libraries below. Each license text appears once, after the
+Tacet is built with the libraries below. Each license text appears once, after the
 libraries it covers.
 
 The installer and updater (Setup, Update.exe, UpdateMac) are Velopack's (velopack.io),

@@ -73,7 +73,7 @@ fn the_microphones_graph_stays_when_its_controls_scroll() {
 fn the_overview_fills_the_window() {
     for size in [[1320, 820], [2200, 1300]] {
         let s = shot(Page::Overview, size);
-        let last = s.find("Discord and OBS").expect("its last card is cut off");
+        let last = s.find("Set up Discord or OBS").expect("its last card is cut off");
         let left = s.page().bottom() - last.bottom();
         assert!((20.0..70.0).contains(&left), "{left} px under its last card at {size:?}");
     }
@@ -111,18 +111,32 @@ fn smart_setup_leads_through_and_cancels() {
     assert!(s.app.calib.is_none() && s.app.shared.lock().unwrap().record.as_ref().is_some_and(Vec::is_empty));
 }
 
-/// What Smart setup did stands on the overview, and Undo puts every setting back.
+/// What Smart setup did stands on the pages it starts from, whole, and Undo puts every setting back.
 #[test]
 fn smart_setup_can_be_undone() {
-    let mut s = shot(Page::Overview, [1320, 820]);
-    let old = s.app.saved.params.clone();
-    s.app.smart_undo = Some(old.clone());
-    s.app.smart_report = vec!["Input gain went up".into()];
-    s.app.saved.params.input_gain_db += 7.0;
-    s.run(0.3, vec![]);
-    assert!(s.find("Input gain went up").is_some());
-    click(&mut s, "Undo");
-    assert!(s.app.saved.params == old && s.app.smart_undo.is_none());
+    let line = "Input gain went up. ".repeat(12);
+    for page in [Page::Overview, Page::Tools, Page::Setup] {
+        for size in [[1320, 820], [720, 520]] {
+            // Something plays, or no time passes and nothing scrolls.
+            let mut s = playing(page, size, dsp::tests::read_wav("tests/fixtures/pink.wav"));
+            let old = s.app.saved.params.clone();
+            s.app.smart_undo = Some(old.clone());
+            s.app.smart_report = vec![line.trim().into()];
+            s.app.saved.params.input_gain_db += 7.0;
+            // As if it just ran: the page scrolls to its notes.
+            s.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(overview::SMART_RAN), true));
+            s.run(1.0, vec![]);
+            let said = s.find(line.trim()).unwrap_or_else(|| panic!("no notes on {page:?}"));
+            assert!(s.page().contains_rect(said), "{said:?} on {page:?} at {size:?}");
+            click(&mut s, "Undo");
+            assert!(s.app.saved.params == old && s.app.smart_undo.is_none());
+        }
+    }
+}
+
+#[test]
+fn levels_have_no_minus_zero() {
+    assert_eq!([level_text(-0.3), level_text(-12.4)], ["0 dB", "−12 dB"]);
 }
 
 /// The headline says what the meters say, a problem before anything else.
@@ -137,9 +151,20 @@ fn the_headline_goes_by_the_level() {
     };
     assert_eq!(says(0, 0.0, false), "Ready when you are");
     assert_eq!(says(200, -14.0, false), "Your mic sounds good");
+    assert_eq!(says(200, -22.0, false), "You are a little quiet");
     assert_eq!(says(200, -30.0, false), "You are too quiet");
     assert_eq!(says(200, -3.0, false), "You are too loud");
     assert_eq!(says(200, -14.0, true), "Nobody can hear you");
+}
+
+/// Bypass measures nothing, so the numbers from before it are gone.
+#[test]
+fn bypass_hides_the_old_numbers() {
+    let mut s = shot(Page::Overview, [1320, 820]);
+    s.app.saved.params.bypass = true;
+    (s.app.stats.voiced, s.app.stats.out_peak) = (200, -14.0);
+    s.run(0.2, vec![]);
+    assert!(s.find("Not measured in Bypass").is_some() && s.find("On target").is_none() && s.find("−14 dB").is_none());
 }
 
 /// The switches behind "Updates" say what the saved settings, which hold the opposite, do.
@@ -197,11 +222,44 @@ fn a_reset_can_be_undone() {
     click(&mut s, "Reset");
     click(&mut s, "Cancel");
     assert!(s.app.saved.params == old);
+    s.app.saved.hidden_plugin_dirs = vec!["C:/VST".into()];
     click(&mut s, "Reset");
-    click(&mut s, "Reset everything");
+    click(&mut s, "Reset");
     assert!(s.app.saved.params == Params::default() && s.app.saved.devices.input == "Microphone");
+    assert!(s.app.saved.hidden_plugin_dirs.len() == 1, "the plugin folders aren't part of the sound");
     click(&mut s, "Undo");
     assert!(s.app.saved.params == old);
+}
+
+/// A double click on Reset is no answer to its question.
+#[test]
+fn a_double_click_resets_nothing() {
+    let mut s = shot(Page::Settings, [1320, 1300]);
+    let old = s.app.saved.params.clone();
+    let at = s.find("Reset").unwrap().center();
+    s.act(&format!("click {0},{1}; wait 0.1; click {0},{1}; wait 0.4", at.x, at.y));
+    assert!(s.app.saved.params == old && !s.app.reset_armed);
+}
+
+/// What the settings page has to say is on it in the smallest window too, and in reach of the eye.
+#[test]
+fn the_settings_say_what_they_did() {
+    for size in [[1320, 820], [720, 520]] {
+        let mut s = shot(Page::Settings, size);
+        let row = s.find("Theme").unwrap();
+        s.app.backup_msg = "This isn't a settings file".into();
+        s.run(0.3, vec![]);
+        let msg = s.find("This isn't a settings file").unwrap_or_else(|| panic!("nothing said at {size:?}"));
+        assert!(s.page().contains_rect(msg) && s.find("Theme").unwrap() == row, "{msg:?} at {size:?}");
+    }
+}
+
+/// The licenses' lines fit the dialog, and no word is lost.
+#[test]
+fn the_licenses_are_broken_at_spaces() {
+    let lines = settings::wrapped(NOTICES);
+    assert!(lines.iter().all(|l| l.chars().count() <= 80));
+    assert!(lines.iter().flat_map(|l| l.split_whitespace()).eq(NOTICES.split_whitespace()));
 }
 
 #[test]
@@ -225,6 +283,8 @@ fn the_trays_buttons_work() {
     s.tray = true;
     s.app.saved.devices.monitor = Some("Headphones".into());
     s.run(0.2, vec![]);
+    let (open, quit) = (s.find("Open Tacet").unwrap(), s.find("Quit").unwrap());
+    assert!(quit.top() - open.top() > 28.0, "Quit lies over Open Tacet");
     click(&mut s, "Mute");
     assert!(s.app.mute_output && s.find("Unmute").is_some());
     click(&mut s, "Hear myself");

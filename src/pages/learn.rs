@@ -27,10 +27,12 @@ impl App {
                     ui::Slider::new("Looseness", loose, 1.0, 8.0, 0.2, 3.0, "").width(200.0).bare(ui);
                 });
             });
-            if !self.learn_msg.is_empty() {
-                ui::caption(ui, self.learn_msg.as_str());
-            }
         });
+    }
+
+    /// How the last try went, on the card whose Learn started it.
+    fn learn_news(&self, ui: &egui::Ui, kind: Kind) -> Option<String> {
+        (!self.learn_msg.is_empty() && ui.data(|d| d.get_temp(egui::Id::unique(LAST))) == Some(kind)).then(|| self.learn_msg.clone())
     }
 
     /// Sounds are learned after noise removal, which Bypass skips.
@@ -41,6 +43,7 @@ impl App {
     fn learned_noises(&mut self, ui: &mut egui::Ui) {
         let (can, learning) = (self.can_learn(), self.meters.learning);
         let (mut learn, mut forget) = (false, None);
+        let desc = self.learn_news(ui, Kind::Noise).unwrap_or("Name it, then make the sound for 5 seconds. Quiet moments are left out".into());
         let looseness = self.saved.params.learn_match;
         let name = &mut self.noise_name;
         let control = |ui: &mut egui::Ui| {
@@ -49,7 +52,7 @@ impl App {
         };
         let noises = &mut self.saved.profiles.noises;
         let dist = &self.meters.match_dist;
-        ui::group(ui, icon::LEARN, "Learn a noise", "Name it, then make the sound for 5 seconds. Quiet moments are left out", control, |ui| {
+        ui::group(ui, icon::LEARN, "Learn a noise", &desc, control, |ui| {
             if let Some((Kind::Noise, part)) = learning {
                 progress(ui, part);
             }
@@ -72,6 +75,7 @@ impl App {
             self.pending_noise_name = if n.is_empty() { format!("Noise {}", self.saved.profiles.noises.len() + 1) } else { n.to_string() };
             self.noise_name.clear();
             self.learn(Kind::Noise, 5.0);
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(LAST), Kind::Noise));
         }
         if let Some(i) = forget {
             self.saved.profiles.noises.remove(i);
@@ -87,28 +91,36 @@ impl App {
             (true, _) => "Learned. Sounds like this are never muted",
             _ => "Talk and sing for 10 seconds so it never cuts you. Pauses are left out",
         };
+        let news = self.learn_news(ui, Kind::Keep);
         let (mut learn, mut forget) = (false, false);
         let control = |ui: &mut egui::Ui| {
             learn = ui::button(ui, can, "Learn (10 s)").on_disabled_hover_text(WHY).clicked();
             forget = learned && ui::button(ui, true, "Forget").clicked();
         };
-        ui::group(ui, icon::MUSIC, "Learn your voice", desc, control, |ui| {
+        ui::group(ui, icon::MUSIC, "Learn your voice", news.as_deref().unwrap_or(desc), control, |ui| {
             if let Some((Kind::Keep, part)) = self.meters.learning {
                 progress(ui, part);
             }
             if learned && !outdated {
                 let looseness = self.saved.params.learn_match;
-                ui::row(ui, "Sounds like you right now", |ui| match_bar(ui, self.meters.keep_dist, looseness));
+                ui::row(ui, "Sounds like you right now", |ui| {
+                    ui.add_space(84.0); // under the noises' meters, which have a switch and a button beside them
+                    match_bar(ui, self.meters.keep_dist, looseness);
+                });
             }
         });
         if learn {
             self.learn(Kind::Keep, 10.0);
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(LAST), Kind::Keep));
         }
         if forget {
             self.saved.profiles.keep = None;
         }
     }
 }
+
+/// Where the page keeps what was learned last.
+const LAST: &str = "learned last";
 
 const WHY: &str = "Needs audio running and Bypass off";
 

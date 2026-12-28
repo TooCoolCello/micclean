@@ -178,7 +178,7 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
         1.0
     };
     if snr < 20.0 {
-        notes.push("The room is loud next to your voice. Teaching MicClean the noise (Learn sounds) will help more than any setting.".into());
+        notes.push("The room is loud next to your voice. Teaching Tacet the noise (Tools, Learn a sound) will help more than any setting.".into());
     }
 
     // Your average spectrum while talking, and the room's.
@@ -354,6 +354,15 @@ fn hz(f: f32) -> String {
     if f >= 1000.0 { format!("{:.1} kHz", f / 1000.0) } else { format!("{f:.0} Hz") }
 }
 
+fn signed(v: f32) -> String {
+    format!("{v:+.1}").replace('-', "−").replace("+0.0", "0.0")
+}
+
+/// "+3.0 dB", "−3.0 dB" or "0.0 dB".
+pub fn signed_db(v: f32) -> String {
+    signed(v) + " dB"
+}
+
 /// One line per effect whose Smart setup settings differ, for the summary and Suggest.
 pub fn changes(old: &Params, new: &Params) -> Vec<String> {
     let mut out = Vec::new();
@@ -363,7 +372,7 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
             out.push(format!("{name}: {}", parts.join(" · ")));
         }
     };
-    let db = |what: &str, a: f32, b: f32| ((a - b).abs() >= 0.05).then(|| format!("{what}{a:+.1} → {b:+.1} dB"));
+    let db = |what: &str, a: f32, b: f32| ((a - b).abs() >= 0.05).then(|| format!("{what}{} → {}", signed(a), signed_db(b)));
     // The same names as the steps in the app (main.rs Node::title), in plain words.
     line("Microphone", &[db("gain ", old.input_gain_db, new.input_gain_db)]);
     let strength = (old.denoise_strength != new.denoise_strength)
@@ -377,9 +386,9 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
             .map(|b| match b.kind {
                 BandKind::LowCut => format!("low cut {}", hz(b.freq)),
                 BandKind::HighCut => format!("high cut {}", hz(b.freq)),
-                BandKind::LowShelf => format!("{:+.1} dB below {}", b.gain_db, hz(b.freq)),
-                BandKind::HighShelf => format!("{:+.1} dB above {}", b.gain_db, hz(b.freq)),
-                BandKind::Bell => format!("{:+.1} dB at {}", b.gain_db, hz(b.freq)),
+                BandKind::LowShelf => format!("{} below {}", signed_db(b.gain_db), hz(b.freq)),
+                BandKind::HighShelf => format!("{} above {}", signed_db(b.gain_db), hz(b.freq)),
+                BandKind::Bell => format!("{} at {}", signed_db(b.gain_db), hz(b.freq)),
                 BandKind::Notch => format!("notch at {}", hz(b.freq)),
                 _ => format!("{} at {}", b.kind.name().to_lowercase(), hz(b.freq)),
             })

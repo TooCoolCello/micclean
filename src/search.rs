@@ -19,7 +19,7 @@ pub enum Where {
 /// Everything to find: per page the names its controls carry (see [ui::spot]) and other words
 /// people look for them with. A page itself is the entry without a name.
 const TABLE: &[(Where, &[(&str, &str)])] = &[
-    (Where::At(Page::Overview), &[("", "home status start sounds good problem level peak delay latency processor cpu"), ("Smart setup", "automatic wizard tune calibrate set up my voice"), ("Discord and OBS", "steps help voice app stream krisp")]),
+    (Where::At(Page::Overview), &[("", "home status start sounds good problem level peak delay latency processor cpu"), ("Smart setup", "automatic wizard tune calibrate set up my voice"), ("Set up Discord or OBS", "steps help voice app stream krisp")]),
     (Where::At(Page::Mic), &[
         ("", "microphone input device mic audio interface"),
         ("Your microphone", "input device choose interface usb"),
@@ -220,7 +220,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
     (Where::At(Page::Settings), &[
         ("", "options preferences"),
         ("Theme", "dark light mode look appearance windows"),
-        ("Accent colour", "color blue mint graphite look"),
+        ("Accent color", "colour blue mint graphite look"),
         (os::AUTOSTART, "autostart boot login sign in launch startup"),
         ("When I close the window", "tray minimize quit exit"),
         ("Updates", "tacet version check new download"),
@@ -456,7 +456,7 @@ mod tests {
         }
         assert_eq!(find("gate threshold")[0], "Gate: Threshold");
         assert_eq!(find("equalizer")[0], "EQ");
-        assert_eq!(find("discord")[0], "Overview: Discord and OBS");
+        assert_eq!(find("discord")[0], "Overview: Set up Discord or OBS");
         assert!(find("xylophone").is_empty() && find(" ").is_empty());
         assert!(find("gain").len() <= MOST);
     }

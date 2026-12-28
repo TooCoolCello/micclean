@@ -2,14 +2,11 @@
 
 use super::*;
 
-/// Where a voice should peak before any gain.
-const RAW: (f32, f32) = (-24.0, -9.0);
-
 impl App {
     pub fn mic(&mut self, ui: &mut egui::Ui, m: &Meters) {
         self.step_header(ui, Node::Input, m);
         self.trace.push(u32::MAX - 4, m.frames, m.in_db, 0.0, m.in_db);
-        over_graph(ui, 190.0, |ui| {
+        over_graph(ui, |ui| {
             rows(ui, |ui| {
                 self.mic_device(ui);
                 self.mic_channels(ui);
@@ -17,8 +14,8 @@ impl App {
                 gain_setting(ui, icon::VOLUME, "Input gain", about, &mut self.saved.params.input_gain_db, -20.0);
             });
             ui::card(ui, |ui| {
-                level_row(ui, "Before gain", self.raw_hold, Some(RAW));
-                level_row(ui, "After gain", m.in_db, Some(ui::GOOD));
+                level_row(ui, "Before gain", self.raw_hold, None);
+                level_row(ui, "After gain", self.mic_hold(), Some(ui::GOOD));
                 level_note(ui, self.mic_advice());
             });
         });
@@ -93,12 +90,18 @@ impl App {
         }
     }
 
-    /// What the level of the mic itself asks for.
+    /// Your mic with its input gain, held at its peaks for a moment.
+    pub fn mic_hold(&self) -> f32 {
+        self.raw_hold + self.saved.params.input_gain_db
+    }
+
+    /// What the level of the mic itself asks for. It goes by the average while you talk.
     pub fn mic_advice(&self) -> &'static str {
         match () {
             _ if !self.running() => "Audio isn't running.",
             _ if self.stats.voiced < 100 => "Talk normally for a few seconds to check your level.",
             _ if self.stats.raw_peak < -42.0 => "Very quiet. Turn up the gain knob on your mic or audio interface: that's cleaner than adding gain here.",
+            _ if self.stats.raw_peak < -30.0 => "A little quiet. Turn up the gain knob on your mic or audio interface.",
             _ if self.stats.raw_peak > -8.0 => "Very loud. Turn the gain knob on your mic or audio interface down a little, or it may clip.",
             _ => "Your mic's level is good.",
         }
