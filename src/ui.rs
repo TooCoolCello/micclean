@@ -585,7 +585,7 @@ pub fn flash(ctx: &egui::Context, name: &str) {
 
 /// The name still looked for, once the page had one whole frame without it: "More" rows open
 /// themselves to look.
-fn still_looking(ctx: &egui::Context) -> bool {
+pub fn still_looking(ctx: &egui::Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     ctx.data(|d| d.get_temp::<Flash>(flash_id())).is_some_and(|f| f.since.is_none() && frame > f.asked + 1)
 }
@@ -740,7 +740,7 @@ pub fn choice_with<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T,
 }
 
 /// The 16x3 accent line under a picked choice or a held button.
-fn picked_line(ui: &Ui, rect: Rect) {
+pub fn picked_line(ui: &Ui, rect: Rect) {
     let line = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 1.5), Vec2::new(16.0, 3.0));
     ui.painter().rect_filled(line, 1.5, pal(ui).accent);
 }
@@ -787,7 +787,7 @@ impl<'a> Btn<'a> {
         self.enabled = enabled;
         self
     }
-    /// Held or switched on: a fill and an accent line.
+    /// Held or switched on: a fill and an accent line. With an arrow, that points up instead.
     pub fn on(mut self, on: bool) -> Self {
         self.on = on;
         self
@@ -856,9 +856,10 @@ impl<'a> Btn<'a> {
             }
             if self.chevron {
                 let color = if enabled && self.fill != Fill::Accent { p.text2 } else { text };
-                painter.text(Pos2::new(x + 14.0, y), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(10.0), color);
+                let arrow = if self.on { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
+                painter.text(Pos2::new(x + 14.0, y), Align2::CENTER_CENTER, arrow, icon_font(10.0), color);
             }
-            if self.on {
+            if self.on && !self.chevron {
                 picked_line(ui, rect);
             }
             focus_ring(ui, &resp, 4.0);
@@ -1606,6 +1607,11 @@ pub fn menu_line(ui: &mut Ui) {
 
 /// A drop-down: shows what is picked; add fills its list with [pick_item]s.
 pub fn combo(ui: &mut Ui, name: &str, picked: &str, width: f32, add: impl FnOnce(&mut Ui)) -> Response {
+    combo_after(ui, name, picked, width, 0.0, add)
+}
+
+/// The same with this much room before the text, for whoever calls it to draw in.
+pub fn combo_after(ui: &mut Ui, name: &str, picked: &str, width: f32, room: f32, add: impl FnOnce(&mut Ui)) -> Response {
     let p = pal(ui);
     let width = width.min(ui.available_width());
     let sense = if ui.is_enabled() { Sense::click() } else { Sense::hover() };
@@ -1614,7 +1620,7 @@ pub fn combo(ui: &mut Ui, name: &str, picked: &str, width: f32, add: impl FnOnce
     let fill = if resp.hovered() { p.control_hover } else { p.control };
     ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
     ui.painter().hline(rect.x_range().shrink(3.0), rect.bottom() - 0.5, Stroke::new(1.0, p.control_edge));
-    let text = Rect::from_min_max(rect.min + Vec2::new(12.0, 0.0), rect.max - Vec2::new(32.0, 0.0));
+    let text = Rect::from_min_max(rect.min + Vec2::new(12.0 + room, 0.0), rect.max - Vec2::new(32.0, 0.0));
     line_at(ui, text, Align2::LEFT_CENTER, picked, FontId::proportional(14.0), if ui.is_enabled() { p.text } else { p.text4 });
     ui.painter().text(rect.right_center() - Vec2::new(17.0, 0.0), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(12.0), p.text2);
     focus_ring(ui, &resp, 4.0);

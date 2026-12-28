@@ -1,6 +1,6 @@
 //! EQ match: bands that give what's heard the tone of a recording.
 
-use super::eq::{column, knob};
+use super::eq::{four, knob};
 use crate::dsp::{self, Analyzer, BANDS, Band, SR, Scope, Side, Tone};
 use crate::{plugins, ui};
 use eframe::egui::{self, RichText, Vec2};
@@ -241,61 +241,63 @@ impl Match {
         self.level * self.strength
     }
 
+    /// As high as a band's card, so the graph stays where it is.
     pub fn show(&mut self, ui: &mut egui::Ui, owner: Option<isize>, max: usize) -> Option<Done> {
         let p = ui::pal(ui);
         let mut done = None;
-        ui::columns(ui, &["Match a recording"], 340.0, |ui, _| {
-            let small = |text: &str| RichText::new(text).size(12.0);
-            // Beside the sliders, or above them all.
-            let width = if ui.available_width() < 720.0 { ui.available_width() } else { 400.0 };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 8.0);
-                column(ui, width, |ui| {
-                    ui.label(small("Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.").color(p.text2));
-                    ui.horizontal(|ui| {
-                        let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
-                        if pick.clicked()
-                            && let Some(path) = plugins::pick_wav(owner)
-                        {
-                            self.open(&path);
-                        }
-                        let (text, color) = match (&self.wanted, &self.error) {
-                            (_, Some(why)) => (why.as_str(), p.warn),
-                            (Some((name, _)), _) => (name.as_str(), p.text),
-                            _ => ("No recording yet", p.text2),
-                        };
-                        ui.add(egui::Label::new(small(text).color(color)).truncate());
-                    });
-                    ui.horizontal(|ui| {
-                        let again = ui::icon_button(ui, true, ui::icon::MIC, "Listen again").on_hover_text("Takes in your voice anew, as it comes out of this EQ now");
-                        if again.clicked() {
-                            (self.own, self.secs, self.at) = (Vec::new(), 0.0, 0);
-                        }
-                        let enough = self.secs >= SECS;
-                        let text = if enough { "Your voice: heard enough".into() } else { format!("Talk or sing: {:.0} of {SECS:.0} s heard", self.secs) };
-                        ui.label(small(&text).color(if enough { p.good } else { p.text }));
-                    });
-                });
-                knob(ui, ui::Slider::new("Strength", &mut self.strength, 0.0, 1.0, 0.01, 1.0, "").percent(), None, "How far to go. Half is often enough.");
-                knob(ui, ui::Slider::new("Bands", &mut self.count, 1.0, 10.0, 1.0, 6.0, ""), None, "The most bands it may use. Fewer only do the broad strokes.");
-                column(ui, 140.0, |ui| {
-                    let same = self.fit.is_empty() && !self.want.is_empty();
-                    let add = ui::accent_button(ui, !self.fit.is_empty(), "Add these bands")
-                        .on_hover_text("Adds them to the ones you have, and sets Output so your voice stays as loud. The dashed line is what's wanted, the thin one what they do.")
-                        .on_disabled_hover_text(if max == 0 {
-                            "All bands are in use. Remove some first."
-                        } else if same {
-                            "They sound alike already"
-                        } else {
-                            "It needs a recording and a few seconds of your voice"
-                        });
-                    if add.clicked() {
-                        done = Some(Done::Apply);
+        let line = |ui: &mut egui::Ui, text: &str, color| drop(ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate()));
+        ui::card(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), egui::Sense::hover());
+            ui::line_at(ui, rect, egui::Align2::LEFT_CENTER, "Match a recording", ui::semibold(14.0), p.text);
+            let mut right = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            right.spacing_mut().item_spacing.x = 8.0;
+            if ui::button(&mut right, true, "Cancel").clicked() {
+                done = Some(Done::Cancel);
+            }
+            let ready = !self.fit.is_empty();
+            let tip = if ready {
+                "Adds them to the ones you have, and sets Output so your voice stays as loud. The dashed line is what's wanted, the thin one what they do."
+            } else if max == 0 {
+                "All bands are in use. Remove some first."
+            } else if !self.want.is_empty() {
+                "They sound alike already"
+            } else {
+                "It needs a recording and a few seconds of your voice"
+            };
+            if ui::Btn::new("Add these bands").accent().enabled(ready).show(&mut right).on_hover_text(tip).clicked() {
+                done = Some(Done::Apply);
+            }
+            match &self.error {
+                Some(why) => line(ui, why, p.warn),
+                None => line(ui, "Adds bands that give you the tone of a recording, not its loudness. Nothing leaves this PC.", p.text2),
+            }
+            ui.add_space(8.0);
+            four(ui, 56.0, |ui, n| match n {
+                0 => {
+                    let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
+                    if pick.clicked()
+                        && let Some(path) = plugins::pick_wav(owner)
+                    {
+                        self.open(&path);
                     }
-                    if ui::button(ui, true, "Cancel").clicked() {
-                        done = Some(Done::Cancel);
+                    match &self.wanted {
+                        Some((name, _)) => line(ui, name, p.text),
+                        None => line(ui, "No recording yet", p.text2),
                     }
-                });
+                }
+                1 => {
+                    let again = ui::icon_button(ui, true, ui::icon::MIC, "Listen again").on_hover_text("Takes in your voice anew, as it comes out of this EQ now");
+                    if again.clicked() {
+                        (self.own, self.secs, self.at) = (Vec::new(), 0.0, 0);
+                    }
+                    if self.secs >= SECS {
+                        line(ui, "Your voice: heard enough", p.good);
+                    } else {
+                        line(ui, &format!("Talk or sing: {:.0} of {SECS:.0} s heard", self.secs), p.text);
+                    }
+                }
+                2 => drop(knob(ui, ui::Slider::new("Strength", &mut self.strength, 0.0, 1.0, 0.01, 1.0, "").percent(), None, "How far to go. Half is often enough.")),
+                _ => drop(knob(ui, ui::Slider::new("Bands", &mut self.count, 1.0, 10.0, 1.0, 6.0, ""), None, "The most bands it may use. Fewer only do the broad strokes.")),
             });
         });
         done

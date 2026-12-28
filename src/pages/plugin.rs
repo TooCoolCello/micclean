@@ -20,7 +20,6 @@ impl App {
                 ui::info_bar(ui, Severity::Warning, "This plugin stopped", why, false, |ui| {
                     again = ui::button(ui, true, "Try again").clicked();
                 });
-                e.crashed &= !again;
             }
             (_, Some(Ok(inst))) => {
                 if let Some(why) = &inst.editor_error {
@@ -31,18 +30,16 @@ impl App {
                 ui.allocate_rect(rect, Sense::hover());
                 ui.painter().rect(rect, 4.0, p.graph, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
                 let mut dock = can_dock;
-                if inst.is_popped_out() {
-                    dock = false;
-                    let middle = Rect::from_center_size(rect.center(), vec2(rect.width().min(320.0), 80.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(middle).layout(Layout::top_down(Align::Center)), |ui| {
-                        ui.label("It is open in its own window");
+                let middle = Rect::from_center_size(rect.center(), vec2(rect.width().min(400.0), 96.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(middle).layout(Layout::top_down(Align::Center)), |ui| {
+                    let out = inst.is_popped_out();
+                    ui.label(if out { "It is open in its own window" } else { "The plugin's own window goes here" });
+                    ui::caption(ui, "If it crashes, Tacet keeps it off and carries on.");
+                    if out {
                         ui.add_space(8.0);
                         dock = ui::accent_button(ui, true, "Bring it back").clicked();
-                    });
-                } else {
-                    let text = "The plugin's own window goes here";
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), p.text2);
-                }
+                    }
+                });
                 if dock && let Some((ox, oy)) = self.hwnd.and_then(ui::client_origin) {
                     let px = |v: f32| (v * ui.ctx().pixels_per_point()).round() as i32;
                     let r = rect.shrink(1.0);
@@ -72,5 +69,65 @@ impl App {
         if again {
             self.set_on(node, true);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::dsp::{Params, Slot};
+    use crate::plugins::{Entry, Format, Info};
+    use crate::shot::Shot;
+
+    const KEY: u32 = 7;
+
+    fn info() -> Info {
+        Info { format: Format::Vst3, path: "C:/Plugins/Example.vst3".into(), uid: "0".into(), name: "Example".into(), vendor: "Someone".into() }
+    }
+
+    /// The page of a plugin that runs, or didn't start and why.
+    fn shot(runs: Result<(), &str>) -> Shot {
+        let mut params = Params { rack: Default::default(), ..Params::default() };
+        params.rack[0] = Some(Slot { id: 1, on: true, fx: Fx::Plugin { key: KEY } });
+        let plugins = vec![Entry { key: KEY, info: info(), state: String::new(), crashed: false }];
+        let devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Devices::default() };
+        let mut s = Shot::new(Saved { params, plugins, devices, ..Default::default() }, vec![0.0; 48_000], [1320, 820], true);
+        s.app.plugins.pretend(KEY, &info(), runs);
+        s.app.goto(Page::Fx(1));
+        s.run(0.3, vec![]);
+        s
+    }
+
+    fn click(s: &mut Shot, text: &str) {
+        let p = s.find(text).unwrap_or_else(|| panic!("no {text} in view")).center();
+        s.act(&format!("click {},{}; wait 0.3", p.x, p.y));
+    }
+
+    #[test]
+    fn the_page_says_how_the_plugin_is_and_helps() {
+        let mut s = shot(Ok(()));
+        assert!(s.find("VST3 plugin by Someone").is_some() && s.find("The plugin's own window goes here").is_some());
+        click(&mut s, "Pop out");
+        assert!(s.find("It is open in its own window").is_some() && s.find("Bring it back").is_some() && s.find("Pop out").is_none());
+
+        // It crashes: it's off and out of the list.
+        for again in ["Try again", "Turn on"] {
+            s.app.plugins = Default::default();
+            (s.app.saved.plugins[0].crashed, s.app.saved.params.rack[0].as_mut().unwrap().on) = (true, false);
+            s.run(0.3, vec![]);
+            assert!(s.find("This plugin stopped").is_some(), "{again}");
+            click(&mut s, again);
+            assert!(!s.app.saved.plugins[0].crashed && s.app.saved.params.rack[0].unwrap().on, "{again}");
+            assert!(s.find("Loading the plugin").is_some(), "{again}");
+        }
+
+        let mut s = shot(Err("The file is gone"));
+        assert!(s.find("It didn't load").is_some() && s.find("The file is gone").is_some());
+        click(&mut s, "Try again");
+        assert!(s.find("Loading the plugin").is_some());
+
+        s.app.saved.plugins.clear();
+        s.run(0.3, vec![]);
+        assert!(s.find("This plugin isn't in your settings any more").is_some());
     }
 }

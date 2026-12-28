@@ -69,7 +69,39 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("Speed", "fast slow"),
         ("Loudness (LUFS)", "k weighting measure"),
     ]),
-    (Where::Fx(FxKind::Eq), &[("", "equalizer tone bass treble band bell shelf curve parametric"), ("Whole EQ", "output scale auto gain copy paste undo"), ("Analyzer", "spectrum speed tilt resolution freeze"), ("Match", "recording reference tone")]),
+    (Where::Fx(FxKind::Eq), &[
+        ("", "equalizer tone bass treble band bell shelf curve parametric"),
+        ("Analyzer", "spectrum show speed detail resolution tilt freeze hold peaks before after"),
+        ("Graph range", "zoom db"),
+        ("Match", "recording reference tone wav"),
+        ("Undo", "back"),
+        ("Redo", "again"),
+        ("Mouse and keys", "help shortcuts gestures"),
+        ("Scale", "stronger gentler amount"),
+        ("Output", "volume level gain"),
+        ("Auto gain", "loudness automatic"),
+        ("Copy all bands", ""),
+        ("Paste", "bands"),
+        ("Remove all bands", "clear reset flat"),
+        ("Hear what it removes", "listen difference delta"),
+        ("Hear what moves the bands", "listen side chain detector"),
+        ("Character", "clean subtle warm transformer tubes"),
+        ("Add band", "new"),
+        ("Shape", "bell shelf cut notch tilt pass type"),
+        ("Slope", "steep db oct"),
+        ("Listen", "solo band"),
+        ("Frequency", "band where hz pitch"),
+        ("Gain", "band boost cut louder quieter"),
+        ("Width", "band q bandwidth narrow wide"),
+        ("Dynamic", "band moves loud duck"),
+        ("Range", "dynamic band how far"),
+        ("Attack", "dynamic band speed ms"),
+        ("Release", "dynamic band speed ms"),
+        ("Auto threshold", "dynamic band automatic"),
+        ("Spectral", "resonance whistle harsh"),
+        ("Density", "spectral"),
+        ("Other sounds", "side chain from to"),
+    ]),
     (Where::Fx(FxKind::Air), &[
         ("", "exciter top end brighter high shelf"),
         ("Air", "amount lift"),
@@ -279,7 +311,8 @@ impl App {
         if hits.is_empty() {
             hits = find(true);
         }
-        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        // Of two that fit as well, the shorter name is closer to what was typed.
+        hits.sort_by_key(|h| (std::cmp::Reverse(h.0), h.1.title.len()));
         hits.into_iter().take(MOST).map(|h| h.1).collect()
     }
 }

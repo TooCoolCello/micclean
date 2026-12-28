@@ -42,6 +42,13 @@ impl App {
             listen: &mut self.listen_hold,
         };
         let pr = &mut self.saved.params;
+        // The EQ keeps its graph in view and scrolls what's under it itself.
+        if let Node::Fx(i) = node
+            && let Some(dsp::Slot { fx: Fx::Eq(t), .. }) = &mut pr.rack[i]
+        {
+            self.eq_ui.owner = self.hwnd;
+            return panels::eq(ui, &mut self.eq_ui, t, &mut cx);
+        }
         frame::scroll(ui, |ui| match node {
             Node::Noise => panels::noise(ui, pr, &mut cx),
             Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
@@ -49,8 +56,7 @@ impl App {
             Node::Limiter => panels::limiter(ui, &mut pr.limiter, &mut cx),
             Node::Fx(i) => {
                 if let Some(s) = &mut pr.rack[i] {
-                    self.eq_ui.owner = self.hwnd;
-                    panels::effect(ui, &mut s.fx, &mut self.eq_ui, &mut cx);
+                    panels::effect(ui, &mut s.fx, &mut cx);
                 }
             }
             Node::Input | Node::Echo | Node::Output => {}
