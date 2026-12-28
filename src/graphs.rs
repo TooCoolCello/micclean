@@ -2,8 +2,9 @@
 //! They only run while their page is on screen.
 
 use crate::dsp::Meters;
+use crate::panels::graph::{BESIDE, UNDER, number, tick};
 use crate::ui;
-use eframe::egui::{self, Align2, Color32, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::time::{Duration, Instant};
 
 /// Triangle strip between two polylines of the same length, for filled areas.
@@ -66,22 +67,33 @@ pub fn meter(ui: &mut egui::Ui, width: f32, value: f32, lo: f32, hi: f32, mark: 
     }
 }
 
+/// Its background, `height` high, with room beside and under it for its numbers.
+fn plot(ui: &mut egui::Ui, height: f32) -> Rect {
+    let (room, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let rect = Rect::from_min_max(room.min, room.max - Vec2::new(BESIDE, UNDER));
+    ui.painter().rect_filled(rect, 4.0, ui::pal(ui).graph);
+    rect
+}
+
 /// Line graph of a history, oldest on the left. `zero` draws a reference line there.
 pub fn history_graph<const N: usize>(ui: &mut egui::Ui, h: &History<f32, N>, lo: f32, hi: f32, zero: Option<f32>, color: Color32, span: &str) {
     let pal = ui::pal(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 96.0), Sense::hover());
+    let rect = plot(ui, 96.0);
     let painter = ui.painter_at(rect);
-    painter.rect(rect, 4.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
     let y = |v: f32| rect.bottom() - rect.height() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let beside = |v: f32| number(ui, Pos2::new(rect.right() + BESIDE, y(v).clamp(rect.top() + 6.0, rect.bottom() - 6.0)), Align2::RIGHT_CENTER, tick(v));
     if let Some(z) = zero {
         painter.hline(rect.x_range(), y(z), Stroke::new(1.0, pal.grid));
+        // Not on top of the one at the end next to it.
+        if y(lo) - y(z) > 20.0 && y(z) - y(hi) > 20.0 {
+            beside(z);
+        }
     }
     let pts: Vec<Pos2> = h.iter().enumerate().map(|(k, v)| Pos2::new(rect.left() + rect.width() * k as f32 / (N - 1) as f32, y(v))).collect();
     painter.add(Shape::line(pts, Stroke::new(2.0, if ui.is_enabled() { color } else { pal.text2 })));
-    let small = FontId::proportional(11.0);
-    painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, format!("{hi:+.0} dB"), small.clone(), pal.text2);
-    painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), Align2::LEFT_BOTTOM, format!("{lo:+.0} dB").replace('-', "−"), small.clone(), pal.text2);
-    painter.text(rect.right_bottom() + Vec2::new(-6.0, -4.0), Align2::RIGHT_BOTTOM, span, small, pal.text2);
+    beside(hi);
+    beside(lo);
+    number(ui, rect.left_bottom() + Vec2::new(0.0, 11.0), Align2::LEFT_CENTER, span);
 }
 
 /// "A3 +12 cents" for a frequency.
@@ -89,7 +101,7 @@ pub fn note_name(f: f32) -> String {
     const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
     let midi = 69.0 + 12.0 * (f / 440.0).log2();
     let n = midi.round() as i32;
-    format!("{}{} {:+.0}¢", NAMES[n.rem_euclid(12) as usize], n.div_euclid(12) - 1, (midi - n as f32) * 100.0)
+    format!("{}{} {:+.0}¢", NAMES[n.rem_euclid(12) as usize], n.div_euclid(12) - 1, (midi - n as f32) * 100.0).replace('-', "−")
 }
 
 /// The detected pitch over the last few seconds on a note grid. Green while the gate was open.
@@ -110,14 +122,13 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
             };
             ui.label(RichText::new(state).small().color(if m.gate_open { pal.good } else { pal.text2 }));
         });
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 110.0), Sense::hover());
+        let rect = plot(ui, 124.0);
         let painter = ui.painter_at(rect);
-        painter.rect(rect, 4.0, pal.graph, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
         let (lo, hi) = (65.0f32.log2(), 1100.0f32.log2());
         let y = |f: f32| rect.bottom() - rect.height() * ((f.log2() - lo) / (hi - lo));
         for (octave, f) in [(2, 65.41f32), (3, 130.81), (4, 261.63), (5, 523.25), (6, 1046.5)] {
             painter.hline(rect.x_range(), y(f), Stroke::new(1.0, pal.divider));
-            painter.text(Pos2::new(rect.left() + 3.0, y(f) - 1.0), Align2::LEFT_BOTTOM, format!("C{octave}"), FontId::proportional(11.0), pal.text2);
+            number(ui, Pos2::new(rect.right() + BESIDE, y(f).clamp(rect.top() + 6.0, rect.bottom() - 6.0)), Align2::RIGHT_CENTER, format!("C{octave}"));
         }
         let x = |k: usize| rect.left() + rect.width() * k as f32 / (N - 1) as f32;
         let mut prev: Option<(Pos2, bool)> = None;
@@ -131,6 +142,7 @@ pub fn pitch_view<const N: usize>(ui: &mut egui::Ui, h: &History<(f32, bool), N>
             }
             prev = p.map(|p| (p, open));
         }
-        painter.text(rect.right_bottom() + Vec2::new(-4.0, -2.0), Align2::RIGHT_BOTTOM, span, FontId::proportional(11.0), pal.text2);
+        number(ui, rect.left_bottom() + Vec2::new(0.0, 11.0), Align2::LEFT_CENTER, span);
+        number(ui, rect.right_bottom() + Vec2::new(0.0, 11.0), Align2::RIGHT_CENTER, "now");
     });
 }

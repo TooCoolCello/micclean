@@ -174,8 +174,7 @@ fn khz(hz: f32) -> String {
 fn moving(ui: &mut egui::Ui, d: &mut Deess, cx: &Cx) {
     let pal = ui::pal(ui);
     let tall = tone::height_here(ui, REST);
-    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), tall));
-    cx.trace.graph(ui, tall, LEVELS, -LEVELS / 2.0, (!d.relative).then_some(d.threshold_db));
+    let rect = cx.trace.graph(ui, tall, LEVELS, -LEVELS / 2.0, (!d.relative).then_some(d.threshold_db)).rect;
     let resp = ui.interact(rect, ui.scope_id().with("threshold"), Sense::drag());
     let resp = resp.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Drag up or down to move the threshold.");
     let (hot, act) = tone::grab(ui, &resp, *d, |_| Some(()));
@@ -334,7 +333,7 @@ mod tests {
     fn the_threshold_is_dragged_on_the_moving_graph() {
         let mut s = open(Fx::Deess(Deess::default()), [1320, 820]);
         let p = at(&s, "S sounds against") + Vec2::new(0.0, 100.0);
-        let tenth = tone::height(820.0, REST) / 10.0;
+        let tenth = super::super::graph::tests::spot(&s, "trace").height() / 10.0;
         drag(&mut s, p, Vec2::new(5.0, tenth));
         assert!((now(&s).threshold_db + 30.0).abs() < 0.05, "{:?}", now(&s));
 

@@ -1352,7 +1352,21 @@ pub fn heading(ui: &mut Ui, text: &str) {
 /// One card with columns, each with its heading ("" for none). They wrap into fewer columns when
 /// one would get narrower than min_width; add paints column i.
 pub fn columns(ui: &mut Ui, titles: &[&str], min_width: f32, add: impl FnMut(&mut Ui, usize)) {
-    card_with(ui, Margin { left: 20, right: 20, top: 12, bottom: 12 }, |ui| bare_columns(ui, titles, min_width, add));
+    card_with(ui, COLUMNS, |ui| bare_columns(ui, titles, min_width, add));
+}
+
+const COLUMNS: Margin = Margin { left: 20, right: 20, top: 12, bottom: 12 };
+
+/// A card whose parts go from edge to edge: [padded_columns], then a [more_row].
+pub fn sheet<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    card_with(ui, Margin::ZERO, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui)
+    })
+}
+
+pub fn padded_columns(ui: &mut Ui, titles: &[&str], min_width: f32, add: impl FnMut(&mut Ui, usize)) {
+    egui::Frame::new().inner_margin(COLUMNS).show(ui, |ui| bare_columns(ui, titles, min_width, add));
 }
 
 /// The columns without the card, for inside one ("More").
@@ -1485,28 +1499,35 @@ pub fn expander<R>(ui: &mut Ui, icon: &str, title: &str, desc: &str, control: im
     })
 }
 
-/// The "More" row: what is behind it in a caption, a click opens it. For the bottom of a page or
-/// of a card.
+/// The "More" row: what is behind it in a caption, a click opens it. For the bottom of a page.
 pub fn more<R>(ui: &mut Ui, label: &str, about: &str, body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    card_with(ui, Margin::ZERO, |ui| more_row(ui, label, about, body))
+}
+
+/// The "More" row without its card, for the bottom of one.
+pub fn more_row<R>(ui: &mut Ui, label: &str, about: &str, body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let id = ui.scope_id().with(("more", label));
     let p = pal(ui);
-    card_with(ui, Margin::ZERO, |ui| {
-        let open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
-        resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), open, label));
-        spot(ui, label, rect);
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, 4.0, p.subtle);
-        }
-        let text = Rect::from_min_max(rect.min + Vec2::new(20.0, 0.0), rect.max - Vec2::new(44.0, 0.0));
-        let name = line_at(ui, text, Align2::LEFT_CENTER, label, FontId::proportional(14.0), p.text);
+    let open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), open, label));
+    spot(ui, label, rect);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, p.subtle);
+    }
+    if rect.top() > ui.min_rect().top() {
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.divider));
+    }
+    let text = Rect::from_min_max(rect.min + Vec2::new(20.0, 0.0), rect.max - Vec2::new(44.0, 0.0));
+    let name = line_at(ui, text, Align2::LEFT_CENTER, label, FontId::proportional(14.0), p.text);
+    if !open {
         line_at(ui, text.with_min_x(name.right() + 12.0), Align2::LEFT_CENTER, about, FontId::proportional(12.0), p.text2);
-        let glyph = if open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
-        ui.painter().text(rect.right_center() - Vec2::new(22.0, 0.0), Align2::CENTER_CENTER, glyph, icon_font(12.0), p.text2);
-        focus_ring(ui, &resp, 4.0);
-        folding(ui, id, resp.clicked(), |ui| {
-            egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 4, bottom: 14 }).show(ui, body).inner
-        })
+    }
+    let glyph = if open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
+    ui.painter().text(rect.right_center() - Vec2::new(22.0, 0.0), Align2::CENTER_CENTER, glyph, icon_font(12.0), p.text2);
+    focus_ring(ui, &resp, 4.0);
+    folding(ui, id, resp.clicked(), |ui| {
+        egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 4, bottom: 14 }).show(ui, body).inner
     })
 }
 

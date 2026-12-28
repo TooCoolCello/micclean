@@ -29,6 +29,7 @@ impl App {
         let measured = on || !matches!(node, Node::Fx(_)) && m.reason != "bypassed";
         let (level, change) = if measured { (level, change) } else { (-120.0, 0.0) };
         self.trace.push(of, m.frames, level, change);
+        self.trace.off = !on;
         self.fx_shown = id;
         let mut cx = panels::Cx {
             m,
@@ -42,18 +43,27 @@ impl App {
             listen: &mut self.listen_hold,
         };
         let pr = &mut self.saved.params;
+        // These keep their graphs in place and scroll their controls themselves.
+        match node {
+            Node::Gate => return panels::gate(ui, pr, &self.pitch_hist, &mut cx),
+            Node::Limiter => return panels::limiter(ui, &mut pr.limiter, &mut cx),
+            Node::Fx(i) => {
+                if let Some(dsp::Slot { fx: Fx::Comp(c), .. }) = &mut pr.rack[i] {
+                    return panels::comp(ui, c, &mut cx);
+                }
+            }
+            _ => {}
+        }
         frame::scroll(ui, |ui| match node {
             Node::Noise => panels::noise(ui, pr, &mut cx),
-            Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
             Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
-            Node::Limiter => panels::limiter(ui, &mut pr.limiter, &mut cx),
             Node::Fx(i) => {
                 if let Some(s) = &mut pr.rack[i] {
                     self.eq_ui.owner = self.hwnd;
                     panels::effect(ui, &mut s.fx, &mut self.eq_ui, &mut cx);
                 }
             }
-            Node::Input | Node::Echo | Node::Output => {}
+            Node::Input | Node::Echo | Node::Gate | Node::Limiter | Node::Output => {}
         });
     }
 }
