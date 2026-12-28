@@ -1134,7 +1134,8 @@ impl App {
         if let Some(s) = screen.filter(|_| easy) {
             size.y = size.y.min(s.height() - 16.0);
         }
-        let at = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+        // From maximized, Windows puts it back where it was before that.
+        let at = ctx.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().maximized != Some(true))).map(|r| r.min);
         let to = screen.zip(at).map(|(screen, at)| place(at, size, screen));
         size = to.map_or(size, |r| r.size());
         if easy {
