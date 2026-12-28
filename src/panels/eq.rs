@@ -2,6 +2,7 @@
 
 use super::Cx;
 use super::eq_match::{Done, Match};
+use super::graph::{self, BESIDE, UNDER};
 use super::spectrum::{self, Peak, Show, Speed, Spectrum};
 use crate::dsp::{self, BANDS, BRICKWALL, Band, BandKind, Bands, Character, Listen, Part, Tone};
 use crate::frame::{self, Fit};
@@ -33,9 +34,6 @@ const COLORS: [Color32; 8] = [
 ];
 const DYNAMIC_FIRST: &str = "Turn on Dynamic first";
 const NO_GAIN: &str = "This shape has no gain to move";
-/// The room for the dB right of the graph and for the Hz under it.
-const DB_W: f32 = 34.0;
-const HZ_H: f32 = 20.0;
 /// How high the card under it is, and with "More" open.
 const CARD_H: f32 = 158.0;
 const MORE_H: f32 = CARD_H + 96.0;
@@ -507,7 +505,7 @@ impl EqEditor {
     }
 
     fn graph(&mut self, ui: &mut Ui, all: Rect, t: &mut Tone, cx: &mut Cx) {
-        let rect = Rect::from_min_max(all.min, all.max - Vec2::new(DB_W, HZ_H));
+        let rect = Rect::from_min_max(all.min, all.max - Vec2::new(BESIDE, UNDER));
         let resp = ui.interact(rect, ui.scope_id().with("graph"), Sense::click_and_drag());
         let mut map = Map { rect, range: self.range, k: if t.scale < 0.05 { 1.0 } else { t.scale } };
         let ease = |i: usize, db: f32| if t.bands[i].is_some_and(|b| b.dynamic()) { ui::eased(ui, resp.id.with(i), db, 0.03) } else { 0.0 };
@@ -847,20 +845,15 @@ impl EqEditor {
         // Off, all of it is grey.
         let live = cx.on && ui.is_enabled();
         let color = |i: usize| if live { color(i) } else { pal.text3 };
-        let painter = ui.painter_at(rect);
-        painter.rect(rect, 4.0, pal.graph, Stroke::new(1.0, pal.card_stroke), StrokeKind::Inside);
-        let axis = |at: Pos2, align: Align2, text: String, color: Color32| ui.painter().text(at, align, text, FontId::proportional(11.0), color);
-        for (f, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1e3, "1k"), (2e3, "2k"), (5e3, "5k"), (1e4, "10k")] {
-            painter.vline(map.x(f), rect.y_range(), Stroke::new(1.0, pal.grid));
-            axis(Pos2::new(map.x(f), rect.bottom() + 4.0), Align2::CENTER_TOP, label.into(), pal.text2);
-        }
+        let painter = graph::plot(ui, rect);
+        graph::hz_lines(ui, &painter, rect, F_LO);
         let step = if rect.height() < 190.0 { self.range / 2.0 } else { RANGES.iter().position(|r| *r >= self.range).map_or(10.0, |i| STEPS[i]) };
         let lines = (self.range / step).round() as i32;
         for n in -lines..=lines {
             let (gain, y) = (n as f32 * step, map.y(n as f32 * step));
             painter.hline(rect.x_range(), y, Stroke::new(1.0, if n == 0 { pal.strong.gamma_multiply(0.5) } else { pal.grid }));
             let label = if n == 0 { "0".into() } else { format!("{}{}", if n < 0 { "−" } else { "+" }, gain.abs()) };
-            axis(Pos2::new(rect.right() + DB_W, y), Align2::RIGHT_CENTER, label, pal.text2);
+            graph::number(ui, Pos2::new(rect.right() + BESIDE, y), Align2::RIGHT_CENTER, label);
         }
 
         // The sound behind the curve, on a scale of its own.
@@ -940,7 +933,7 @@ impl EqEditor {
         }
         if t.bands.iter().all(Option::is_none) && self.matching.is_none() && self.drag.is_none() {
             let hint = "Double-click to add a band, and drag it on right away.\nLeft end: a low cut. Right end: a high cut. Between: a bell.";
-            tag(&painter, rect, Pos2::new(rect.center().x, zero - 5.0), hint.into(), pal);
+            graph::tag(&painter, rect, pal, Pos2::new(rect.center().x, zero - 5.0), hint.into());
         }
     }
 
@@ -984,7 +977,7 @@ impl EqEditor {
             painter.circle(at, if on { 6.0 } else { 4.5 }, if on { pal.text } else { pal.graph }, Stroke::new(1.5, pal.text));
             let note = note_name(p.freq);
             let text = format!("{}\n{}", hz(p.freq), note.split(' ').next().unwrap_or(""));
-            tag(painter, map.rect, at, text, pal);
+            graph::tag(painter, map.rect, pal, at, text);
         }
         for (i, b) in t.bands.iter().enumerate().filter_map(|(i, b)| Some((i, b.as_ref()?))) {
             let picked = self.sel >> i & 1 == 1;
@@ -1024,7 +1017,7 @@ impl EqEditor {
         if !b.on {
             text += "\nOff";
         }
-        tag(painter, map.rect, at, text, pal);
+        graph::tag(painter, map.rect, pal, at, text);
     }
 
     fn toolbar(&mut self, ui: &mut Ui, t: &mut Tone) {
@@ -1460,18 +1453,6 @@ fn about(b: &Band) -> String {
     text
 }
 
-/// A label by a spot in the graph, above it if there's room.
-fn tag(painter: &egui::Painter, rect: Rect, at: Pos2, text: String, pal: &ui::Palette) {
-    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), pal.text);
-    let size = galley.size() + Vec2::new(12.0, 6.0);
-    let half = size / 2.0;
-    let y = if at.y - 18.0 - size.y > rect.top() { at.y - 18.0 - half.y } else { at.y + 18.0 + half.y };
-    let x = at.x.clamp(rect.left() + half.x + 2.0, (rect.right() - half.x - 2.0).max(rect.left() + half.x + 2.0));
-    let r = Rect::from_center_size(Pos2::new(x, y), size);
-    painter.rect(r, 4.0, pal.flyout, Stroke::new(1.0, pal.card_stroke), StrokeKind::Inside);
-    painter.galley(r.min + Vec2::new(6.0, 3.0), galley, pal.text);
-}
-
 fn analyzer(ui: &mut Ui, s: &mut Spectrum) {
     egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
         let row = |ui: &mut Ui, label: &str, tip: &str, add: &mut dyn FnMut(&mut Ui)| {
@@ -1614,7 +1595,7 @@ mod tests {
     /// A band's button in the card. Its number is on its dot in the graph too.
     fn chip(s: &Shot, band: usize) -> Option<Rect> {
         let (name, graph) = ((band + 1).to_string(), map(s).rect);
-        s.texts().find(|t| t.0 == name && t.1.top() > graph.bottom() + HZ_H).map(|t| t.1)
+        s.texts().find(|t| t.0 == name && t.1.top() > graph.bottom() + UNDER).map(|t| t.1)
     }
 
     /// Clicks a slider in the card, this far right of the start of its name.
@@ -1942,7 +1923,7 @@ mod tests {
         assert!(b(&s).density > 0.7);
         click(&mut s, "Auto threshold");
         assert!(b(&s).dyn_auto);
-        let (right, dynamic, range) = (map(&s).rect.right() + DB_W - 40.0, s.find("Dynamic").unwrap().center().y + 10.0, b(&s).dyn_db);
+        let (right, dynamic, range) = (map(&s).rect.right() + BESIDE - 40.0, s.find("Dynamic").unwrap().center().y + 10.0, b(&s).dyn_db);
         for want in [0.0, range] {
             s.act(&format!("wait 0.5; click {right},{dynamic}"));
             assert_eq!(b(&s).dyn_db, want, "Dynamic");

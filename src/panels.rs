@@ -21,15 +21,15 @@ pub use deess::show as deess;
 pub use echo::show as echo;
 pub use eq::{EqEditor, show as eq};
 pub use gate::show as gate;
+pub use graph::controls;
 pub use level::show as level;
 pub use limiter::show as limiter;
 pub use noise::show as noise;
-pub use tone::controls;
 pub use warmth::show as warmth;
 
-use crate::dsp::{Fx, FxMeter, Listen, Meters, Part, Scope};
+use crate::dsp::{FxMeter, Listen, Meters, Part, Scope};
 use crate::ui;
-use eframe::egui::{self, Rect, Sense, Vec2};
+use eframe::egui;
 use std::collections::VecDeque;
 
 /// What a step's controls get besides its settings.
@@ -73,6 +73,15 @@ impl Cx<'_> {
 /// How far back the moving graphs go, in 10 ms frames.
 const TRACE: u64 = 600;
 
+/// One moment of a step: its audio frame, the level in, the gain on it and the level out, dB.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    frame: u64,
+    level: f32,
+    change: f32,
+    after: f32,
+}
+
 /// What the step on screen heard and did over the last seconds, for its moving graph. Filled
 /// as the window paints, so it starts empty when another step is opened.
 #[derive(Default)]
@@ -80,53 +89,33 @@ pub struct Trace {
     of: u32,
     /// The step is off: its graph is grey.
     pub off: bool,
-    /// Frame number, level (dBFS) and the gain on it (dB).
-    v: VecDeque<(u64, f32, f32)>,
+    v: VecDeque<Heard>,
 }
 
 impl Trace {
     /// `of`: which step this is, any number that's its own.
-    pub fn push(&mut self, of: u32, frame: u64, level_db: f32, change_db: f32) {
-        // A frame count that went back: audio restarted.
-        if self.of != of || self.v.back().is_some_and(|b| b.0 > frame) {
+    pub fn push(&mut self, of: u32, frame: u64, level: f32, change: f32, after: f32) {
+        // A frame count that went back is audio that restarted, a gap a window that wasn't painted.
+        if self.of != of || self.v.back().is_some_and(|b| b.frame > frame || b.frame + 50 < frame) {
             *self = Self { of, ..Self::default() };
         }
-        if self.v.back().is_none_or(|b| b.0 < frame) {
-            self.v.push_back((frame, level_db, change_db));
+        if self.v.back().is_none_or(|b| b.frame < frame) {
+            self.v.push_back(Heard { frame, level, change, after });
         }
-        while self.v.front().is_some_and(|f| f.0 + TRACE < frame) {
+        while self.v.front().is_some_and(|f| f.frame + TRACE < frame) {
             self.v.pop_front();
         }
     }
 
     /// The most it turned the sound down in there, dB (0 or less).
     pub fn most_down(&self) -> f32 {
-        self.v.iter().map(|v| v.2).fold(0.0, f32::min)
+        self.v.iter().map(|h| h.change).fold(0.0, f32::min)
     }
 
     /// Everything in there, for a graph of a page's own: seconds ago, level in and level out (dB).
     pub fn levels(&self) -> impl Iterator<Item = (f32, f32, f32)> {
-        let now = self.v.back().map_or(0, |b| b.0);
-        self.v.iter().map(move |&(t, level, change)| ((now - t) as f32 / 100.0, level, level + change))
-    }
-
-    /// Level before (grey) and after (accent) from `lo` dB up, with the numbers beside and under
-    /// it, and how far it was turned down in a lane of its own on top, on a scale of `gain` dB, or
-    /// left out at 0. `thresh` is a dashed line. The rect of the answer is the part from `lo` to 0 dB
-    /// and from TRACE frames ago to now, for what is painted or dragged on it.
-    pub fn graph(&self, ui: &mut egui::Ui, height: f32, lo: f32, gain: f32, thresh: Option<f32>) -> egui::Response {
-        let (room, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-        self.graph_in(ui, room, lo, gain, thresh)
-    }
-
-    /// The same in a place of its own.
-    fn graph_in(&self, ui: &egui::Ui, room: Rect, lo: f32, gain: f32, thresh: Option<f32>) -> egui::Response {
-        let past = graph::Past::new(room, lo, 0.0, gain);
-        graph::spot(ui, "trace", past.levels);
-        past.paint(ui, self.v.iter().map(|&(t, l, c)| (t, l, c, l + c)), thresh.map(|t| (t, false)), !self.off);
-        let mut resp = ui.interact(past.plot, ui.scope_id().with(("trace", room.min.x as i32, room.min.y as i32)), Sense::hover());
-        resp.rect = past.levels;
-        resp
+        let now = self.v.back().map_or(0, |b| b.frame);
+        self.v.iter().map(move |h| ((now - h.frame) as f32 / 100.0, h.level, h.after))
     }
 }
 
@@ -138,13 +127,13 @@ mod tests {
     fn the_trace_starts_over_for_another_step_and_after_a_restart() {
         let mut t = Trace::default();
         for f in 0..2000 {
-            t.push(1, f, -20.0, -3.0);
-            t.push(1, f, -20.0, -3.0); // painted twice within one audio frame
+            t.push(1, f, -20.0, -3.0, -23.0);
+            t.push(1, f, -20.0, -3.0, -23.0); // painted twice within one audio frame
         }
         assert_eq!(t.v.len() as u64, TRACE + 1);
-        t.push(2, 2000, -20.0, 0.0);
+        t.push(2, 2000, -20.0, 0.0, -20.0);
         assert_eq!(t.v.len(), 1);
-        t.push(2, 5, -20.0, 0.0);
+        t.push(2, 5, -20.0, 0.0, -20.0);
         assert_eq!(t.v.len(), 1);
     }
 }

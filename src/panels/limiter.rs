@@ -1,7 +1,7 @@
 //! The limiter's graphs and controls.
 
-use super::gate::{db, delay_line, pull};
-use super::graph::{self, Plot};
+use super::gate::{db, delay_line};
+use super::graph::{self, Past, Plot, pull};
 use super::Cx;
 use crate::dsp::{Limiter, SR, limit_curve_db};
 use crate::ui::{self, Mark, Slider};
@@ -9,23 +9,29 @@ use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, Sense};
 
 pub fn show(ui: &mut egui::Ui, l: &mut Limiter, cx: &mut Cx) {
     let (p, m) = (ui::pal(ui), cx.m);
-    let (left, right) = graph::pair(ui, (ui.available_height() * 0.45).max(320.0));
+    let (left, right) = graph::square(graph::room(ui));
     curve(ui, l, cx, left);
     // Its own scale: a limiter that takes off more than this is working on every word.
     let most = -cx.trace.most_down();
     let scale = [6.0, 12.0].into_iter().find(|s| *s >= most).unwrap_or(24.0);
-    cx.trace
-        .graph_in(ui, right, -60.0, scale, Some(l.ceiling_db))
-        .on_hover_text("Grey: what comes in. Coloured: what you send. The line on top is how far it turns peaks down.");
+    let past = Past::new(right, cx.trace, -60.0, 0.0, scale);
+    let about = "Grey: what comes in. Coloured: what you send. The line on top is how far it turns peaks down. Drag up or down to move the ceiling. Shift is finer.";
+    let hot = past.pull(ui, &mut l.ceiling_db, -12.0, 0.0, about);
+    let painter = past.sound(ui);
+    past.level_line(ui, &painter, l.ceiling_db, hot, || ceiling(l));
     let down = |v: f32| if v < 0.05 { "0.0 dB".into() } else { db(-v) };
     let peak = if m.out_db <= -59.0 { "−∞ dB".into() } else { db(m.out_db) };
     let (before, after) = graph::before_after(ui, cx.on);
     graph::legend(
         ui,
         &[(Mark::Fill, before, "Before"), (Mark::Fill, after, "After"), (Mark::Line, p.text, "Turned down, top scale"), (Mark::Dash, p.text, "Ceiling")],
-        &[("Now", 48.0, down(m.lim_db)), ("Most in 6 s", 48.0, down(most)), ("Peak out", 48.0, peak)],
+        &[("Now", 52.0, down(m.lim_db)), ("Most in 6 s", 52.0, down(most)), ("Peak out", 52.0, peak)],
     );
     graph::controls(ui, |ui| controls(ui, l));
+}
+
+fn ceiling(l: &Limiter) -> String {
+    format!("ceiling {:.2} dB", l.ceiling_db).replace('-', "−")
 }
 
 fn controls(ui: &mut egui::Ui, l: &mut Limiter) {
@@ -71,12 +77,13 @@ fn curve(ui: &egui::Ui, l: &mut Limiter, cx: &Cx, room: Rect) {
     let plot = Plot::new(room, range);
     let resp = ui.interact(plot.rect, ui.scope_id().with("curve"), Sense::drag());
     pull(ui, &resp, |v| -v.y, range.span() / plot.rect.height(), &mut l.ceiling_db, -12.0, 0.0);
-    plot.paint(ui, 6.0, cx.on, &[l.ceiling_db, l.soft], |i| limit_curve_db(l, i));
+    plot.paint(ui, 6.0, cx.on, [l.ceiling_db, l.soft], |i| limit_curve_db(l, i));
     let hot = resp.hovered() || resp.dragged();
     let at = plot.at(0.0, l.ceiling_db).y;
-    graph::dashes(&ui.painter_at(plot.rect), [Pos2::new(plot.rect.left(), at), Pos2::new(plot.rect.right(), at)], p.text, hot);
+    let painter = ui.painter_at(plot.rect);
+    graph::dashes(&painter, &[Pos2::new(plot.rect.left(), at), Pos2::new(plot.rect.right(), at)], p.text, hot);
     if hot {
-        graph::tag(ui, plot.rect, Pos2::new(plot.rect.left(), at), format!("ceiling {:.2} dB", l.ceiling_db).replace('-', "−"));
+        graph::tag(&painter, plot.rect, p, Pos2::new(plot.rect.left(), at), ceiling(l));
     }
     if m.out_db + m.lim_db > range.min && cx.on {
         plot.dot(ui, m.out_db + m.lim_db, m.out_db, p.accent);
@@ -130,6 +137,10 @@ mod tests {
         let at = curve.center();
         s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y + 3.0 * curve.height() / 36.0));
         assert_eq!(s.app.saved.params.limiter.ceiling_db, -4.2, "-1.23 and 3 dB down, to a tenth");
+        let past = spot(&s, "past");
+        let at = past.center();
+        s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y + 3.0 * past.height() / 60.0));
+        assert_eq!(s.app.saved.params.limiter.ceiling_db, -7.2, "the graph beside it moves it too");
         let at = s.find("Reset").unwrap().center();
         s.act(&format!("click {},{}", at.x, at.y));
         assert!(s.app.saved.params.limiter == Params::default().limiter);

@@ -1,14 +1,13 @@
 //! The compressor's controls: its curve and what it's doing to the sound, then every setting.
 
-use super::graph::{self, Past, Plot};
+use super::graph::{self, Past, Plot, signed};
 use super::spectrum::{self, Spectrum};
-use super::{Cx, TRACE};
+use super::Cx;
 use crate::dsp::{self, Character, Comp, CompStyle, Fx, FxMeter, Part};
 use crate::frame::Fit;
 use crate::graphs::band_fill;
 use crate::ui::{self, Btn, Mark, Slider};
 use eframe::egui::{self, Align, Align2, CursorIcon, FontId, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Shape, Stroke, Vec2};
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// Both graphs go from here up to 0 dBFS.
@@ -59,22 +58,18 @@ fn quick_starts() -> [(&'static str, &'static str, Comp); 6] {
 /// What the panel remembers of one compressor while the app runs. None of it is a setting.
 #[derive(Default)]
 struct State {
-    /// The settings the next three are of.
+    /// The settings the next two are of.
     of: Option<Comp>,
-    /// The level out for a steady level in, every half dB from LO.
-    curve: Vec<f32>,
     /// What the side chain makes of each spectrum::freq, dB.
     hears: Vec<f32>,
     /// What automatic make-up adds.
     auto_db: f32,
-    /// Audio frame, level in, gain on it and level out, over the last seconds.
-    past: VecDeque<(u64, f32, f32, f32)>,
     /// The settings quick starts replaced, the latest last.
     own: Vec<Comp>,
-    /// What a drag has got to before rounding: the threshold, or the level out at `lean`, the
-    /// level in it was started at to lean the curve over.
-    grab: f32,
+    /// The level in a drag was started at to lean the curve over, and the level out there that it
+    /// has got to, before rounding.
     lean: Option<f32>,
+    grab: f32,
     /// The side chain's handle under the mouse: low cut, high cut, bell.
     handle: Option<usize>,
     spectrum: Spectrum,
@@ -86,24 +81,9 @@ impl State {
             return;
         }
         self.of = Some(*c);
-        self.curve = (0..=120).map(|i| dsp::comp_curve_db(c, LO + 0.5 * i as f32)).collect();
         self.hears = dsp::comp_hears_db(c, &std::array::from_fn::<_, { spectrum::POINTS }, _>(spectrum::freq));
         let at = |auto_gain| dsp::comp_curve_db(&Comp { auto_gain, mix: 1.0, ..*c }, -20.0);
         self.auto_db = at(true) - at(false);
-    }
-
-    fn remember(&mut self, c: &Comp, cx: &Cx) {
-        let now = cx.m.frames;
-        // Sound that started over, or a window that wasn't painted for a while.
-        if self.past.back().is_some_and(|b| now < b.0 || now > b.0 + 50) {
-            self.past.clear();
-        }
-        if live(cx) && self.past.back().is_none_or(|b| b.0 < now) {
-            self.past.push_back((now, cx.fx.level_db, cx.fx.change_db, dsp::comp_out_db(c, &cx.fx)));
-        }
-        while self.past.front().is_some_and(|f| f.0 + TRACE < now) {
-            self.past.pop_front();
-        }
     }
 }
 
@@ -122,7 +102,6 @@ pub fn show(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx) {
         ui.add_space(4.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui::choice_with(ui, &mut c.style, &STYLES, false));
     });
-    st.remember(c, cx);
     graphs(ui, c, cx, st);
     graph::controls(ui, |ui| {
         ui::sheet(ui, |ui| {
@@ -171,7 +150,7 @@ fn controls(ui: &mut egui::Ui, c: &mut Comp, cx: &mut Cx, st: &State) {
             knob(ui, None, k, "Turns the result up again, to make up for what it took off.");
             let k = Slider::new("Mix", &mut c.mix, 0.0, 1.0, 0.01, d.mix, "%").percent();
             knob(ui, None, k, "How much of the compressed sound replaces the original. Half and half keeps it lively while the quiet parts fill in (parallel compression).");
-            let adds = format!("{} dB", signed(st.auto_db));
+            let adds = format!("{} dB", signed(st.auto_db, 1));
             let now = if c.auto_gain { "Now it adds" } else { "It would add" };
             graph::check(ui, &mut c.auto_gain, "Auto gain", &adds)
                 .on_hover_text(format!("Makes up for the usual cut at these settings by itself. Make-up comes on top. {now} {adds}."));
@@ -241,7 +220,7 @@ fn filters(c: &Comp) -> (String, bool) {
         (false, false) => "Hears everything".into(),
     };
     if c.sc_bell_db != 0.0 {
-        text += &format!(", {} dB at {}", signed(c.sc_bell_db), hz(c.sc_bell_hz));
+        text += &format!(", {} dB at {}", signed(c.sc_bell_db, 1), hz(c.sc_bell_hz));
     }
     (text, lo || hi || c.sc_bell_db != 0.0)
 }
@@ -293,60 +272,51 @@ fn quick_start(ui: &mut egui::Ui, c: &mut Comp, own: &mut Vec<Comp>) {
 /// The curve and the last seconds side by side, on the same scale.
 fn graphs(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
     let p = ui::pal(ui);
-    let (left, right) = graph::pair(ui, f32::INFINITY);
+    let (left, right) = graph::square(graph::room(ui));
     let plot = Plot::new(left, Rangef::new(LO, 0.0));
-    let most = st.past.iter().map(|s| s.2).fold(0.0, f32::min);
+    let most = cx.trace.most_down();
     // The lane on top is as fine as what it has to show.
     let lane = |most: f32| [6.0, 12.0, 24.0, 48.0].into_iter().find(|s| *s >= most).unwrap_or(-LO);
-    let past = Past::new(right, LO, if c.lift_db > 0.0 { lane(c.lift_db) } else { 0.0 }, lane(-most).max(12.0));
+    let past = Past::new(right, cx.trace, LO, if c.lift_db > 0.0 { lane(c.lift_db) } else { 0.0 }, lane(-most).max(12.0));
     let curve = ui.interact(plot.rect, ui.scope_id().with("curve"), Sense::drag());
-    let moving = ui.interact(past.plot, ui.scope_id().with("past"), Sense::drag());
     graph::spot(ui, "curve", plot.rect);
-    graph::spot(ui, "past", past.levels);
 
     // Right of the threshold a drag leans the curve over instead; Vocal's is fixed.
     let level_at = |c: &Comp, at: Pos2| Some(plot.level(at)).filter(|l| *l > c.threshold_db + 4.0 && c.style != CompStyle::Vocal);
     // Without automatic make-up, which moves the whole curve as it leans.
     let out = |c: &Comp, ratio, level| dsp::comp_curve_db(&Comp { ratio, auto_gain: false, ..*c }, level);
-    let fine = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
-    for (r, size) in [(&curve, plot.rect.size()), (&moving, past.levels.size())] {
-        if r.drag_started() {
-            st.lean = r.interact_pointer_pos().filter(|_| r.id == curve.id).and_then(|p| level_at(c, p));
-            st.grab = st.lean.map_or(c.threshold_db, |l| out(c, c.ratio, l));
-        }
-        let d = r.drag_delta() * fine * -LO / size;
-        if let Some(l) = st.lean {
-            // As far as the ratio can take it: nowhere with the mix or the range at 0.
-            let (least, most) = (out(c, 100.0, l), out(c, 1.0, l));
-            if d.y != 0.0 && most - least > 0.1 {
-                st.grab = (st.grab - d.y).clamp(least, most);
-                let (mut lo, mut hi) = (1.0f32, 100.0f32);
-                for _ in 0..20 {
-                    let mid = (lo * hi).sqrt();
-                    if out(c, mid, l) > st.grab { lo = mid } else { hi = mid }
-                }
-                c.ratio = (hi * 100.0).round() / 100.0;
-            }
-        } else if d != Vec2::ZERO {
-            st.grab = (st.grab + if r.id == curve.id { d.x } else { -d.y }).clamp(LO, 0.0);
-            c.threshold_db = (st.grab * 10.0).round() / 10.0;
-        }
+    if curve.drag_started() {
+        st.lean = curve.interact_pointer_pos().and_then(|p| level_at(c, p));
+        st.grab = st.lean.map_or(0.0, |l| out(c, c.ratio, l));
     }
-    // What the mouse can move: the threshold or (with a level) the curve above it.
-    let hot = if curve.dragged() || moving.dragged() {
-        Some(st.lean)
+    if let Some(l) = st.lean {
+        let up = curve.drag_delta().y * LO / plot.rect.height() * if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+        // As far as the ratio can take it: nowhere with the mix or the range at 0.
+        let (least, most) = (out(c, 100.0, l), out(c, 1.0, l));
+        if up != 0.0 && most - least > 0.1 {
+            st.grab = (st.grab + up).clamp(least, most);
+            let (mut lo, mut hi) = (1.0f32, 100.0f32);
+            for _ in 0..20 {
+                let mid = (lo * hi).sqrt();
+                if out(c, mid, l) > st.grab { lo = mid } else { hi = mid }
+            }
+            c.ratio = (hi * 100.0).round() / 100.0;
+        }
     } else {
-        curve.hover_pos().map(|p| level_at(c, p)).or(moving.hovered().then_some(None))
-    };
+        graph::pull(ui, &curve, |v| v.x, -LO / plot.rect.width(), &mut c.threshold_db, LO, 0.0);
+    }
+    let lifted = if c.lift_db > 0.0 { " or up" } else { "" };
+    let about = format!("Grey is the level it goes by, coloured the same after it. The line on top is how far it turned it down{lifted}. Drag up or down to move the threshold. Shift is finer.");
+    let across = past.pull(ui, &mut c.threshold_db, LO, 0.0, &about);
+    // What the mouse can move: the threshold or (with a level) the curve above it.
+    let on_it = if curve.dragged() { Some(st.lean) } else { curve.hover_pos().map(|p| level_at(c, p)) };
+    let hot = on_it.or(across.then_some(None));
     let tip = if c.style == CompStyle::Vocal {
         "Level in to level out. Drag sideways to move the threshold. Shift is finer."
     } else {
         "Level in to level out. Drag sideways to move the threshold, or up and down right of it for the ratio. Shift is finer."
     };
     curve.on_hover_cursor(if hot.flatten().is_some() { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal }).on_hover_text(tip);
-    let lifted = if c.lift_db > 0.0 { " or up" } else { "" };
-    let tip = format!("Grey is the level it goes by, coloured the same after it. The line on top is how far it turned it down{lifted}. Drag up or down to move the threshold. Shift is finer.");
-    moving.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text(tip);
 
     st.curves(c);
     // Off, it waits at the bottom, not at the 0 dB of an empty meter.
@@ -356,7 +326,7 @@ fn graphs(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
     let now = dsp::comp_out_db(c, &FxMeter { level_db: level, change_db: change, ..cx.fx });
 
     let on_curve = |i: f32| plot.at(i, dsp::comp_curve_db(c, i));
-    plot.paint(ui, 12.0, cx.on, &st.curve, |i| dsp::comp_curve_db(c, i));
+    plot.paint(ui, 12.0, cx.on, *c, |i| dsp::comp_curve_db(c, i));
     let painter = ui.painter_at(plot.rect);
     let knee = 0.5 * dsp::comp_knee_db(c);
     let bend = plot.at(c.threshold_db - knee, 0.0).x..=plot.at(c.threshold_db + knee, 0.0).x;
@@ -372,22 +342,18 @@ fn graphs(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
         plot.dot(ui, level, now, p.accent);
     }
     match hot {
-        Some(Some(level)) => graph::tag(ui, plot.rect, on_curve(level), if c.ratio >= 99.95 { "∞:1".into() } else { format!("{:.1}:1", c.ratio) }),
-        Some(None) => graph::tag(ui, plot.rect, on_curve(c.threshold_db), format!("{} dB", signed(c.threshold_db))),
+        Some(Some(level)) => graph::tag(&painter, plot.rect, p, on_curve(level), if c.ratio >= 99.95 { "∞:1".into() } else { format!("{:.1}:1", c.ratio) }),
+        Some(None) => graph::tag(&painter, plot.rect, p, on_curve(c.threshold_db), format!("{} dB", signed(c.threshold_db, 1))),
         None => {}
     }
-    past.paint(ui, st.past.iter().copied(), Some((c.threshold_db, hot == Some(None))), cx.on);
+    let painter = past.sound(ui);
+    past.level_line(ui, &painter, c.threshold_db, hot == Some(None), || format!("{} dB", signed(c.threshold_db, 1)));
 
     let (before, after) = graph::before_after(ui, cx.on);
     let turned = if c.lift_db > 0.0 { "Turned up or down, top scale" } else { "Turned down, top scale" };
     let keys = [(Mark::Fill, before, "Before"), (Mark::Fill, after, "After"), (Mark::Line, p.text, turned), (Mark::Dash, p.text, "Threshold")];
-    let numbers = [("Now", 52.0, format!("{} dB", signed(cx.fx.change_db))), ("Most in 6 s", 52.0, format!("{} dB", signed(most)))];
+    let numbers = [("Now", 52.0, format!("{} dB", signed(cx.fx.change_db, 1))), ("Most in 6 s", 52.0, format!("{} dB", signed(most, 1)))];
     graph::legend(ui, &keys, if cx.on { &numbers } else { &[] });
-}
-
-fn signed(db: f32) -> String {
-    let sign = if db <= -0.05 { "−" } else if db >= 0.05 { "+" } else { "" };
-    format!("{sign}{:.1}", db.abs())
 }
 
 /// The side chain's filters over the live spectrum, with a dot on each to drag.
@@ -458,17 +424,9 @@ fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
     }
 
     let p = ui::pal(ui);
-    let painter = ui.painter_at(r);
-    painter.rect_filled(r, 4.0, p.graph);
-    const TICKS: [(f32, &str); 8] = [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1e3, "1k"), (2e3, "2k"), (5e3, "5k"), (1e4, "10k")];
-    for (hz, label) in TICKS {
-        painter.vline(x(hz), r.y_range(), Stroke::new(1.0, p.grid));
-        graph::number(ui, Pos2::new(x(hz), r.bottom() + 11.0), Align2::CENTER_CENTER, label);
-    }
-    for db in [-12.0, 0.0, 12.0] {
-        painter.hline(r.x_range(), y(db), Stroke::new(1.0, p.grid));
-        graph::number(ui, Pos2::new(room.right(), y(db)), Align2::RIGHT_CENTER, graph::tick(db));
-    }
+    let painter = graph::plot(ui, r);
+    graph::hz_lines(ui, &painter, Rect::from_x_y_ranges(inner.x_range(), r.y_range()), spectrum::LO);
+    graph::db_lines(ui, &painter, r, [-12.0, 0.0, 12.0].into_iter().map(|db| (y(db), db)));
     if live(cx) {
         st.spectrum.update(cx.scope, cx.id, ui.input(|i| i.stable_dt));
         let before = st.spectrum.before().unwrap_or_default();
@@ -489,9 +447,9 @@ fn hears_graph(ui: &mut egui::Ui, c: &mut Comp, cx: &Cx, st: &mut State) {
             let text = match i {
                 0 => format!("low cut {}", hz(c.sc_lo_hz)),
                 1 => format!("high cut {}", hz(c.sc_hi_hz)),
-                _ => format!("bell {} {} dB Q {:.1}", hz(c.sc_bell_hz), signed(c.sc_bell_db), c.sc_bell_q),
+                _ => format!("bell {} {} dB Q {:.1}", hz(c.sc_bell_hz), signed(c.sc_bell_db, 1), c.sc_bell_q),
             };
-            graph::tag(ui, r, at, text);
+            graph::tag(&painter, r, p, at, text);
         }
     }
     resp.on_hover_text("Drag the dots. Scroll on the bell's for its width, double click one to reset it.");

@@ -1,7 +1,7 @@
 //! Noise removal's controls.
 
 use super::Cx;
-use super::tone;
+use super::graph;
 use crate::dsp::{Denoiser, GateMode, Listen, NOISE_BANDS, NoiseProfile, Params, SPEC_BINS, SPEC_LO, Spec};
 use crate::graphs::band_fill;
 use crate::ui::{self, Mark, Slider};
@@ -10,17 +10,17 @@ use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke};
 /// True once the button that teaches a sound is clicked.
 pub fn show(ui: &mut egui::Ui, pr: &mut Params, noises: &mut [NoiseProfile], cx: &mut Cx) -> bool {
     let (p, m) = (ui::pal(ui), cx.m);
-    let room = tone::room(ui);
-    spectrum(ui, room.with_max_y(room.bottom() - tone::UNDER), cx);
-    let (mic, stays) = tone::before_after(ui, cx.on);
+    let room = graph::room(ui);
+    spectrum(ui, room.with_max_y(room.bottom() - graph::UNDER), cx);
+    let (mic, stays) = graph::before_after(ui, cx.on);
     let note = if cx.on && m.holding { "Keeping your note" } else { "" };
     let taken = if cx.on { format!("{:.0} dB", m.denoise_db.abs()) } else { "−".into() };
-    tone::legend(
+    graph::legend(
         ui,
         &[(Mark::Fill, mic, "From your mic"), (Mark::Fill, stays, "What stays"), (Mark::Dash, p.text2, "Your room")],
         &[("", 110.0, note.into()), ("Taken away", 44.0, taken)],
     );
-    tone::controls(ui, |ui| {
+    graph::controls(ui, |ui| {
         ui::columns(ui, &["How much", "How much of it where", "Engine"], 260.0, |ui, i| match i {
             0 => amounts(ui, pr),
             1 => bands(ui, pr),
@@ -59,16 +59,15 @@ fn bands(ui: &mut egui::Ui, pr: &mut Params) {
 }
 
 fn engine(ui: &mut egui::Ui, pr: &mut Params, cx: &mut Cx) {
+    ui::caption_line(ui, if pr.denoiser == Denoiser::DeepFilterNet { "Cleaner in loud rooms, for more of the processor" } else { "Light on the processor" });
     ui::choice_with(ui, &mut pr.denoiser, &[(Denoiser::DeepFilterNet, "DeepFilterNet", ""), (Denoiser::RNNoise, "RNNoise", "")], true);
     let deep = pr.denoiser == Denoiser::DeepFilterNet;
-    ui::caption_line(ui, if deep { "Cleaner in loud rooms, for more of the processor" } else { "Light on the processor" });
     let only = "Only DeepFilterNet needs this";
     ui.add_enabled_ui(deep, |ui| {
-        ui::check(ui, &mut pr.denoise_auto_level, "Find my level by itself")
+        graph::check(ui, &mut pr.denoise_auto_level, "Find my level by itself", "")
             .on_hover_text("How loud DeepFilterNet hears you. What comes out keeps its level")
             .on_disabled_hover_text(only);
     });
-    ui.add_space(4.0);
     // Found by itself, the slider shows what it found.
     let mut found = cx.m.denoise_level_db;
     let by_hand = !pr.denoise_auto_level;
@@ -79,8 +78,7 @@ fn engine(ui: &mut egui::Ui, pr: &mut Params, cx: &mut Cx) {
             .on_hover_text("How much louder than you are DeepFilterNet hears you")
             .on_disabled_hover_text(if deep { "How much louder than you are it hears you, found by itself" } else { only });
     });
-    ui.add_space(4.0);
-    cx.hold(ui, "Hear what it takes away", "Hold to hear only the noise it removes", Listen::Denoise);
+    graph::line(ui, |ui| cx.hold(ui, "Hear what it takes away", "Hold to hear only the noise it removes", Listen::Denoise));
 }
 
 /// The sounds that were taught, which the gate mutes.
@@ -111,8 +109,8 @@ fn learned(ui: &mut egui::Ui, pr: &Params, noises: &mut [NoiseProfile]) -> bool 
 /// Your mic over frequency, what noise removal leaves of it, and the room's noise as it knows it.
 fn spectrum(ui: &egui::Ui, rect: Rect, cx: &Cx) {
     let (p, m) = (ui::pal(ui), cx.m);
-    let painter = tone::plot(ui, rect);
-    tone::hz_lines(ui, &painter, rect, SPEC_LO);
+    let painter = graph::plot(ui, rect);
+    graph::hz_lines(ui, &painter, rect, SPEC_LO);
     // The outer bins go on to the edges.
     let line = |of: &Spec| -> Vec<Pos2> {
         let at = |k: usize| ((k as f32 - 0.5) / SPEC_BINS as f32).clamp(0.0, 1.0);
@@ -120,7 +118,7 @@ fn spectrum(ui: &egui::Ui, rect: Rect, cx: &Cx) {
         (0..SPEC_BINS + 2).map(|k| Pos2::new(rect.left() + rect.width() * at(k), y(of.0[k.clamp(1, SPEC_BINS) - 1]))).collect()
     };
     let fill = |of: &Spec, color: Color32| painter.add(band_fill(line(of).into_iter().map(|p| (p, Pos2::new(p.x, rect.bottom()))), color));
-    let (mic, stays) = tone::before_after(ui, cx.on);
+    let (mic, stays) = graph::before_after(ui, cx.on);
     fill(&m.spec_in, mic);
     if cx.on {
         fill(&m.spec_clean, stays);

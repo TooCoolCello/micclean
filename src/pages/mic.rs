@@ -8,7 +8,7 @@ const RAW: (f32, f32) = (-24.0, -9.0);
 impl App {
     pub fn mic(&mut self, ui: &mut egui::Ui, m: &Meters) {
         self.step_header(ui, Node::Input, m);
-        self.trace.push(u32::MAX - 4, m.frames, m.in_db, 0.0);
+        self.trace.push(u32::MAX - 4, m.frames, m.in_db, 0.0, m.in_db);
         over_graph(ui, 190.0, |ui| {
             rows(ui, |ui| {
                 self.mic_device(ui);

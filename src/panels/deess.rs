@@ -1,10 +1,11 @@
 //! The de-esser's controls.
 
-use super::tone::{self, Act, Freq, Past};
+use super::graph::{self, Past};
+use super::tone::{self, Act, Freq};
 use super::{Cx, Trace};
 use crate::dsp::{Deess, DeessMode, Fx, LOOKAHEAD_MAX_MS, Part, deess_response_db};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, CursorIcon, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, CursorIcon, PointerButton, Pos2, Rect, Stroke, Vec2};
 
 /// The deepest cut there is (dB).
 const DEPTH: f32 = 24.0;
@@ -12,36 +13,30 @@ const DEPTH: f32 = 24.0;
 const LEVELS: f32 = -60.0;
 
 pub fn show(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
-    let room = tone::room(ui);
-    let (left, right) = tone::split(room, ((room.width() - tone::GAP) / 2.0).floor());
+    let room = graph::room(ui);
+    let (left, right) = graph::split(room, ((room.width() - graph::GAP) / 2.0).floor());
     range(ui, left, d, cx);
     moving(ui, right, d, cx);
     let p = ui::pal(ui);
-    let (before, after) = tone::before_after(ui, cx.on);
+    let (before, after) = graph::before_after(ui, cx.on);
     let shown = ui::eased(ui, ui.scope_id().with("cut"), cx.fx.change_db, 0.15);
-    tone::legend(
+    graph::legend(
         ui,
         &[
-            (Mark::Line, color(ui, cx), "What gets softened"),
+            (Mark::Line, graph::acts(ui, cx.on), "What gets softened"),
             (Mark::Fill, Freq::voice(ui), "Your voice"),
             (Mark::Fill, before, "S sounds before"),
             (Mark::Fill, after, "After"),
             (Mark::Line, p.text, "Turned down, top scale"),
             (Mark::Dash, p.text, "Threshold"),
         ],
-        &[("Right now", 54.0, format!("{} dB", tone::signed(shown, 1)))],
+        &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))],
     );
-    tone::controls(ui, |ui| ui::columns(ui, &["How much", "Where", "How fast"], 220.0, |ui, i| match i {
+    graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where", "How fast"], 220.0, |ui, i| match i {
         0 => how_much(ui, d),
         1 => place(ui, d, cx),
         _ => timing(ui, d, cx),
     }));
-}
-
-/// The colour of what it cuts.
-fn color(ui: &egui::Ui, cx: &Cx) -> egui::Color32 {
-    let p = ui::pal(ui);
-    if cx.on { p.accent } else { p.text3 }
 }
 
 fn how_much(ui: &mut egui::Ui, d: &mut Deess) {
@@ -61,7 +56,7 @@ fn how_much(ui: &mut egui::Ui, d: &mut Deess) {
         .log()
         .show(ui)
         .on_hover_text("How firmly it holds an S down once it's over the threshold. At 1:1 nothing happens.");
-    ui::check(ui, &mut d.relative, "Go by my voice").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
+    graph::check(ui, &mut d.relative, "Go by my voice", "").on_hover_text("On: an S is judged against how loud you're talking, so quiet and loud words are treated alike. Off: by a level you set.");
     ui::caption_line(ui, if d.relative { "Judged against your voice, vowels left alone" } else { "Judged by a fixed level" });
 }
 
@@ -81,7 +76,7 @@ fn place(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
         .show(ui)
         .on_hover_text("Nothing above this counts as an S. In Band it also ends the cut here.");
     tone::apart(&mut d.lo_hz, &mut d.hi_hz, lo.changed(), hi.changed());
-    cx.listen_button(ui, "Hear S sounds", Part::Detector);
+    graph::line(ui, |ui| cx.listen_button(ui, "Hear S sounds", Part::Detector));
 }
 
 fn timing(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
@@ -97,9 +92,8 @@ fn timing(ui: &mut egui::Ui, d: &mut Deess, cx: &mut Cx) {
     Slider::new("Look ahead", &mut d.lookahead_ms, 0.0, LOOKAHEAD_MAX_MS, 0.1, 0.0, "ms")
         .show(ui)
         .on_hover_text("Gets ready before the S arrives, so not even its start slips through. Everything is late by as much.");
-    let late = Fx::Deess(*d).latency_ms();
-    ui::caption_line(ui, if late > 0.0 { format!("Adds {late:.1} ms of delay") } else { "Adds no delay".into() });
-    cx.listen_button(ui, "Hear what's cut", Part::Removed);
+    graph::line(ui, |ui| cx.listen_button(ui, "Hear what's cut", Part::Removed));
+    super::gate::delay_line(ui, Fx::Deess(*d).latency_ms());
 }
 
 /// What can be dragged on the picture: either end of the range, or the dot in it, which moves
@@ -164,13 +158,13 @@ fn range(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
         });
     }
 
-    let color = color(ui, cx);
+    let color = graph::acts(ui, cx.on);
     let inside = Rect::from_x_y_ranges(g.x(d.lo_hz)..=g.x(d.hi_hz), g.rect.y_range());
     g.painter.rect_filled(inside, 0.0, color.gamma_multiply(0.07));
-    let most = tone::once(ui, "de-esser's most", *d, || tone::response(|hz| deess_response_db(d, d.range_db, hz)));
+    let most = graph::once(ui, "de-esser's most", *d, || tone::response(|hz| deess_response_db(d, d.range_db, hz)));
     // Steps nobody can see, so it's worked out only while it moves.
     let cut = (-cx.fx.change_db * 10.0).round() / 10.0;
-    let now = tone::once(ui, "de-esser's cut", (*d, cut), || tone::response(|hz| deess_response_db(d, cut, hz)));
+    let now = graph::once(ui, "de-esser's cut", (*d, cut), || tone::response(|hz| deess_response_db(d, cut, hz)));
     g.filter(&most, &now, color);
     for (end, hz, says) in [(Grip::From, d.lo_hz, "from"), (Grip::To, d.hi_hz, "up to")] {
         let (x, lit) = (g.x(hz), hot == Some(end));
@@ -179,10 +173,10 @@ fn range(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
         let grip = Pos2::new(x.clamp(g.rect.left() + 3.0, g.rect.right() - 3.0), g.rect.center().y);
         g.painter.rect_filled(Rect::from_center_size(grip, Vec2::new(5.0, 24.0)), 2.5, color);
         if lit {
-            tone::tag(&g.painter, g.rect, p, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
+            graph::tag(&g.painter, g.rect, p, grip - Vec2::new(0.0, 8.0), format!("S sounds {says} {}", khz(hz)));
         }
     }
-    g.handle(p, dot(d), color, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), tone::signed(-d.range_db, 1)));
+    g.handle(p, dot(d), color, hot == Some(Grip::Dot), format!("{} to {} · at most {} dB", khz(d.lo_hz), khz(d.hi_hz), graph::signed(-d.range_db, 1)));
 }
 
 fn khz(hz: f32) -> String {
@@ -191,48 +185,32 @@ fn khz(hz: f32) -> String {
 
 /// The S range's level over the last seconds, with the threshold through it. Dragging moves that.
 fn moving(ui: &mut egui::Ui, room: Rect, d: &mut Deess, cx: &Cx) {
-    let p = ui::pal(ui);
-    let g = Past::new(ui, room, cx.trace, LEVELS, if d.range_db > DEPTH / 2.0 { DEPTH } else { DEPTH / 2.0 });
-    let resp = ui.interact(g.plot, ui.scope_id().with("threshold"), Sense::drag());
-    let resp = resp.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Drag up or down to move the threshold.");
-    let (hot, act) = tone::grab(ui, &resp, *d, |_| Some(()));
-    match act {
-        Act::Move((), was, by) => {
-            let by = by.y / g.levels.height() * LEVELS;
-            if d.relative {
-                d.relative_db = tone::moved(was.relative_db, by, -30.0, 10.0);
-            } else {
-                d.threshold_db = tone::moved(was.threshold_db, by, -60.0, 0.0);
-            }
-        }
-        Act::Reset(()) if d.relative => d.relative_db = Deess::default().relative_db,
-        Act::Reset(()) => d.threshold_db = Deess::default().threshold_db,
-        Act::Nothing => {}
+    let g = Past::new(room, cx.trace, LEVELS, 0.0, if d.range_db > DEPTH / 2.0 { DEPTH } else { DEPTH / 2.0 });
+    let new = Deess::default();
+    let (value, new, min, max) = if d.relative { (&mut d.relative_db, new.relative_db, -30.0, 10.0) } else { (&mut d.threshold_db, new.threshold_db, -60.0, 0.0) };
+    let hot = g.pull(ui, value, min, max, "Drag up or down to move the threshold. Shift is finer. A double click puts it back.");
+    if hot && ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)) {
+        *value = new;
     }
+    let text = format!("threshold {} dB", graph::signed(*value, 1));
 
-    let (before, after) = tone::before_after(ui, cx.on);
-    g.fill(|level, _| level, before);
-    g.fill(|level, change| level + change, after);
-    g.changes(if cx.on { p.text } else { p.text4 });
+    let painter = g.sound(ui);
     // Going by the voice the threshold follows it, so it's a line with a past too.
     let kept = tone::keep::<Trace>(ui, "de-esser's threshold");
     let mut past = kept.lock().unwrap();
     if !d.relative || !cx.on || cx.trace.v.len() < 2 {
         *past = Trace::default(); // or a line would run from where it was left off
     } else if cx.fx.thresh_db != 0.0 {
-        past.push(cx.id, cx.m.frames, cx.fx.thresh_db, 0.0);
+        past.push(cx.id, cx.m.frames, cx.fx.thresh_db, 0.0, cx.fx.thresh_db);
     }
-    let line: Vec<Pos2> = if d.relative {
-        past.v.iter().map(|&(frame, db, _)| Pos2::new(g.x(frame), g.y(db))).collect()
-    } else {
-        let y = g.y(d.threshold_db).min(g.plot.bottom() - 1.0);
-        vec![Pos2::new(g.plot.left(), y), Pos2::new(g.plot.right(), y)]
-    };
-    tone::dashes(&g.painter, &line, if cx.on { p.text } else { p.text3 }, hot.is_some());
-    if hot.is_some() {
-        let db = if d.relative { d.relative_db } else { d.threshold_db };
-        let at = Pos2::new(g.plot.center().x, line.last().map_or(g.levels.center().y, |p| p.y));
-        tone::tag(&g.painter, g.levels, p, at + Vec2::new(0.0, 8.0), format!("threshold {} dB", tone::signed(db, 1)));
+    if !d.relative {
+        return g.level_line(ui, &painter, d.threshold_db, hot, || text);
+    }
+    let p = ui::pal(ui);
+    let line: Vec<Pos2> = past.v.iter().map(|h| Pos2::new(g.x(h.frame), g.y(h.level))).collect();
+    graph::dashes(&painter, &line, p.text, hot);
+    if hot {
+        graph::tag(&painter, g.levels, p, Pos2::new(g.levels.center().x, line.last().map_or(g.levels.center().y, |p| p.y)), text);
     }
 }
 

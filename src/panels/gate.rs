@@ -1,20 +1,22 @@
 //! The gate's graphs and controls.
 
 use super::Cx;
-use super::graph::{self, Plot};
+use super::graph::{self, Past, Plot, pull};
 use crate::dsp::{GateMode, Listen, Meters, Params, Part, gate_curve_db};
 use crate::graphs::{self, History};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, Response, RichText, Sense, Vec2};
+use eframe::egui::{self, CursorIcon, Pos2, Rangef, Rect, RichText, Sense};
 
 pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, pitch: &History<(f32, bool), N>, cx: &mut Cx) {
     let p = ui::pal(ui);
-    let (left, right) = graph::pair(ui, f32::INFINITY);
+    let (left, right) = graph::square(graph::room(ui));
     gate_graph(ui, pr, cx, left);
     let scale = [12.0, 24.0, 60.0].into_iter().find(|s| *s >= -pr.gate_floor_db).unwrap_or(90.0);
-    cx.trace
-        .graph_in(ui, right, -84.0, scale, Some(pr.gate_threshold_db))
-        .on_hover_text("Grey: what comes in. Coloured: what it lets through. The line on top is how far it turns it down.");
+    let past = Past::new(right, cx.trace, -84.0, 0.0, scale);
+    let about = "Grey: what comes in. Coloured: what it lets through. The line on top is how far it turns it down. Drag up or down to move where it opens. Shift is finer.";
+    let hot = past.pull(ui, &mut pr.gate_threshold_db, -80.0, -10.0, about);
+    let painter = past.sound(ui);
+    past.level_line(ui, &painter, pr.gate_threshold_db, hot, || format!("opens at {}", db(pr.gate_threshold_db)));
     let (before, after) = graph::before_after(ui, cx.on);
     let (opens, closes) = (format!("Opens at {}", db(pr.gate_threshold_db)), format!("Closes at {}", db(pr.gate_threshold_db - pr.gate_hysteresis_db)));
     let keys = [
@@ -205,7 +207,7 @@ fn gate_graph(ui: &egui::Ui, pr: &mut Params, cx: &Cx, room: Rect) {
     }
     let bypassed = m.reason == "bypassed";
     let key = [pr.gate_threshold_db, pr.gate_floor_db, pr.gate_ratio, pr.gate_knee_db];
-    plot.paint(ui, 20.0, pr.gate && !bypassed, &key, |i| gate_curve_db(pr, i));
+    plot.paint(ui, 20.0, pr.gate && !bypassed, key, |i| gate_curve_db(pr, i));
     let hot = resp.hovered() || resp.dragged();
     let (open, close) = (pr.gate_threshold_db, pr.gate_threshold_db - pr.gate_hysteresis_db);
     plot.vline(ui, close, p.text3, hot && closing);
@@ -216,24 +218,11 @@ fn gate_graph(ui: &egui::Ui, pr: &mut Params, cx: &Cx, room: Rect) {
     }
     if hot {
         let (db_at, text) = if closing { (close, format!("closes at {}", db(close))) } else { (open, format!("opens at {}", db(open))) };
-        graph::tag(ui, plot.rect, plot.at(db_at, -20.0), text);
+        graph::tag(&ui.painter_at(plot.rect), plot.rect, p, plot.at(db_at, -20.0), text);
     }
     graph::spot(ui, "curve", plot.rect);
     resp.on_hover_cursor(CursorIcon::ResizeHorizontal)
         .on_hover_text("Level in to level out. Drag to move where it opens. Start left of that line to move where it closes. Shift is finer.");
-}
-
-/// Moves a setting by as far as the pointer went since the press (Shift: finer), wherever that
-/// was, so it never jumps. `along` picks the direction, `per_px` is how much a point is.
-pub(super) fn pull(ui: &egui::Ui, resp: &Response, along: impl Fn(Vec2) -> f32, per_px: f32, value: &mut f32, min: f32, max: f32) {
-    let Some(went) = resp.total_drag_delta().map(along) else { return };
-    let id = resp.id.with("pull");
-    let (mut exact, last) = ui.data(|d| d.get_temp(id)).filter(|_| !resp.drag_started()).unwrap_or((*value, 0.0));
-    if went != last {
-        exact += (went - last) * per_px * if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
-        *value = ((exact * 10.0).round() / 10.0).clamp(min, max);
-    }
-    ui.data_mut(|d| d.insert_temp(id, (exact, went)));
 }
 
 #[cfg(test)]
@@ -241,6 +230,7 @@ pub(super) mod tests {
     use super::super::graph::tests::spot;
     use super::*;
     use crate::{Page, Saved, dsp, shot::Shot};
+    use eframe::egui::Vec2;
 
     /// The window on one page, with these settings and a bit of sound playing.
     pub fn open(page: Page, params: Params, clip: Vec<f32>, size: [usize; 2]) -> Shot {
@@ -368,6 +358,10 @@ pub(super) mod tests {
         assert_eq!((p.gate_threshold_db, p.gate_hysteresis_db), (-35.0, 12.0), "the closing line by itself");
         s.act(&format!("drag {},{y} {},{y}", x(-20.0), x(-20.0) - 60.0 * db_px));
         assert_eq!(s.app.saved.params.gate_threshold_db, -80.0, "stops at the end of its range");
+        let past = spot(&s, "past");
+        let at = past.center();
+        s.act(&format!("drag {0},{1} {0},{2}", at.x, at.y, at.y - 20.0 * past.height() / 84.0));
+        assert_eq!(s.app.saved.params.gate_threshold_db, -60.0, "the graph beside it moves it too");
     }
 
     /// Drags the slider with this name from near its left end, `by` points along.

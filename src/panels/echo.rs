@@ -1,30 +1,30 @@
 //! What the echo canceller hears and does.
 
 use super::Trace;
-use super::tone::{self, Past};
+use super::graph::{self, Past};
 use crate::dsp::Meters;
-use crate::ui::{self, Mark};
+use crate::ui::Mark;
 use eframe::egui::{self, Sense};
 
 /// Your speakers and your mic over the last seconds. `on`: it runs, so its numbers are live.
 pub fn show(ui: &mut egui::Ui, m: &Meters, trace: &Trace, on: bool) {
-    let p = ui::pal(ui);
-    let room = tone::room(ui);
-    let past = Past::new(ui, room, trace, -60.0, 0.0);
-    let speakers = tone::before_after(ui, on).0;
-    let mic = if on { p.accent } else { p.text3 };
-    past.fill(|level, _| level, speakers);
-    past.line(|level, change| level + change, mic);
+    let room = graph::room(ui);
+    let past = Past::new(room, trace, -60.0, 0.0, 0.0);
+    let painter = past.paint(ui);
+    let speakers = graph::before_after(ui, on).0;
+    let mic = graph::acts(ui, on);
+    past.fill(&painter, |h| h.level, speakers);
+    past.line(&painter, |h| h.after, mic);
     ui.interact(past.plot, ui.scope_id().with("echo"), Sense::hover())
         .on_hover_text("How loud your speakers play, and your mic with their sound already taken out. While only they play, the line should stay low.");
 
     let live = |v: Option<String>, none: &str| if on { v.unwrap_or(none.into()) } else { "−".into() };
-    tone::legend(
+    graph::legend(
         ui,
         &[(Mark::Fill, speakers, "Your speakers"), (Mark::Line, mic, "Your mic")],
         &[
-            ("Playing now", 44.0, live((m.echo_ref_db > -100.0).then(|| format!("{} dB", tone::signed(m.echo_ref_db, 0))), "Nothing")),
-            ("Echo removed", 54.0, live(m.echo_erle_db.map(|db| format!("{} dB", tone::signed(-db, 0))), "Listening")),
+            ("Playing now", 44.0, live((m.echo_ref_db > -100.0).then(|| format!("{} dB", graph::signed(m.echo_ref_db, 0))), "Nothing")),
+            ("Echo removed", 54.0, live(m.echo_erle_db.map(|db| format!("{} dB", graph::signed(-db, 0))), "Listening")),
             ("Delay of your speakers", 58.0, live(m.echo_delay_ms.map(|ms| format!("{ms} ms")), "Unknown")),
         ],
     );

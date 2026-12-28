@@ -1,6 +1,7 @@
 //! Warmth's controls.
 
 use super::Cx;
+use super::graph;
 use super::tone::{self, Freq};
 use crate::dsp::{Drive, Fx, Part, Warmth, warmth_curve, warmth_harmonics};
 use crate::ui::{self, Mark, Slider};
@@ -18,34 +19,34 @@ const TYPES: [(Drive, &str, &str); 5] = [
 ];
 
 pub fn show(ui: &mut egui::Ui, w: &mut Warmth, cx: &mut Cx) {
-    tone::explained(ui, |ui| {
+    graph::explained(ui, |ui| {
         ui::choice_with(ui, &mut w.drive, &TYPES, false);
         TYPES.iter().find(|t| t.0 == w.drive).map_or("", |t| t.2)
     });
-    let room = tone::room(ui);
-    let (left, right) = tone::split(room, (room.height() - tone::UNDER).min(room.width() * 0.45));
+    let room = graph::room(ui);
+    let (left, right) = graph::square(room);
     let peak = curve(ui, left, w, cx);
     let (even, odd) = harmonics(ui, right, w, cx);
     let p = ui::pal(ui);
-    let voice = if peak > 0.003 { format!("up to {} dB", tone::signed(20.0 * peak.log10(), 0)) } else { "−".into() };
+    let voice = if peak > 0.003 { format!("up to {} dB", graph::signed(20.0 * peak.log10(), 0)) } else { "−".into() };
     let added = ui::eased(ui, ui.scope_id().with("added"), cx.fx.level_db.max(-90.0), 0.25);
     let added = match added {
         a if !cx.on || a < -89.0 => "none".into(),
         a => format!("{:.0} dB {} your voice", a.abs(), if a > 0.0 { "over" } else { "under" }),
     };
-    tone::legend(
+    graph::legend(
         ui,
         &[(Mark::Line, even, "How it bends the sound"), (Mark::Dash, p.text2, "Unchanged"), (Mark::Fill, even, "Even, full"), (Mark::Fill, odd, "Odd, edgy")],
         &[("Your voice now", 82.0, voice), ("Added now", 130.0, added)],
     );
     let on = w.amount > 0.0;
-    tone::controls(ui, |ui| ui::columns(ui, &["How much", "What gets driven", "What comes out", "Listen"], 180.0, |ui, i| match i {
+    graph::controls(ui, |ui| ui::columns(ui, &["How much", "What gets driven", "What comes out", "Listen"], 180.0, |ui, i| match i {
         0 => drive(ui, w),
         1 => _ = ui.add_enabled_ui(on, |ui| driven(ui, w)),
         2 => _ = ui.add_enabled_ui(on, |ui| result(ui, w, cx)),
         _ => {
-            tone::line(ui, |ui| cx.listen_button(ui, "Hear what's driven", Part::Detector));
-            tone::line(ui, |ui| cx.listen_button(ui, "Hear what's added", Part::Removed));
+            graph::line(ui, |ui| cx.listen_button(ui, "Hear what's driven", Part::Detector));
+            graph::line(ui, |ui| cx.listen_button(ui, "Hear what's added", Part::Removed));
         }
     }));
 }
@@ -63,9 +64,8 @@ fn drive(ui: &mut egui::Ui, w: &mut Warmth) {
             .on_disabled_hover_text(OFF);
     });
     // Its delay is there at any drive, so it can always be turned off.
-    let late = Fx::Warmth(*w).latency_ms();
-    ui::check(ui, &mut w.smooth, "Smooth").on_hover_text("Works at twice the rate, so nothing folds back down as grit. For high drive and bright voices.");
-    ui::caption_line(ui, if late > 0.0 { format!("Adds {late:.2} ms of delay") } else { "Adds no delay".into() });
+    graph::check(ui, &mut w.smooth, "Smooth", "").on_hover_text("Works at twice the rate, so nothing folds back down as grit. For high drive and bright voices.");
+    super::gate::delay_line(ui, Fx::Warmth(*w).latency_ms());
 }
 
 fn driven(ui: &mut egui::Ui, w: &mut Warmth) {
@@ -80,7 +80,7 @@ fn driven(ui: &mut egui::Ui, w: &mut Warmth) {
         .on_hover_text("Sound above this isn't driven. Lower it if S sounds get harsh.")
         .on_disabled_hover_text(OFF);
     tone::apart(&mut w.lo_hz, &mut w.hi_hz, lo.changed(), hi.changed());
-    ui::check(ui, &mut w.follow, "Follow my level")
+    graph::check(ui, &mut w.follow, "Follow my level", "")
         .on_hover_text("Drives quiet and loud words alike. Off, loud ones get more, as on real gear.")
         .on_disabled_hover_text(OFF);
 }
@@ -94,8 +94,8 @@ fn result(ui: &mut egui::Ui, w: &mut Warmth, cx: &Cx) {
         .show(ui)
         .on_hover_text("How loud the added harmonics are. Your voice itself stays as it is.")
         .on_disabled_hover_text(OFF);
-    let now = if w.keep_level { format!(" Now {} dB.", tone::signed(cx.fx.gain_db, 1)) } else { String::new() };
-    ui::check(ui, &mut w.keep_level, "Keep my level")
+    let now = if w.keep_level { format!(" Now {} dB.", graph::signed(cx.fx.gain_db, 1)) } else { String::new() };
+    graph::check(ui, &mut w.keep_level, "Keep my level", "")
         .on_hover_text(format!("Bending squashes loud peaks. This gives back the level that costs, so only the harmonics are new.{now}"))
         .on_disabled_hover_text(OFF);
 }
@@ -106,26 +106,26 @@ fn result(ui: &mut egui::Ui, w: &mut Warmth, cx: &Cx) {
 fn curve(ui: &mut egui::Ui, room: Rect, w: &Warmth, cx: &Cx) -> f32 {
     const N: usize = 96;
     let p = ui::pal(ui);
-    let rect = room.with_max_y(room.bottom() - tone::UNDER);
+    let rect = room.with_max_y(room.bottom() - graph::UNDER);
     let resp = ui
         .interact(rect, ui.scope_id().with("curve"), Sense::hover())
         .on_hover_text("What comes out for what goes in. The dashed line is an unchanged sound. The further the curve leaves it, the more harmonics it makes.");
-    let painter = tone::plot(ui, rect);
+    let painter = graph::plot(ui, rect);
     let at = |x: f32, y: f32| rect.center() + Vec2::new(x * rect.width(), -y.clamp(-1.0, 1.0) * rect.height()) / 2.0;
     let under = rect.bottom() + 11.0;
     for (v, db) in [(-0.5, "−6"), (-0.25, "−12"), (0.0, "Quiet"), (0.25, "−12"), (0.5, "−6")] {
         painter.vline(at(v, 0.0).x, rect.y_range(), Stroke::new(1.0, p.grid));
         painter.hline(rect.x_range(), at(0.0, v).y, Stroke::new(1.0, p.grid));
         if rect.width() > 240.0 || v == 0.0 {
-            tone::number(ui, Pos2::new(at(v, 0.0).x, under), Align2::CENTER_CENTER, db);
+            graph::number(ui, Pos2::new(at(v, 0.0).x, under), Align2::CENTER_CENTER, db);
         }
     }
-    tone::number(ui, Pos2::new(rect.left(), under), Align2::LEFT_CENTER, "Loud");
-    tone::number(ui, Pos2::new(rect.right(), under), Align2::RIGHT_CENTER, "Loud");
+    graph::number(ui, Pos2::new(rect.left(), under), Align2::LEFT_CENTER, "Loud");
+    graph::number(ui, Pos2::new(rect.right(), under), Align2::RIGHT_CENTER, "Loud");
     painter.extend(Shape::dashed_line(&[at(-1.0, -1.0), at(1.0, 1.0)], Stroke::new(1.0, p.text2), 4.0, 4.0));
 
-    let color = if cx.on { p.accent } else { p.text3 };
-    let line = tone::once(ui, "Warmth's curve", *w, || (0..=N).map(|i| i as f32 / N as f32 * 2.0 - 1.0).map(|x| (x, warmth_curve(w, x))).collect::<Vec<_>>());
+    let color = graph::acts(ui, cx.on);
+    let line = graph::once(ui, "Warmth's curve", *w, || (0..=N).map(|i| i as f32 / N as f32 * 2.0 - 1.0).map(|x| (x, warmth_curve(w, x))).collect::<Vec<_>>());
     let line: Vec<Pos2> = line.iter().map(|&(x, y)| at(x, y)).collect();
     painter.add(Shape::line(line.clone(), Stroke::new(2.0, color)));
     // The part of it the voice reaches right now.
@@ -144,14 +144,14 @@ fn curve(ui: &mut egui::Ui, room: Rect, w: &Warmth, cx: &Cx) -> f32 {
 fn harmonics(ui: &mut egui::Ui, room: Rect, w: &Warmth, cx: &Cx) -> (egui::Color32, egui::Color32) {
     const LOWEST: f32 = -90.0;
     let p = ui::pal(ui);
-    let rect = Rect::from_min_max(room.min, room.max - Vec2::new(tone::BESIDE, tone::UNDER));
+    let rect = Rect::from_min_max(room.min, room.max - Vec2::new(graph::BESIDE, graph::UNDER));
     ui.interact(rect, ui.scope_id().with("harmonics"), Sense::hover())
         .on_hover_text("The harmonics it adds to a steady 200 Hz note at −14 dB, measured against it. The even ones sound full, the odd ones edgy.");
-    let painter = tone::plot(ui, rect);
+    let painter = graph::plot(ui, rect);
     // Room over the highest bar for its number.
     let y = |db: f32| rect.top() + 18.0 + (rect.height() - 18.0) * (db / LOWEST).clamp(0.0, 1.0);
-    tone::db_lines(ui, &painter, rect, (0..5).map(|k| -20.0 * k as f32).map(|db| (y(db), db)));
-    let made = tone::once(ui, "Warmth's harmonics", *w, || warmth_harmonics(w));
+    graph::db_lines(ui, &painter, rect, (0..5).map(|k| -20.0 * k as f32).map(|db| (y(db), db)));
+    let made = graph::once(ui, "Warmth's harmonics", *w, || warmth_harmonics(w));
     let (even, odd) = if cx.on { (p.accent, p.accent.gamma_multiply(0.5)) } else { (p.text3, p.text4) };
     let step = rect.width() / (made.len() + 1) as f32;
     let names = ["Your note", "2nd", "3rd", "4th", "5th", "6th", "7th"];
@@ -162,10 +162,10 @@ fn harmonics(ui: &mut egui::Ui, room: Rect, w: &Warmth, cx: &Cx) -> (egui::Color
             let half = (step * 0.3).min(26.0);
             painter.rect_filled(Rect::from_x_y_ranges(x - half..=x + half, y(db)..=rect.bottom()), 2.0, color);
             if i > 0 {
-                painter.text(Pos2::new(x, y(db) - 2.0), Align2::CENTER_BOTTOM, tone::signed(db, 0), FontId::proportional(11.0), p.text);
+                painter.text(Pos2::new(x, y(db) - 2.0), Align2::CENTER_BOTTOM, graph::signed(db, 0), FontId::proportional(11.0), p.text);
             }
         }
-        tone::number(ui, Pos2::new(x, rect.bottom() + 11.0), Align2::CENTER_CENTER, name);
+        graph::number(ui, Pos2::new(x, rect.bottom() + 11.0), Align2::CENTER_CENTER, name);
     }
     (even, odd)
 }

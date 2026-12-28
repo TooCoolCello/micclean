@@ -19,6 +19,7 @@ impl App {
             Node::Fx(i) => (slot.map_or(0, |s| s.id), if on { m.fx[i] } else { quiet }),
             _ => (0, FxMeter::default()),
         };
+        let comp = if let Some(dsp::Slot { fx: Fx::Comp(c), .. }) = slot { Some(c) } else { None };
         // The number tells the steps apart.
         let (of, level, change) = match node {
             Node::Gate => (u32::MAX, m.gate_level_db, m.gate_gain_db),
@@ -26,9 +27,12 @@ impl App {
             Node::Limiter => (u32::MAX - 2, m.out_db + m.lim_db, -m.lim_db),
             _ => (id, fx.level_db, fx.change_db),
         };
-        let measured = on || !matches!(node, Node::Fx(_)) && m.reason != "bypassed";
+        // The compressor's meter is at 0 until it hears something.
+        let measured = if let Node::Fx(_) = node { on && (comp.is_none() || level != 0.0) } else { m.reason != "bypassed" };
         let (level, change) = if measured { (level, change) } else { (-120.0, 0.0) };
-        self.trace.push(of, m.frames, level, change);
+        // Make-up and mix come after the compressor's gain.
+        let after = comp.filter(|_| measured).map_or(level + change, |c| dsp::comp_out_db(&c, &fx));
+        self.trace.push(of, m.frames, level, change, after);
         self.trace.off = !on;
         self.fx_shown = id;
         let mut cx = panels::Cx {

@@ -1,12 +1,11 @@
 //! Auto level's controls.
 
-use super::gate::pull;
-use super::tone::{self, Past};
+use super::graph::{self, Past};
 use super::Cx;
 use crate::dsp::Params;
 use crate::graphs::{self, History};
 use crate::ui::{self, Mark, Slider};
-use eframe::egui::{self, Align, CursorIcon, Layout, Pos2, Rect, Sense};
+use eframe::egui::{self, Rect};
 
 /// The quick starts: speed, tolerance, most boost, most cut and whether it goes by loudness.
 type Style = (f32, f32, f32, f32, bool);
@@ -19,7 +18,7 @@ const STYLES: [(Style, &str, &str); 4] = [
 
 pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f32, N>, cx: &mut Cx) {
     let (p, m) = (ui::pal(ui), cx.m);
-    tone::explained(ui, |ui| {
+    graph::explained(ui, |ui| {
         let mut style = (pr.agc_speed_db_s, pr.agc_tolerance_db, pr.agc_max_gain_db, pr.agc_max_cut_db, pr.agc_loudness);
         if ui::choice_with(ui, &mut style, &STYLES, false) {
             (pr.agc_speed_db_s, pr.agc_tolerance_db, pr.agc_max_gain_db, pr.agc_max_cut_db, pr.agc_loudness) = style;
@@ -47,26 +46,26 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
         Some(o) if o < -near => "Turning you down",
         _ => "On target",
     };
-    let room = tone::room(ui);
+    let room = graph::room(ui);
     past(ui, room, pr, cx);
-    let after = tone::before_after(ui, cx.on).1;
+    let after = graph::before_after(ui, cx.on).1;
     let now = if idle { 0.0 } else { m.agc_db };
     // Off, it reads the plain level: the loudness is only worked out when it's used.
-    let level = |db: Option<f32>| db.map_or("−".into(), |db| format!("{} {}", tone::signed(db, 1), unit(pr.agc && pr.agc_loudness)));
-    tone::legend(
+    let level = |db: Option<f32>| db.map_or("−".into(), |db| format!("{} {}", graph::signed(db, 1), unit(pr.agc && pr.agc_loudness)));
+    graph::legend(
         ui,
         &[(Mark::Line, line(p, cx), "As it comes in"), (Mark::Fill, after, "After"), (Mark::Dash, p.text, "Target")],
         &[
             ("", 200.0, state.into()),
             ("In", 76.0, level(voice)),
-            ("Gain", 54.0, format!("{} dB", tone::signed(now, 1))),
+            ("Gain", 54.0, format!("{} dB", graph::signed(now, 1))),
             ("Out", 76.0, level(voice.map(|v| v + if pr.agc { m.agc_db } else { 0.0 }))),
         ],
     );
 
     let d = Params::default();
     let unit = unit(pr.agc_loudness);
-    tone::controls(ui, |ui| {
+    graph::controls(ui, |ui| {
         ui::columns(ui, &["How loud", "How far", "How it moves"], 220.0, |ui, i| match i {
             0 => {
                 Slider::new("Target", &mut pr.agc_target_db, -36.0, -10.0, 0.5, d.agc_target_db, unit)
@@ -89,12 +88,9 @@ pub fn show<const N: usize>(ui: &mut egui::Ui, pr: &mut Params, gain: &History<f
                     .log()
                     .show(ui)
                     .on_hover_text("The fastest it moves. Slow keeps the shape of what you sing. Fast evens out words, or going by the ear, phrases.");
-                tone::line(ui, |ui| {
-                    ui::check(ui, &mut pr.agc_loudness, "Measure like the ear does").on_hover_text(
-                        "On: how loud the ear hears your voice (LUFS), over its last 3 seconds. Levels phrases, not each word. When you get much louder or quieter, it starts over from there. Off: your level right now. Follows each word; loudness is steadier.",
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui::caption_line(ui, "LUFS"));
-                });
+                graph::check(ui, &mut pr.agc_loudness, "Measure like the ear does", "LUFS").on_hover_text(
+                    "On: how loud the ear hears your voice (LUFS), over its last 3 seconds. Levels phrases, not each word. When you get much louder or quieter, it starts over from there. Off: your level right now. Follows each word; loudness is steadier.",
+                );
             }
         });
         ui::more(ui, "What it did", "How far it turned you up or down over the last 30 seconds", |ui| {
@@ -115,29 +111,23 @@ fn line(p: &ui::Palette, cx: &Cx) -> egui::Color32 {
 /// Your voice before and after over the last seconds, with the target to drag and how far from it
 /// a voice can be and still get there.
 fn past(ui: &mut egui::Ui, room: Rect, pr: &mut Params, cx: &Cx) {
-    const LO: f32 = -60.0;
     let p = ui::pal(ui);
-    let g = Past::new(ui, room, cx.trace, LO, 0.0);
-    let resp = ui.interact(g.plot, ui.scope_id().with("target"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeVertical);
-    pull(ui, &resp, |v| v.y, LO / g.levels.height(), &mut pr.agc_target_db, -36.0, -10.0);
-    let hot = resp.hovered() || resp.dragged();
+    let g = Past::new(room, cx.trace, -60.0, 0.0, 0.0);
+    let about = "Your voice, with pauses left out. Drag up or down to move the target. Shift is finer. The lighter stretch is how far from it you can be and still be brought there.";
+    let hot = g.pull(ui, &mut pr.agc_target_db, -36.0, -10.0, about);
+    let painter = g.paint(ui);
 
     let t = pr.agc_target_db;
-    let band = |a: f32, b: f32| g.painter.rect_filled(Rect::from_x_y_ranges(g.plot.x_range(), g.y(b)..=g.y(a)), 0.0, p.subtle);
+    let band = |a: f32, b: f32| painter.rect_filled(Rect::from_x_y_ranges(g.plot.x_range(), g.y(b)..=g.y(a)), 0.0, p.subtle);
     if hot {
         band(t - pr.agc_max_gain_db, t + pr.agc_max_cut_db);
     }
     if pr.agc_tolerance_db > 0.0 {
         band(t - pr.agc_tolerance_db, t + pr.agc_tolerance_db);
     }
-    g.fill(|level, change| level + change, tone::before_after(ui, cx.on).1);
-    g.line(|level, _| level, line(p, cx));
-    let at = [Pos2::new(g.plot.left(), g.y(t)), Pos2::new(g.plot.right(), g.y(t))];
-    tone::dashes(&g.painter, &at, if cx.on { p.text } else { p.text3 }, hot);
-    if hot {
-        tone::tag(&g.painter, g.plot, p, Pos2::new(g.plot.center().x, g.y(t)), format!("target {} {}", tone::signed(t, 1), unit(pr.agc_loudness)));
-    }
-    resp.on_hover_text("Your voice, with pauses left out. Drag to move the target, Shift is finer. The lighter stretch is how far from it you can be and still be brought there.");
+    g.fill(&painter, |h| h.after, graph::before_after(ui, cx.on).1);
+    g.line(&painter, |h| h.level, line(p, cx));
+    g.level_line(ui, &painter, t, hot, || format!("target {} {}", graph::signed(t, 1), unit(pr.agc_loudness)));
 }
 
 #[cfg(test)]

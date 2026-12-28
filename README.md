@@ -14,20 +14,21 @@ The Mac version is new and untested so far; it has everything except plugins.
 - Keeps your voice out of screen shares: MicClean takes VB-Cable for itself (exclusive mode), so a
   Discord screen share with sound doesn't send your voice a second time
 - Gate, which knows the difference between singing and fan hum, so long held notes aren't cut
-  off. Its Level mode opens for anything loud enough. Threshold, hysteresis, floor, ratio (from a
-  gentle expander to a full gate), knee, timing and lookahead, and filters on what it listens to
-- Teach it sounds to remove (keyboard, fan) and your own voice to keep
+  off. Its Level mode opens for anything loud enough. Threshold, how much lower it closes, floor,
+  ratio (from a gentle expander to a full gate), knee, timing and look ahead, and filters on what it
+  goes by
+- Teach the gate noises to mute (keyboard, fan) and your own voice, which it never cuts
 - Auto level, by loudness (LUFS) or by plain level, with a limit on how far and how fast it goes
 - EQ, parametric, with up to 24 bands: ten shapes, slopes up to 96 dB per octave and brickwall
   cuts. A band can be dynamic (its gain moves when its sound gets loud) or spectral (only the narrow
   bits that stick out move). Match adds bands that bring your voice towards the tone of a WAV file
 - De-esser, by a set level or by how loud you're talking. It cuts the top end, one range or the
   whole voice
-- Compressor with eight styles, knee, range, hold, lookahead, mix, auto gain, a
-  lift for quiet words and filters on what it listens to
+- Compressor with eight styles, knee, range, hold, look ahead, mix, auto gain, a lift for quiet
+  words and filters on what it goes by
 - Warmth adds harmonics, with five curves and a choice of which range gets driven. Air lifts the top
   end and backs off on S sounds
-- Limiter at the end that is always on, with ceiling, release, a soft corner, lookahead and
+- Limiter at the end that is always on, with ceiling, release, a soft corner, look ahead and
   true peak
 - Live graphs, most of which you can drag. With Hear myself on, hold a button to hear only what an
   effect takes away, adds or listens to (others hear silence meanwhile). Controls that add delay
@@ -38,8 +39,11 @@ The Mac version is new and untested so far; it has everything except plugins.
 - Record 10 seconds, then compare the original with the processed version
 - Setup walks you through your mic (and which input of an audio interface it's on), VB-Cable,
   headphones or speakers, then Smart setup. A banner says what to fix when something's off
-- One list shows every step your voice goes through, with its live reading and its switch. Drag the
-  effects into another order, add more with +, and find any setting by name with Ctrl+F
+- One list shows every step your voice goes through, with its live reading and its switch; a click
+  opens its graph and controls. Drag the effects into another order, add more with +, and find any
+  setting by name with Ctrl+F
+- The bar at the bottom is always there: mute, Hear myself, hold to bypass, loudness and the levels
+  in and out
 - Presets for the whole sound, and undo for everything
 - Dark or light like Windows, with a blue, mint or graphite accent
 - Lives in the tray, can start with Windows, reconnects if the mic is unplugged
@@ -77,7 +81,7 @@ Nothing changes on a Mac.
 
 MicClean sends its output to a virtual cable. Install the free [VB-Cable](https://vb-audio.com/Cable/)
 (not bundled, its license doesn't allow that), then open Setup (F9). The steps for Discord
-itself are under "In your voice app" on the output's page, the last step in the list.
+itself are under "Discord and OBS" on the output's page, the last step in the list.
 
 On a Mac, MicClean brings its own virtual device, "MicClean": Setup's Install button adds it (macOS asks
 for your password once, and all sound pauses for a moment while Core Audio restarts). Then pick

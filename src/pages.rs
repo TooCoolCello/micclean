@@ -47,7 +47,7 @@ impl App {
 
     /// Keeps the [history] of the pages that show what goes out.
     fn trace_out(&mut self, m: &Meters) {
-        self.trace.push(u32::MAX - 3, m.frames, m.in_db, self.out_db(m) - m.in_db);
+        self.trace.push(u32::MAX - 3, m.frames, m.in_db, 0.0, self.out_db(m));
     }
 
     /// The header of a tool's page, with the way back.

@@ -1,6 +1,7 @@
 //! Air's controls.
 
 use super::Cx;
+use super::graph;
 use super::tone::{self, Act, Freq};
 use crate::dsp::{AIR_MAX_DB, Air, Part, air_response_db};
 use crate::ui::{self, Mark, Slider};
@@ -11,12 +12,12 @@ const OFF: &str = "Does nothing while Air is at 0";
 
 pub fn show(ui: &mut egui::Ui, a: &mut Air, cx: &mut Cx) {
     lift(ui, a, cx);
-    tone::controls(ui, |ui| ui::columns(ui, &["How much", "Where and when", "Listen"], 220.0, |ui, i| match i {
+    graph::controls(ui, |ui| ui::columns(ui, &["How much", "Where and when", "Listen"], 220.0, |ui, i| match i {
         0 => how_much(ui, a),
         1 => place(ui, a),
         _ => {
-            tone::line(ui, |ui| cx.listen_button(ui, "Hear what's added", Part::Removed));
-            tone::line(ui, |ui| cx.listen_button(ui, "Hear the top end", Part::Detector));
+            graph::line(ui, |ui| cx.listen_button(ui, "Hear what's added", Part::Removed));
+            graph::line(ui, |ui| cx.listen_button(ui, "Hear the top end", Part::Detector));
         }
     }));
 }
@@ -53,7 +54,7 @@ fn place(ui: &mut egui::Ui, a: &mut Air) {
 /// The live sound under the curve of the lift, with a dot to drag.
 fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
     let p = ui::pal(ui);
-    let room = tone::room(ui);
+    let room = graph::room(ui);
     let g = Freq::show(ui, cx, room, 12.0, -12.0, 3.0);
     let dot = |a: &Air| Pos2::new(g.x(a.freq_hz), g.y(a.amount * AIR_MAX_DB));
     let (hot, act) = tone::grab(ui, &g.resp, *a, |p| (dot(a).distance(p) < 12.0).then_some(()));
@@ -74,22 +75,22 @@ fn lift(ui: &mut egui::Ui, a: &mut Air, cx: &Cx) {
         Act::Nothing => {}
     }
 
-    let color = if cx.on { p.accent } else { p.text3 };
+    let color = graph::acts(ui, cx.on);
     let up = a.amount * AIR_MAX_DB;
-    let most = tone::once(ui, "Air's most", *a, || tone::response(|hz| air_response_db(a, up, hz)));
+    let most = graph::once(ui, "Air's most", *a, || tone::response(|hz| air_response_db(a, up, hz)));
     // Steps nobody can see, so it's worked out only while it moves.
     let lift = (cx.fx.change_db * 20.0).round() / 20.0;
-    let now = tone::once(ui, "Air's lift", (*a, lift), || tone::response(|hz| air_response_db(a, lift, hz)));
+    let now = graph::once(ui, "Air's lift", (*a, lift), || tone::response(|hz| air_response_db(a, lift, hz)));
     g.filter(&most, &now, color);
     // The dot stands for how far it lifts right at the top, so it's above the curve's middle.
     let stem = Pos2::new(dot(a).x, g.y(air_response_db(a, up, a.freq_hz)));
     g.painter.line_segment([stem, dot(a)], Stroke::new(1.0, color));
-    g.handle(p, dot(a), color, hot.is_some(), format!("{:.1} kHz · up to {} dB", a.freq_hz / 1000.0, tone::signed(up, 1)));
+    g.handle(p, dot(a), color, hot.is_some(), format!("{:.1} kHz · up to {} dB", a.freq_hz / 1000.0, graph::signed(up, 1)));
     let shown = ui::eased(ui, g.resp.id.with("lift"), cx.fx.change_db, 0.15);
-    tone::legend(
+    graph::legend(
         ui,
         &[(Mark::Line, color, "What gets lifted"), (Mark::Fill, Freq::voice(ui), "Your voice"), (Mark::Line, p.text3, "Before the lift")],
-        &[("Right now", 54.0, format!("{} dB", tone::signed(shown, 1)))],
+        &[("Now", 52.0, format!("{} dB", graph::signed(shown, 1)))],
     );
 }
 
