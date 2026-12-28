@@ -103,6 +103,20 @@ mod tests {
         s.act(&format!("click {},{}; wait 0.3", p.x, p.y));
     }
 
+    /// Held, the engine leaves the plugin out; the setting stays, so the plugin stays loaded.
+    #[test]
+    fn hold_to_compare_leaves_the_plugin_out() {
+        let mut s = shot(Ok(()));
+        s.app.saved.devices.monitor = Some("Headphones".into());
+        s.run(0.3, vec![]);
+        let p = s.find("Hold to compare").unwrap().center();
+        let on = |s: &Shot| (s.app.shared.lock().unwrap().params.rack[0].unwrap().on, s.app.saved.params.rack[0].unwrap().on);
+        s.act(&format!("press {},{}; wait 0.3", p.x, p.y));
+        assert_eq!(on(&s), (false, true));
+        s.act(&format!("release {},{}; wait 0.3", p.x, p.y));
+        assert_eq!(on(&s), (true, true));
+    }
+
     #[test]
     fn the_page_says_how_the_plugin_is_and_helps() {
         let mut s = shot(Ok(()));

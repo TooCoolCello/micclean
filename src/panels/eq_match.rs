@@ -273,7 +273,7 @@ impl Match {
             }
             ui.add_space(8.0);
             four(ui, 56.0, |ui, n| match n {
-                0 => {
+                0 => under(ui, |ui| {
                     let pick = ui::icon_button(ui, true, ui::icon::FOLDER, "Choose a WAV").on_hover_text("One voice, or one song, that sounds the way you want to. A few seconds are enough.");
                     if pick.clicked()
                         && let Some(path) = plugins::pick_wav(owner)
@@ -284,8 +284,8 @@ impl Match {
                         Some((name, _)) => line(ui, name, p.text),
                         None => line(ui, "No recording yet", p.text2),
                     }
-                }
-                1 => {
+                }),
+                1 => under(ui, |ui| {
                     let again = ui::icon_button(ui, true, ui::icon::MIC, "Listen again").on_hover_text("Takes in your voice anew, as it comes out of this EQ now");
                     if again.clicked() {
                         (self.own, self.secs, self.at) = (Vec::new(), 0.0, 0);
@@ -293,15 +293,23 @@ impl Match {
                     if self.secs >= SECS {
                         line(ui, "Your voice: heard enough", p.good);
                     } else {
-                        line(ui, &format!("Talk or sing: {:.0} of {SECS:.0} s heard", self.secs), p.text);
+                        line(ui, &format!("Talk or sing: {:.0} of {SECS:.0} s", self.secs), p.text);
                     }
-                }
+                }),
                 2 => drop(knob(ui, ui::Slider::new("Strength", &mut self.strength, 0.0, 1.0, 0.01, 1.0, "").percent(), None, "How far to go. Half is often enough.")),
                 _ => drop(knob(ui, ui::Slider::new("Bands", &mut self.count, 1.0, 10.0, 1.0, 6.0, ""), None, "The most bands it may use. Fewer only do the broad strokes.")),
             });
         });
         done
     }
+}
+
+/// A button, and a line below it.
+fn under(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        add(ui);
+    });
 }
 
 #[cfg(test)]

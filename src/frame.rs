@@ -984,7 +984,7 @@ impl App {
             Node::Noise => Some(Stage::Denoise),
             Node::Gate => Some(Stage::Gate),
             Node::Level => Some(Stage::Agc),
-            Node::Fx(i) if plugin.is_none() => Some(Stage::Fx(i)),
+            Node::Fx(i) => Some(Stage::Fx(i)),
             _ => None,
         };
         let docked = plugin.is_some_and(|key| self.plugins.get_mut(key).is_some_and(|p| p.as_ref().is_ok_and(|p| !p.is_popped_out())));

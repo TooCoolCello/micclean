@@ -6,7 +6,7 @@ use super::spectrum::{self, Peak, Show, Speed, Spectrum};
 use crate::dsp::{self, BANDS, BRICKWALL, Band, BandKind, Bands, Character, Listen, Part, Tone};
 use crate::frame::{self, Fit};
 use crate::graphs::{band_fill, note_name};
-use crate::ui::{self, Btn, icon};
+use crate::ui::{self, Btn, hz, icon};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use std::sync::OnceLock;
 
@@ -44,10 +44,6 @@ const KNOB_H: f32 = 44.0;
 
 fn color(band: usize) -> Color32 {
     COLORS[band % COLORS.len()]
-}
-
-fn hz(f: f32) -> String {
-    if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") }
 }
 
 fn db(v: f32) -> String {
@@ -279,6 +275,8 @@ pub struct EqEditor {
     menu_pos: Pos2,
     /// "More" of a band's settings is open.
     more: bool,
+    /// "More" was just opened: scroll to what it shows, where the card doesn't fit.
+    reveal: bool,
     /// The first band that's in the row, when not all of them fit in.
     first: usize,
     /// The toolbar has no room for Scale, Output and Auto gain: the "..." menu has them.
@@ -319,6 +317,7 @@ impl Default for EqEditor {
             menu_open: false,
             menu_pos: Pos2::ZERO,
             more: false,
+            reveal: false,
             first: 0,
             tight: false,
             picked: 12.0,
@@ -369,7 +368,7 @@ pub fn show(ui: &mut Ui, ed: &mut EqEditor, t: &mut Tone, cx: &mut Cx) {
     // The card gets what it needs and the graph the rest. In a low window the card scrolls.
     let room = all.with_min_y(all.top() + 32.0 + fit.gap());
     let card = if more && ed.matching.is_none() { MORE_H } else { CARD_H };
-    let split = (room.bottom() - card - fit.gap()).max(room.top() + if fit.low { 140.0 } else { 220.0 });
+    let split = (room.bottom() - card - fit.gap()).max(room.top() + if fit.low { 138.0 } else { 220.0 });
     ed.graph(ui, room.with_max_y(split), t, cx);
     let mut low = ui.new_child(egui::UiBuilder::new().max_rect(room.with_min_y(split + fit.gap())));
     frame::scroll(&mut low, |ui| match ed.matching.as_mut().map(|m| m.show(ui, ed.owner, free)) {
@@ -1047,10 +1046,10 @@ impl EqEditor {
         ui.spacing_mut().item_spacing.x = 4.0;
         let (back, on) = (!self.past.is_empty(), !self.undone.is_empty());
         let quiet = |name, glyph| Btn::new(name).icon(glyph).subtle().icon_only(true);
-        if quiet("Undo", icon::UNDO).enabled(back).show(ui).on_hover_text(if back { "Takes back the last change of this EQ (Ctrl+Z)" } else { "Nothing was changed yet" }).clicked() {
+        if quiet("Undo", icon::UNDO).enabled(back).tip(if back { "Takes back the last change of this EQ (Ctrl+Z)" } else { "Nothing was changed yet" }).show(ui).clicked() {
             self.undo(t, true);
         }
-        if quiet("Redo", icon::REDO).enabled(on).show(ui).on_hover_text(if on { "Makes it again (Ctrl+Y)" } else { "Nothing was undone" }).clicked() {
+        if quiet("Redo", icon::REDO).enabled(on).tip(if on { "Makes it again (Ctrl+Y)" } else { "Nothing was undone" }).show(ui).clicked() {
             self.undo(t, false);
         }
         let help = quiet("Mouse and keys", icon::HELP).show(ui);
@@ -1066,7 +1065,6 @@ impl EqEditor {
                 });
             });
         });
-        help.on_hover_text("What the mouse and the keys do in the graph");
         if !self.tight {
             // From the right to the left.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1161,7 +1159,7 @@ impl EqEditor {
                 remove = self.commands(&mut right, b, cx);
                 left.max.x = right.min_rect().left() - 12.0;
             }
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             if let Some(b) = &mut b {
                 self.settings(ui, b, cx, more);
             }
@@ -1176,7 +1174,7 @@ impl EqEditor {
                     BANDS => "All 24 bands are in use. Click one to change or remove it.",
                     _ => "Click a band to change it, or double-click the graph to add one.",
                 };
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if more { MORE_H } else { CARD_H } - 68.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if more { MORE_H } else { CARD_H } - 66.0), Sense::hover());
                 ui::line_at(ui, rect, Align2::CENTER_CENTER, text, FontId::proportional(14.0), ui::pal(ui).text2);
                 for name in BAND_NAMES {
                     ui::spot(ui, name, rect);
@@ -1193,7 +1191,7 @@ impl EqEditor {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui::switch(ui, &mut b.on, "Band on or off").on_hover_text("This band on or off. Double-clicking its dot does the same.");
         ui.add_space(4.0);
-        let remove = Btn::new("Remove band").icon(icon::DELETE).subtle().icon_only(true).show(ui).on_hover_text("Removes the picked bands (Delete)").clicked();
+        let remove = Btn::new("Remove band").icon(icon::DELETE).subtle().icon_only(true).tip("Removes the picked bands (Delete)").show(ui).clicked();
         let listen = Btn::new("Listen").icon_only(small);
         cx.hold_as(ui, listen, "Hold to hear only this", Listen::Fx(cx.id, Part::Band(self.lead as u8)));
         ui.add_space(4.0);
@@ -1292,8 +1290,8 @@ impl EqEditor {
             });
         }
         let free = all.len() < BANDS;
-        let add = Btn::new("Add band").icon(icon::ADD).subtle().icon_only(all.len() > words).enabled(free).show(ui);
-        if add.on_hover_text(if free { "A bell where there's the most room. It does nothing until you move it." } else { "All 24 bands are in use" }).clicked() {
+        let tip = if free { "A bell where there's the most room. It does nothing until you move it." } else { "All 24 bands are in use" };
+        if Btn::new("Add band").icon(icon::ADD).subtle().icon_only(all.len() > words).enabled(free).tip(tip).show(ui).clicked() {
             self.add_between(bands);
         }
     }
@@ -1363,6 +1361,9 @@ impl EqEditor {
                 _ => {}
             }
         });
+        if std::mem::take(&mut self.reveal) {
+            ui.scroll_to_rect(ui.min_rect().expand(16.0), Some(Align::BOTTOM));
+        }
         // The one that's turned pushes the other along.
         if b.sc_lo != had.0 {
             b.sc_hi = b.sc_hi.max(b.sc_lo * 1.2);
@@ -1384,10 +1385,11 @@ impl EqEditor {
                 self.switch_dynamic(b);
             }
         });
-        let btn = Btn::new("More").subtle();
+        let btn = Btn::new("More").subtle().tip("What moves the band, and how finely");
         let btn = if small { btn.icon(if more { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN }).icon_only(true) } else { btn.chevron().on(more) };
-        if btn.show(&mut right).on_hover_text("What moves the band, and how finely").clicked() {
+        if btn.show(&mut right).clicked() {
             self.more = !more;
+            self.reveal = !more;
         }
         let text = rect.with_max_x(right.min_rect().left() - 4.0);
         ui.interact(text, ui.scope_id().with("dynamic"), Sense::hover()).on_hover_text(ABOUT);
@@ -1898,7 +1900,8 @@ mod tests {
         s.app.eq_ui.pick(1);
         s.app.eq_ui.more = true;
         s.run(0.2, vec![]);
-        let sliders: [(&str, fn(&Band) -> f32); 7] = [
+        type Read = fn(&Band) -> f32;
+        let sliders: [(&str, Read); 7] = [
             ("Frequency", |b| b.freq),
             ("Gain", |b| b.gain_db),
             ("Width", |b| b.q),
@@ -2000,7 +2003,7 @@ mod tests {
     /// The graph has the room, and the settings are all in view where the window isn't small.
     #[test]
     fn the_graph_takes_the_room() {
-        for (size, more, high) in [([1320, 820], false, 380.0), ([1320, 820], true, 280.0), ([1000, 700], false, 260.0), ([720, 520], false, 120.0)] {
+        for (size, more, high) in [([1320, 820], false, 380.0), ([1320, 820], true, 280.0), ([1000, 700], false, 260.0), ([720, 520], false, 115.0)] {
             let mut s = shot(&[Some(Band::new(BandKind::Bell, 1000.0, 1.0, 3.0))], silence(), size);
             s.app.eq_ui.more = more;
             s.run(0.2, vec![]);
@@ -2009,6 +2012,10 @@ mod tests {
             for name in ["Release", "Other sounds"].into_iter().take(1 + more as usize) {
                 assert!(s.find(name).is_some_and(|r| s.page().contains_rect(r)), "{size:?}: {name}");
             }
+            // Nothing is left to scroll.
+            let was = s.find("Release");
+            s.act(&format!("move {}; scroll {0} -3; wait 0.3", middle(&s, "Dynamic")));
+            assert_eq!(s.find("Release"), was, "{size:?}, more: {more}");
             // Finding a match leaves it where it is.
             if !more {
                 click(&mut s, "Match");
@@ -2018,6 +2025,12 @@ mod tests {
                 assert!(s.app.eq_ui.matching.is_none());
             }
         }
+        // Where the card is too high for the window, "More" shows what it opened.
+        let mut s = shot(&[Some(Band::new(BandKind::Bell, 1000.0, 1.0, 3.0))], silence(), [720, 520]);
+        let at = s.find("Dynamic").unwrap().left_center() + Vec2::new(75.0, 10.0);
+        s.act(&format!("click {},{}; wait 0.6", at.x, at.y));
+        assert!(s.app.eq_ui.more);
+        assert!(s.find("Other sounds").is_some_and(|r| s.page().contains_rect(r)));
     }
 
     #[test]

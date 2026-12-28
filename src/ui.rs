@@ -762,12 +762,13 @@ pub struct Btn<'a> {
     on: bool,
     chevron: bool,
     icon_only: bool,
+    tip: &'a str,
     min_width: f32,
 }
 
 impl<'a> Btn<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, min_width: 0.0 }
+        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0 }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = icon;
@@ -800,6 +801,11 @@ impl<'a> Btn<'a> {
     /// Only the icon; the text becomes its tooltip and its name for screen readers.
     pub fn icon_only(mut self, only: bool) -> Self {
         self.icon_only = only;
+        self
+    }
+    /// What its tooltip says. With `icon_only` it goes under the name, in the same box.
+    pub fn tip(mut self, tip: &'a str) -> Self {
+        self.tip = tip;
         self
     }
     pub fn min_width(mut self, w: f32) -> Self {
@@ -865,7 +871,27 @@ impl<'a> Btn<'a> {
             focus_ring(ui, &resp, 4.0);
         }
         spot(ui, self.text, rect);
-        if self.icon_only { resp.on_hover_text(self.text) } else { resp }
+        let name = if self.icon_only { self.text } else { "" };
+        if name.is_empty() && self.tip.is_empty() {
+            return resp;
+        }
+        let says = |ui: &mut Ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for text in [name, self.tip].into_iter().filter(|t| !t.is_empty()) {
+                ui.label(text);
+            }
+        };
+        resp.on_hover_ui(says).on_disabled_hover_ui(says)
+    }
+}
+
+/// A frequency, in as few characters as say it well.
+pub fn hz(f: f32) -> String {
+    match f {
+        ..1000.0 => format!("{f:.0} Hz"),
+        ..9995.0 => format!("{:.2} kHz", f / 1000.0),
+        _ => format!("{:.1} kHz", f / 1000.0),
     }
 }
 
@@ -886,12 +912,9 @@ pub fn hold_button(ui: &mut Ui, btn: Btn, tip: &str) -> bool {
     // Its look follows the press of this very frame, so it is known a frame ago.
     let id = ui.next_auto_id().with("held");
     let was = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-    let resp = btn.on(was).show(ui);
+    let resp = btn.on(was).tip(tip).show(ui);
     let held = resp.is_pointer_button_down_on() || resp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space));
     ui.data_mut(|d| d.insert_temp(id, held));
-    if !tip.is_empty() {
-        resp.on_hover_text(tip).on_disabled_hover_text(tip);
-    }
     held
 }
 
@@ -982,11 +1005,7 @@ impl<'a> Slider<'a> {
             return format!("{:.0}%", (v * 100.0).round());
         }
         if self.unit == "Hz" {
-            return if v >= 1000.0 {
-                format!("{:.2} kHz", v / 1000.0)
-            } else {
-                format!("{:.0} Hz", v)
-            };
+            return hz(v);
         }
         let d = self.decimals;
         let abs = v.abs();
