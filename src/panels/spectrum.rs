@@ -143,6 +143,11 @@ impl Spectrum {
         (self.hold && self.show != Show::Off).then(|| self.tilted(&self.top))
     }
 
+    /// The line its peaks are on.
+    pub fn calm(&self) -> Vec<f32> {
+        self.tilted(&self.calm)
+    }
+
     fn tilted(&self, v: &[f32]) -> Vec<f32> {
         v.iter().zip(&self.octave).map(|(v, o)| v + self.tilt * o).collect()
     }
@@ -157,7 +162,7 @@ impl Spectrum {
 
     /// Up to 5 of the strongest peaks, at least `apart` points from each other.
     pub fn peaks(&self, apart: usize) -> Vec<Peak> {
-        let v = self.tilted(&self.calm);
+        let v = self.calm();
         const PER_OCTAVE: usize = 40;
         let mut all: Vec<(f32, Peak)> = Vec::new();
         for i in 4..POINTS - 4 {

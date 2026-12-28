@@ -3,15 +3,18 @@
 use super::*;
 use ui::Severity;
 
+const SAFE: &str = "If it crashes, Tacet keeps it off and carries on.";
+const NO_NEED: &str = "The plugin works without it.";
+
 impl App {
+    /// A plugin's window lies over everything we paint, so it makes room for menus, dialogs and the
+    /// answers of the search.
+    fn can_dock(&self, ctx: &egui::Context) -> bool {
+        !self.update_prompt && !self.show_notices && !self.list_over && self.preset_edit.is_none() && !self.find.open && !egui::Popup::is_any_open(ctx)
+    }
+
     pub fn plugin(&mut self, ui: &mut egui::Ui, node: Node, key: u32) {
-        // A plugin's window lies over everything we paint, so it makes room for menus and dialogs.
-        let can_dock = !self.update_prompt
-            && !self.show_notices
-            && !self.list_over
-            && self.preset_edit.is_none()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && self.hwnd.is_some_and(ui::is_foreground_or_plugin);
+        let can_dock = self.can_dock(ui.ctx()) && self.hwnd.is_some_and(ui::is_foreground_or_plugin);
         let entry = self.saved.plugins.iter_mut().find(|e| e.key == key);
         let (mut retry, mut again) = (false, false);
         match (entry, self.plugins.get_mut(key)) {
@@ -22,19 +25,18 @@ impl App {
                 });
             }
             (_, Some(Ok(inst))) => {
-                if let Some(why) = &inst.editor_error {
-                    ui::info_bar(ui, Severity::Warning, "Its window has a problem", why, false, |_| {});
-                }
-                let p = ui::pal(ui);
-                let rect = ui.available_rect_before_wrap();
-                ui.allocate_rect(rect, Sense::hover());
-                ui.painter().rect(rect, 4.0, p.graph, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
+                let out = inst.is_popped_out();
+                let (title, about) = match &inst.editor_error {
+                    Some(why) if why == plugins::NO_WINDOW => (plugins::NO_WINDOW, NO_NEED),
+                    Some(why) => {
+                        ui::info_bar(ui, Severity::Warning, "Its window has a problem", why, false, |_| {});
+                        ("No window to show", NO_NEED)
+                    }
+                    None if out => ("It is open in its own window", SAFE),
+                    None => ("The plugin's own window goes here", SAFE),
+                };
                 let mut dock = can_dock;
-                let middle = Rect::from_center_size(rect.center(), vec2(rect.width().min(400.0), 96.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(middle).layout(Layout::top_down(Align::Center)), |ui| {
-                    let out = inst.is_popped_out();
-                    ui.label(if out { "It is open in its own window" } else { "The plugin's own window goes here" });
-                    ui::caption(ui, "If it crashes, Tacet keeps it off and carries on.");
+                let rect = place(ui, title, about, |ui| {
                     if out {
                         ui.add_space(8.0);
                         dock = ui::accent_button(ui, true, "Bring it back").clicked();
@@ -60,7 +62,7 @@ impl App {
                 ui::info_bar(ui, Severity::Info, "Windows only", "Plugins don't run on a Mac yet, so it stays off here.", false, |_| {});
             }
             _ => {
-                ui::caption(ui, "Loading the plugin");
+                place(ui, "Loading the plugin", SAFE, |_| {});
             }
         }
         if retry {
@@ -70,6 +72,21 @@ impl App {
             self.set_on(node, true);
         }
     }
+}
+
+/// The place of the plugin's window, with what there is to say in its middle.
+fn place(ui: &mut egui::Ui, title: &str, about: &str, add: impl FnOnce(&mut egui::Ui)) -> Rect {
+    let p = ui::pal(ui);
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, Sense::hover());
+    ui.painter().rect(rect, 4.0, p.graph, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
+    let middle = Rect::from_center_size(rect.center(), vec2(rect.width().min(400.0), 96.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(middle).layout(Layout::top_down(Align::Center)), |ui| {
+        ui.label(title);
+        ui::caption(ui, about);
+        add(ui);
+    });
+    rect
 }
 
 #[cfg(all(test, windows))]
@@ -115,6 +132,31 @@ mod tests {
         assert_eq!(on(&s), (false, true));
         s.act(&format!("release {},{}; wait 0.3", p.x, p.y));
         assert_eq!(on(&s), (true, true));
+    }
+
+    /// Its window would lie over them.
+    #[test]
+    fn the_plugin_makes_room_for_the_answers_of_the_search() {
+        let mut s = shot(Ok(()));
+        assert!(s.app.can_dock(&s.ctx));
+        s.app.find.focus = true;
+        s.run(0.2, vec![]);
+        s.act("type gate; wait 0.3");
+        assert!(s.app.find.open && !s.app.can_dock(&s.ctx));
+        s.act("key Escape; wait 0.3");
+        assert!(s.app.can_dock(&s.ctx));
+    }
+
+    /// What's wrong with its window is said once, and only a plugin that has one can pop it out.
+    #[test]
+    fn a_window_that_does_not_open_is_not_promised() {
+        for (why, says, pops) in [(plugins::NO_WINDOW, plugins::NO_WINDOW, false), ("It took too long", "No window to show", true)] {
+            let mut s = shot(Ok(()));
+            s.app.plugins.get_mut(KEY).unwrap().as_mut().unwrap().editor_error = Some(why.into());
+            s.run(0.3, vec![]);
+            assert!(s.find(says).is_some() && s.find("The plugin's own window goes here").is_none(), "{why}");
+            assert_eq!((s.find("Its window has a problem").is_some(), s.find("Pop out").is_some()), (pops, pops), "{why}");
+        }
     }
 
     #[test]

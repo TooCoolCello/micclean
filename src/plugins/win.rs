@@ -3,7 +3,7 @@
 
 mod vst2;
 
-use super::{Entry, Format, Info, Procs, Search};
+use super::{Entry, Format, Info, NO_WINDOW, Procs, Search};
 use crate::dsp::{FRAME, SR};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -1663,7 +1663,7 @@ unsafe fn load_vst2(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, 
 /// GUI thread; `effect` is a live, opened VST2 plugin.
 unsafe fn open_vst2_editor(effect: &vst2::Effect, title: &str, dpi: u32) -> Result<Editor, String> {
     if effect.get().flags & vst2::FLAG_HAS_EDITOR == 0 {
-        return Err("This plugin has no window".into());
+        return Err(NO_WINDOW.into());
     }
     let rect = || -> (i32, i32) {
         let mut r: *mut vst2::ERect = null_mut();
@@ -1813,7 +1813,7 @@ fn make_window(title: &str, w: i32, h: i32, resizable: bool, dpi: u32, win: &Rc<
 /// # Safety
 /// GUI thread; `ctrl` is a live edit controller.
 unsafe fn open_vst3_editor(ctrl: &ComPtr<IEditController>, title: &str, dpi: u32) -> Result<Editor, String> {
-    let view = unsafe { ComPtr::from_raw(ctrl.createView(ViewType::kEditor)) }.ok_or("This plugin has no window")?;
+    let view = unsafe { ComPtr::from_raw(ctrl.createView(ViewType::kEditor)) }.ok_or(NO_WINDOW)?;
     if unsafe { view.isPlatformTypeSupported(kPlatformTypeHWND) } != kResultTrue {
         return Err("This plugin's window doesn't work on Windows".into());
     }
@@ -1842,7 +1842,7 @@ unsafe fn open_vst3_editor(ctrl: &ComPtr<IEditController>, title: &str, dpi: u32
 /// # Safety
 /// GUI thread; `plugin` is a live, initialised CLAP plugin made with `host`.
 unsafe fn open_clap_editor(plugin: *const clap_plugin, host: &ClapHost, title: &str, dpi: u32) -> Result<Editor, String> {
-    let g = unsafe { ext::<clap_plugin_gui>(plugin, CLAP_EXT_GUI) }.ok_or("This plugin has no window")?;
+    let g = unsafe { ext::<clap_plugin_gui>(plugin, CLAP_EXT_GUI) }.ok_or(NO_WINDOW)?;
     let api = CLAP_WINDOW_API_WIN32.as_ptr();
     unsafe {
         if !g.is_api_supported.is_some_and(|f| f(plugin, api, false)) || !g.create.is_some_and(|f| f(plugin, api, false)) {

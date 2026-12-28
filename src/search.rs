@@ -252,7 +252,8 @@ pub struct Find {
     /// Ctrl+F was pressed.
     pub focus: bool,
     text: String,
-    open: bool,
+    /// Its answers show.
+    pub open: bool,
     picked: usize,
     hits: Vec<Hit>,
 }

@@ -942,7 +942,7 @@ impl App {
             let s = s.lock().unwrap();
             let done = if s.progress.1 == 0 { 0.0 } else { (s.progress.0 as f32 / s.progress.1 as f32).clamp(0.0, 1.0) };
             let title = if self.first_scan { "First start: looking for your plugins" } else { "Looking for plugins" };
-            let found = format!("{} found", s.found_count);
+            let found = format!("{} found{}{}", s.found_count, if s.current_dir.is_empty() { "" } else { " · " }, s.current_dir);
             ui::info_bar(ui, ui::Severity::Info, title, &found, false, |ui| {
                 ui.add_space(8.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(160.0, 4.0), Sense::hover());
@@ -978,7 +978,7 @@ impl App {
             Node::Fx(i) => Some(Stage::Fx(i)),
             _ => None,
         };
-        let docked = plugin.is_some_and(|key| self.plugins.get_mut(key).is_some_and(|p| p.as_ref().is_ok_and(|p| !p.is_popped_out())));
+        let docked = plugin.is_some_and(|key| self.plugins.get_mut(key).is_some_and(|p| p.as_ref().is_ok_and(|p| !p.is_popped_out() && p.editor_error.as_deref() != Some(plugins::NO_WINDOW))));
         let (mut change, mut pop_out) = (None, false);
         header(ui, &title, &about, |ui| {
             if let Some(mut on) = on.filter(|_| fit.rail)
