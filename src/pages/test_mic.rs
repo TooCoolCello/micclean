@@ -3,9 +3,10 @@
 use super::*;
 
 impl App {
-    pub fn test_mic(&mut self, ui: &mut egui::Ui) {
+    pub fn test_mic(&mut self, ui: &mut egui::Ui, m: &Meters) {
+        self.trace_out(m);
         self.tool_header(ui, "Record 10 seconds, then hear them as they were and cleaned");
-        frame::scroll(ui, |ui| {
+        over_graph(ui, 190.0, |ui| {
             let recording = self.record_progress.is_some() && self.calib.is_none();
             // Not while Smart setup listens: the playback would end up in its measurement.
             let has_clip = self.clip.is_some() && !recording && self.calib.is_none();
@@ -39,5 +40,6 @@ impl App {
                 self.stop_playback();
             }
         });
+        history(ui, &self.trace, ui.available_height(), Some(!self.mute_output));
     }
 }

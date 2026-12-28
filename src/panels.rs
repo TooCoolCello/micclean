@@ -100,6 +100,12 @@ impl Trace {
         self.v.iter().map(|v| v.2).fold(0.0, f32::min)
     }
 
+    /// Everything in there, for a graph of a page's own: seconds ago, level in and level out (dB).
+    pub fn levels(&self) -> impl Iterator<Item = (f32, f32, f32)> {
+        let now = self.v.back().map_or(0, |b| b.0);
+        self.v.iter().map(move |&(t, level, change)| ((now - t) as f32 / 100.0, level, level + change))
+    }
+
     /// Level in (grey) and out (accent) from `lo` dB up, and the gain hanging from the top line
     /// (amber down, green up) on a scale of `gain` dB, or left out at 0. `thresh` is a dashed line.
     pub fn graph(&self, ui: &mut egui::Ui, height: f32, lo: f32, gain: f32, thresh: Option<f32>) -> egui::Response {

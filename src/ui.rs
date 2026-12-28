@@ -1421,9 +1421,10 @@ pub fn header(ui: &mut Ui, icon: &str, title: &str, desc: &str, control: impl Fn
                 let caption = ui.painter().layout(desc.into(), FontId::proportional(12.0), p.text2, wide);
                 let height = 20.0 + if desc.is_empty() { 0.0 } else { caption.size().y };
                 ui.add_space(((ui.available_height().max(42.0) - height) / 2.0).max(0.0));
-                ui.add(egui::Label::new(title).truncate());
+                // A click on them belongs to the card.
+                ui.add(egui::Label::new(title).truncate().selectable(false));
                 if !desc.is_empty() {
-                    ui.label(caption);
+                    ui.add(egui::Label::new(caption).selectable(false));
                 }
             });
         });
@@ -1471,13 +1472,18 @@ pub fn expander<R>(ui: &mut Ui, icon: &str, title: &str, desc: &str, control: im
     let id = ui.scope_id().with(("expander", title));
     card_with(ui, Margin { left: 20, right: 16, top: 10, bottom: 10 }, |ui| {
         let open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-        let mut clicked = false;
+        // Where its header was the last time: asked for before the header, so its buttons come first.
+        let head = id.with("head");
+        let area = ui.data(|d| d.get_temp(head)).unwrap_or(Rect::NOTHING);
+        let mut clicked = ui.interact(area, head, Sense::CLICK).clicked();
         header(ui, icon, title, desc, |ui| {
             let glyph = if open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
             let name = if open { "Show less" } else { "Show more" };
-            clicked = Btn::new(name).icon(glyph).subtle().icon_only(true).show(ui).clicked();
+            clicked |= Btn::new(name).icon(glyph).subtle().icon_only(true).show(ui).clicked();
             control(ui);
         });
+        let area = ui.min_rect().expand2(Vec2::new(16.0, 10.0));
+        ui.data_mut(|d| d.insert_temp(head, area));
         folding(ui, id, clicked, |ui| {
             ui.add_space(8.0);
             body(ui)
@@ -1670,7 +1676,7 @@ pub fn dialog(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body
                 let mut pressed = None;
                 for (i, text) in buttons.iter().enumerate() {
                     let btn = Btn::new(text).min_width(each);
-                    if if i == 0 { btn.accent() } else { btn }.show(ui).clicked() {
+                    if if i == 0 && buttons.len() > 1 { btn.accent() } else { btn }.show(ui).clicked() {
                         pressed = Some(i);
                     }
                 }
@@ -1704,7 +1710,7 @@ pub fn info_bar(ui: &mut Ui, severity: Severity, title: &str, desc: &str, can_di
     frame.inner_margin(Margin { left: 16, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
             if can_dismiss {
-                dismissed = Btn::new("Dismiss").icon(icon::CLOSE).subtle().icon_only(true).show(ui).clicked();
+                dismissed = Btn::new("Hide until Tacet restarts").icon(icon::CLOSE).subtle().icon_only(true).show(ui).clicked();
             }
             buttons(ui);
             ui.add_space(8.0);
@@ -1774,7 +1780,7 @@ pub fn meter(ui: &Ui, rect: Rect, db: f32, zone: Option<(f32, f32)>) {
     let x = |db: f32| egui::lerp(rect.x_range(), meter_at(db));
     painter.rect_filled(rect, r, p.track);
     if let Some((lo, hi)) = zone {
-        painter.rect_filled(Rect::from_x_y_ranges(x(lo)..=x(hi), rect.y_range()), 0.0, p.track);
+        painter.rect_filled(Rect::from_x_y_ranges(x(lo)..=x(hi), rect.y_range()), 0.0, p.text4);
     }
     if db > -60.0 {
         let color = if db > -1.0 { p.danger } else if zone.is_some_and(|z| db > z.1) { p.warn } else { p.accent };

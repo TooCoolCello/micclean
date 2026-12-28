@@ -8,32 +8,40 @@ impl App {
         self.tool_header(ui, "Five steps, and every one can be changed later");
         frame::scroll(ui, |ui| {
             step(ui, 1, "Your mic", self.running() && !self.saved.devices.input.is_empty());
-            self.mic_device(ui);
-            self.mic_channels(ui);
-            ui::card(ui, |ui| {
-                level_row(ui, "Level", self.raw_hold, Some((-24.0, -9.0)));
-                ui::caption(ui, self.mic_advice());
+            rows(ui, |ui| {
+                self.mic_device(ui);
+                self.mic_channels(ui);
+                ui::card(ui, |ui| {
+                    level_row(ui, "Level", self.raw_hold, Some((-24.0, -9.0)));
+                    level_note(ui, self.mic_advice());
+                });
             });
 
             step(ui, 2, "Where it goes", !self.saved.devices.output.is_empty());
-            self.output_device(ui);
+            rows(ui, |ui| {
+                self.output_device(ui);
+                voice_apps(ui, |_| {});
+                ui::card(ui, steps);
+            });
 
             step(ui, 3, "What you listen on", true);
-            let desc = "Speakers and open-back headphones leak into your mic, so others hear themselves. Tacet can cancel that";
-            let mut open = self.saved.devices.echo_ref.is_some();
-            let before = open;
-            ui::setting(ui, icon::HEADPHONE, "Headphones or speakers", desc, |ui| {
-                ui::choice(ui, &mut open, &[(false, "Closed headphones"), (true, "Open ones or speakers")]);
-            });
-            if open != before {
-                self.set_on(Node::Echo, open);
-            }
-            if open {
-                ui::setting(ui, icon::ECHO, "Sound to cancel", "What plays on your speakers", |ui| {
-                    let choices = echo_choices(&self.outputs);
-                    device_or_off(ui, "Speakers to cancel", &mut self.saved.devices.echo_ref, &choices, 300.0, echo_label);
+            rows(ui, |ui| {
+                let desc = "Speakers and open-back headphones leak into your mic, so others hear themselves. Tacet can cancel that";
+                let mut open = self.saved.devices.echo_ref.is_some();
+                let before = open;
+                ui::setting(ui, icon::HEADPHONE, "Headphones or speakers", desc, |ui| {
+                    ui::choice(ui, &mut open, &[(false, "Closed headphones"), (true, "Open ones or speakers")]);
                 });
-            }
+                if open != before {
+                    self.set_on(Node::Echo, open);
+                }
+                if open {
+                    ui::setting(ui, icon::ECHO, "Sound to cancel", "What plays on your speakers", |ui| {
+                        let choices = echo_choices(&self.outputs);
+                        device_or_off(ui, "Speakers to cancel", &mut self.saved.devices.echo_ref, &choices, 300.0, echo_label);
+                    });
+                }
+            });
 
             step(ui, 4, "Tune it to your voice", self.saved.smart.is_some());
             self.smart_card(ui);

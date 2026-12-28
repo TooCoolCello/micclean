@@ -5,24 +5,30 @@ use super::*;
 impl App {
     pub fn settings(&mut self, ui: &mut egui::Ui) {
         let news = self.settings_msg.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(4)).map(|(text, _)| text.clone());
-        frame::header(ui, "Settings", news.as_deref().unwrap_or("How Tacet looks, starts and updates"), |_| {});
+        frame::header(ui, "Settings", news.as_deref().unwrap_or("How Tacet itself behaves"), |_| {});
         frame::scroll(ui, |ui| {
-            section(ui, "Look");
-            self.look(ui);
-            section(ui, "Start and close");
-            self.autostart_row(ui);
-            let desc = format!("Tacet can keep running in the {}", os::TRAY);
-            ui::setting(ui, icon::CLOSE, "When I close the window", &desc, |ui| {
-                ui::choice(ui, &mut self.saved.close_quits, &[(false, "Keep running"), (true, "Quit")]);
+            rows(ui, |ui| {
+                section(ui, "General");
+                self.autostart_row(ui);
+                let stay = format!("Stay in the {}", os::TRAY);
+                ui::setting(ui, icon::CLOSE, "When I close the window", "Your mic only stays clean while Tacet runs", |ui| {
+                    ui::choice(ui, &mut self.saved.close_quits, &[(false, stay.as_str()), (true, "Quit")]);
+                });
             });
-            section(ui, "Updates");
-            self.updates(ui);
-            section(ui, "Backups");
-            self.backups(ui);
-            section(ui, "Plugins");
-            self.plugin_folders(ui);
-            section(ui, "About");
-            self.about(ui);
+            rows(ui, |ui| {
+                section(ui, "Look");
+                self.look(ui);
+            });
+            rows(ui, |ui| {
+                section(ui, "Updates, backups and plugins");
+                self.updates(ui);
+                self.backups(ui);
+                self.plugin_folders(ui);
+            });
+            rows(ui, |ui| {
+                section(ui, "About");
+                self.about(ui);
+            });
         });
     }
 
@@ -37,7 +43,7 @@ impl App {
             ui::choice(ui, &mut self.saved.theme, &themes);
         });
         let accents = [(ui::Accent::Blue, "Blue"), (ui::Accent::Mint, "Mint"), (ui::Accent::Graphite, "Graphite")];
-        ui::setting(ui, icon::ACCENT, "Accent colour", "For what's on, picked or moving", |ui| {
+        ui::setting(ui, icon::ACCENT, "Accent colour", "For what's picked, what's on, and what goes out", |ui| {
             ui::choice(ui, &mut self.saved.accent, &accents);
         });
     }
@@ -75,7 +81,7 @@ impl App {
             State::Failed(e) => (format!("The update failed: {e}"), false),
         };
         let (mut install, mut check) = (None, false);
-        ui::setting(ui, icon::UPDATE, "Tacet updates", &status, |ui| match &st {
+        let button = |ui: &mut egui::Ui| match &st {
             State::Available(r) if installed => {
                 let verb = if update::ONE_CLICK { "Update to" } else { "Download" };
                 if ui::accent_button(ui, true, format!("{verb} {}", r.version)).clicked() {
@@ -83,22 +89,23 @@ impl App {
                 }
             }
             _ => check = ui::button(ui, installed && !busy, "Check now").clicked(),
+        };
+        let saved = &mut self.saved;
+        ui::expander(ui, icon::UPDATE, "Updates", &status, button, |ui| {
+            for (name, off) in [("Look for updates once a day", &mut saved.update_check_off), ("Tell me when one is ready", &mut saved.update_popup_off)] {
+                let mut on = !*off;
+                ui::row(ui, name, |ui| {
+                    ui::switch(ui, &mut on, name);
+                });
+                *off = !on;
+            }
+            if update::ONE_CLICK {
+                let name = "Install updates automatically";
+                ui::row(ui, name, |ui| {
+                    ui::switch(ui, &mut saved.auto_update, name).on_hover_text("Waits until you've been quiet for a while");
+                });
+            }
         });
-        if update::ONE_CLICK {
-            ui::setting(ui, icon::REFRESH, "Install updates automatically", "Waits until you've been quiet for a while", |ui| {
-                ui::switch(ui, &mut self.saved.auto_update, "Install updates automatically");
-            });
-        }
-        for (icon, title, desc, off) in [
-            (icon::SEARCH, "Check for updates by itself", "Once a day", &mut self.saved.update_check_off),
-            (icon::INFO, "Tell me when one is ready", "Opens a window with the new version", &mut self.saved.update_popup_off),
-        ] {
-            let mut on = !*off;
-            ui::setting(ui, icon, title, desc, |ui| {
-                ui::switch(ui, &mut on, title);
-            });
-            *off = !on;
-        }
         if let Some(r) = install {
             self.start_update(r);
         }
@@ -109,13 +116,17 @@ impl App {
 
     fn backups(&mut self, ui: &mut egui::Ui) {
         let (mut now, mut open, mut restore) = (false, false, None);
-        let desc = if self.backup_msg.is_empty() { "The last 10 are kept" } else { &self.backup_msg };
+        let desc = if self.backup_msg.is_empty() { "The last 10 versions of your settings are kept" } else { &self.backup_msg };
         let buttons = |ui: &mut egui::Ui| {
             now = ui::button(ui, true, "Back up now").clicked();
             open = ui::icon_button(ui, true, icon::FOLDER, "Open folder").clicked();
         };
-        ui::expander(ui, icon::BACKUP, "Settings backups", desc, buttons, |ui| {
-            for b in backup::list().iter().take(10) {
+        ui::expander(ui, icon::BACKUP, "Backups", desc, buttons, |ui| {
+            let list = backup::list();
+            if list.is_empty() {
+                ui::caption(ui, "None yet");
+            }
+            for b in list.iter().take(10) {
                 ui::row(ui, &backup::label(b), |ui| {
                     if ui::button(ui, true, "Restore").on_hover_text("Your current settings are backed up first").clicked() {
                         restore = Some(b.clone());
@@ -147,14 +158,13 @@ impl App {
         let list = &self.saved.plugin_list;
         let count = |f| list.iter().filter(|i| i.format == f).count();
         let (vst3, vst2, clap) = (count(plugins::Format::Vst3), count(plugins::Format::Vst2), count(plugins::Format::Clap));
-        let desc = format!("{} found ({vst3} VST3, {vst2} VST2, {clap} CLAP)", list.len());
+        let desc = if list.is_empty() { "No plugins found".into() } else { format!("{} found ({vst3} VST3, {vst2} VST2, {clap} CLAP)", list.len()) };
         let scanning = self.search.is_some();
         let (mut scan, mut add, mut remove) = (false, false, None);
         let buttons = |ui: &mut egui::Ui| {
             scan = ui::button(ui, !scanning, if scanning { "Scanning" } else { "Scan again" }).clicked();
-            add = ui::button(ui, true, "Add folder").clicked();
         };
-        ui::expander(ui, icon::PLUGIN, "Plugin folders", &desc, buttons, |ui| {
+        ui::expander(ui, icon::FOLDER, "Plugin folders", &desc, buttons, |ui| {
             let standard = standard_plugin_folders().into_iter().filter(|(path, _)| !self.saved.hidden_plugin_dirs.contains(path));
             let folders = standard.chain(self.saved.plugin_dirs.iter().map(|d| (d.clone(), "Yours")));
             for (path, kind) in folders {
@@ -168,6 +178,7 @@ impl App {
                     });
                 });
             }
+            add = ui::icon_button(ui, true, icon::ADD, "Add folder").clicked();
         });
         if let Some(path) = remove {
             let own = self.saved.plugin_dirs.len();

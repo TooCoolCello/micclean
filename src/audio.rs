@@ -99,7 +99,7 @@ pub struct Stats {
 
 impl Stats {
     /// `mic_peak`: the mic's highest sample since the last look, before anything touched it.
-    fn look(&mut self, m: &Meters, p: &Params, mic_peak: f32, now: Instant) {
+    pub fn look(&mut self, m: &Meters, p: &Params, mic_peak: f32, now: Instant) {
         if mic_peak >= CLIP_LEVEL {
             let [older, last] = self.clips;
             if older.is_some_and(|t| now - t < Duration::from_secs(10)) {

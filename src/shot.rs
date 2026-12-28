@@ -6,8 +6,8 @@
 //! MC_SET   a Params file, as render_wav reads (default: the built-in settings)
 //! MC_WAV   what plays (default: the pink noise fixture); MC_AT = seconds of it (default 6)
 //! MC_PAGE  overview (default), mic, echo, noise, gate, level, fx0 to fx7 (the rack's places),
-//!          limiter, output, tools, testmic, learn, scope, setup, settings, or tray for the tray's
-//!          own little window
+//!          limiter, output, tools, testmic, learn, scope, setup, settings, tray for the tray's
+//!          own little window, or update for the window that offers one
 //! MC_SIZE  1320x820, in points; MC_SCALE=1.5 paints that many pixels per point
 //! MC_LIGHT=1 for the light theme; MC_ACCENT=mint or graphite; MC_HEAR=1 turns Hear myself on
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
@@ -140,7 +140,7 @@ pub struct Shot {
     frame: usize,
     start: Instant,
     /// Paint the tray's window instead of the main one.
-    tray: bool,
+    pub tray: bool,
     /// The keys a script holds down.
     mods: Modifiers,
     prims: Vec<egui::ClippedPrimitive>,
@@ -181,11 +181,17 @@ impl Shot {
                 self.chain.process(&params, &profiles, &mut out);
                 self.frame += 1;
             }
-            self.app.shared.lock().unwrap().meters = self.chain.meters.clone();
+            let now = self.start + Duration::from_millis(self.frame as u64 * 10);
+            let mut sh = self.app.shared.lock().unwrap();
+            sh.meters = self.chain.meters.clone();
+            if !self.clip.is_empty() {
+                sh.stats.look(&self.chain.meters, &self.app.saved.params, 0.0, now);
+            }
+            drop(sh);
             // The part of logic() that isn't about devices, updates or the tray.
             self.app.sync(0.5);
             self.app.meters = self.chain.meters.clone();
-            let now = self.start + Duration::from_millis(self.frame as u64 * 10);
+            self.app.watch(1.0);
             self.app.agc_hist.push(self.app.meters.agc_db, now);
             self.app.pitch_hist.push((self.app.meters.pitch_hz.unwrap_or(f32::NAN), self.app.meters.gate_open), now);
             let scale = self.canvas.scale;
@@ -201,6 +207,8 @@ impl Shot {
             let out = self.ctx.clone().run_ui(input, |ui| {
                 let t = Instant::now();
                 if self.tray {
+                    ui.ctx().set_theme(self.app.saved.theme);
+                    self.app.meter_out_smooth = self.app.meters.out_db; // the main window eases it
                     self.app.tray_flyout(ui, &self.app.meters.clone());
                 } else {
                     eframe::App::ui(&mut self.app, ui, &mut frame);
@@ -331,7 +339,12 @@ fn screenshot() {
         Some(a) => panic!("no such accent: {a}"),
     };
     s.zoom(var("MC_SCALE").map_or(1.0, |s| s.parse().unwrap()));
-    let page = var("MC_PAGE").unwrap_or("overview".into());
+    let mut page = var("MC_PAGE").unwrap_or("overview".into());
+    if page == "update" {
+        s.app.updater.set(update::State::Available(update::Release::sample("9.9.9")));
+        s.app.update_prompt = true;
+        page = "overview".into();
+    }
     s.tray = page == "tray";
     if s.tray {
         s.canvas.size = [tray::SIZE.x, tray::SIZE.y].map(|v| (v * s.canvas.scale) as usize);

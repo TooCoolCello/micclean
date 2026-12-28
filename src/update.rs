@@ -60,6 +60,14 @@ enum Get {
     Browser(String),
 }
 
+#[cfg(test)]
+impl Release {
+    /// One that leads nowhere, to look at the window that offers it.
+    pub fn sample(version: &str) -> Self {
+        Self { version: version.into(), get: Get::Browser(String::new()) }
+    }
+}
+
 impl PartialEq for Release {
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
