@@ -32,12 +32,13 @@ impl App {
 
     /// The state in a few words, what to know about it, and how good it is.
     pub fn headline(&self, m: &Meters) -> (&'static str, String, Severity) {
-        let (live, _, line) = self.live(m);
+        let (live, state, line) = self.live(m);
         let s = &self.stats;
         let heard = s.voiced >= 100;
         let problem = self.problem().map(|p| p.1);
         match live {
             Live::Problem => ("Nobody can hear you", problem.unwrap_or(line), Severity::Critical),
+            Live::Muted if !self.mute_output => ("Nobody can hear you", format!("{state}."), Severity::Warning),
             Live::Muted => ("Nobody can hear you", "Press Unmute below when you want to talk.".into(), Severity::Warning),
             Live::Bypassed => ("Nothing is cleaned right now", line, Severity::Warning),
             _ if heard && s.out_peak < -26.0 => ("You are too quiet", "Turn Loudness up, or run Smart setup.".into(), Severity::Warning),

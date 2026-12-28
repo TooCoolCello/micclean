@@ -37,6 +37,10 @@ mod imp {
     pub const SET_48K: &str = "In Sound settings, set it to 48000 Hz under Properties → Advanced.";
     pub const AUTOSTART: &str = "Start with Windows";
     pub const TRAY: &str = "tray";
+    /// Keys as the keyboard has them.
+    pub const CMD: &str = "Ctrl";
+    pub const MOVE_UP: &str = "Alt+Up";
+    pub const MOVE_DOWN: &str = "Alt+Down";
 
     /// One copy per Windows session: a named mutex in the session's own (Local\) namespace, so
     /// another Windows user (fast user switching, Remote Desktop) runs their own copy. The first
@@ -184,6 +188,9 @@ mod imp {
     pub const SET_48K: &str = "In Audio MIDI Setup, set its Format to 48,000 Hz.";
     pub const AUTOSTART: &str = "Open at login";
     pub const TRAY: &str = "menu bar";
+    pub const CMD: &str = "Cmd";
+    pub const MOVE_UP: &str = "Option+Up";
+    pub const MOVE_DOWN: &str = "Option+Down";
 
     /// One copy per Mac user: a lock on a file in the app folder, held until this copy exits
     /// (the system lets go of it then, crash or not).

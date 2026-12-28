@@ -121,7 +121,7 @@ icons! {
     HELP "\u{E897}" "❓"
     LEARN "\u{E7BE}" "🎓"
     SCOPE "\u{E9D9}" "📈"
-    POWER "\u{E7E8}" "🔌"
+    POWER "\u{E7E8}" "🔘"
     THEME "\u{E706}" "☀"
     ACCENT "\u{E790}" "🎨"
     UPDATE "\u{E895}" "🔄"
@@ -426,6 +426,7 @@ fn style(s: &mut egui::Style, dark: bool) {
     ]
     .into();
     s.animation_time = anim_time(0.1);
+    s.interaction.selectable_labels = false;
     s.spacing.item_spacing = Vec2::new(8.0, 6.0);
     s.spacing.button_padding = Vec2::new(12.0, 5.0);
     s.spacing.interact_size.y = 32.0;
@@ -464,7 +465,7 @@ fn style(s: &mut egui::Style, dark: bool) {
     v.text_edit_bg_color = Some(p.control);
     v.faint_bg_color = p.card2;
     v.selection.bg_fill = p.accent.gamma_multiply(0.4);
-    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.selection.stroke = Stroke::new(1.0, p.text); // egui draws the picked text with it
     v.text_cursor.stroke = Stroke::new(1.5, p.text);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warn;
@@ -503,9 +504,24 @@ pub fn title_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("title".into()))
 }
 
-/// Draws a 2 px high-contrast keyboard focus ring around the control when it has keyboard focus.
+/// Draws a 2 px high-contrast ring around the control with the keyboard focus, and brings one the
+/// keyboard just reached into view. One that got it from the mouse has no ring until a key is pressed.
 pub fn focus_ring(ui: &Ui, resp: &Response, radius: f32) {
-    if resp.has_focus() {
+    if !resp.has_focus() {
+        return;
+    }
+    let last = egui::Id::unique("focus ring");
+    let (was, mut mouse) = ui.data(|d| d.get_temp(last)).unwrap_or((egui::Id::NULL, false));
+    if resp.is_pointer_button_down_on() {
+        mouse = true;
+    } else if was != resp.id || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+        mouse = false;
+    }
+    if was != resp.id && !mouse {
+        ui.scroll_to_rect(resp.rect.expand(8.0), None);
+    }
+    ui.data_mut(|d| d.insert_temp(last, (resp.id, mouse)));
+    if !mouse {
         let stroke = Stroke::new(2.0, pal(ui).text);
         ui.painter().rect_stroke(resp.rect.expand(1.0), radius + 1.0, stroke, StrokeKind::Outside);
     }
@@ -549,7 +565,9 @@ pub fn draw_logo(ui: &mut Ui, size: f32) -> Response {
     let p = pal(ui);
     let painter = ui.painter();
     let s = size / 32.0;
-    let pt = |x: f32, y: f32| Pos2::new(rect.left() + x * s, rect.top() + y * s);
+    // Small, the sign takes more of the square, or it blurs away.
+    let big = if size < 20.0 { 1.25 } else { 1.0 };
+    let pt = |x: f32, y: f32| rect.center() + Vec2::new(x - 16.0, y - 17.0) * s * big;
     painter.rect_filled(rect, 8.0 * s, p.accent);
     painter.rect_filled(Rect::from_min_max(pt(9.5, 15.0), pt(22.5, 19.0)), 0.0, p.on_accent);
     let st = Stroke::new((1.7 * s).max(1.0), p.on_accent);
@@ -643,13 +661,9 @@ fn switch_in(ui: &Ui, rect: Rect, mut resp: Response, on: &mut bool, name: &str,
     let (fill, knob) = match (*on, quiet) {
         (true, true) => (p.accent.gamma_multiply(0.26), p.accent),
         (true, false) => (p.accent.gamma_multiply(if resp.hovered() { 0.9 } else { 1.0 }), p.on_accent),
-        (false, _) => (if resp.hovered() { p.subtle } else { Color32::TRANSPARENT }, if quiet { p.text4 } else { p.text2 }),
+        (false, _) => (if resp.hovered() { p.subtle } else { Color32::TRANSPARENT }, p.text2),
     };
-    let edge = match *on {
-        true => Color32::TRANSPARENT,
-        false if quiet => p.text4,
-        false => p.strong,
-    };
+    let edge = if *on { Color32::TRANSPARENT } else { p.strong };
     painter.rect(rect, r, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
     let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
     let grow = if resp.is_pointer_button_down_on() || resp.hovered() { 1.0 } else { 0.0 };
@@ -702,7 +716,7 @@ pub fn choice_with<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T,
     let (want, room) = (widths.iter().sum::<f32>(), ui.available_width());
     // Too wide: every one gives up the same share. Fill: every one gets the same width.
     let total = if fill { room } else { want.min(room) };
-    let (all, _) = ui.allocate_exact_size(Vec2::new(total, 32.0), Sense::hover());
+    let (all, group) = ui.allocate_exact_size(Vec2::new(total, 32.0), Sense::hover());
     ui.painter().rect(all, 4.0, p.control_pressed, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
     let mut changed = false;
     let mut x = all.left();
@@ -710,7 +724,7 @@ pub fn choice_with<T: Copy + PartialEq>(ui: &mut Ui, val: &mut T, choices: &[(T,
         let w = if fill { total / choices.len() as f32 } else { widths[i] * total / want };
         let rect = Rect::from_min_size(Pos2::new(x, all.top()), Vec2::new(w, 32.0));
         x += w;
-        let mut resp = ui.interact(rect, ui.scope_id().with(("choice", all.min.x as i32, all.min.y as i32, i)), Sense::click());
+        let mut resp = ui.interact(rect, group.id.with(i), Sense::click());
         if resp.clicked() && *val != v {
             *val = v;
             changed = true;
@@ -762,11 +776,12 @@ pub struct Btn<'a> {
     icon_only: bool,
     tip: &'a str,
     min_width: f32,
+    left: bool,
 }
 
 impl<'a> Btn<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0 }
+        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0, left: false }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = icon;
@@ -810,6 +825,11 @@ impl<'a> Btn<'a> {
         self.min_width = w;
         self
     }
+    /// Its icon and text start at the left, so they stay put when the text changes.
+    pub fn left(mut self) -> Self {
+        self.left = true;
+        self
+    }
 
     pub fn show(self, ui: &mut Ui) -> Response {
         let p = pal(ui);
@@ -848,7 +868,7 @@ impl<'a> Btn<'a> {
                     painter.rect_filled(rect, 4.0, fill);
                 }
             }
-            let mut x = rect.center().x - content / 2.0;
+            let mut x = if self.left { rect.left() + 12.0 } else { rect.center().x - content / 2.0 };
             let y = rect.center().y;
             if icon_w > 0.0 {
                 painter.text(Pos2::new(x + 8.0, y), Align2::CENTER_CENTER, self.icon, icon_font(16.0), text);
@@ -870,7 +890,8 @@ impl<'a> Btn<'a> {
         }
         spot(ui, self.text, rect);
         let name = if self.icon_only { self.text } else { "" };
-        if name.is_empty() && self.tip.is_empty() {
+        // Not while it is pressed or held: it would hide what the press does.
+        if name.is_empty() && self.tip.is_empty() || ui.input(|i| i.pointer.any_down()) {
             return resp;
         }
         let says = |ui: &mut Ui| {
@@ -907,15 +928,29 @@ pub fn icon_button(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Respon
 
 /// A button that works while it is held down. True while it is.
 pub fn hold_button(ui: &mut Ui, btn: Btn, tip: &str) -> bool {
-    // Its look follows the press of this very frame, so it is known a frame ago.
-    let id = ui.next_auto_id().with("held");
-    let was = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    // It is drawn before this frame's press is known.
+    let was = was_held(ui, ui.next_auto_id());
     let name = btn.text;
     let resp = btn.on(was).tip(tip).show(ui);
     spot(ui, name, resp.rect);
-    let held = resp.is_pointer_button_down_on() || resp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space));
-    ui.data_mut(|d| d.insert_temp(id, held));
+    held(ui, &resp)
+}
+
+/// Whether something that works while it is held is held: from the press until the button comes up,
+/// wherever the pointer went meanwhile (egui lets go of a click after a moment), or by Space.
+pub fn held(ui: &Ui, resp: &Response) -> bool {
+    let (down, space) = ui.input(|i| (i.pointer.primary_down(), i.key_down(egui::Key::Space)));
+    let pressed = down && (resp.is_pointer_button_down_on() || was_held(ui, resp.id));
+    let held = resp.sense.senses_click() && (pressed || space && resp.has_focus());
+    if held {
+        let now = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(resp.id.with("held"), now));
+    }
     held
+}
+
+fn was_held(ui: &Ui, id: egui::Id) -> bool {
+    ui.data(|d| d.get_temp::<u64>(id.with("held"))).is_some_and(|at| at + 1 >= ui.ctx().cumulative_pass_nr())
 }
 
 /// The title bar's minimise (0), maximise (1) and close (2): 46 wide, as tall as the bar.
@@ -1008,6 +1043,11 @@ impl<'a> Slider<'a> {
         self
     }
 
+    /// The value as it reads next to the slider.
+    pub fn text(&self) -> String {
+        self.format(*self.value)
+    }
+
     fn format(&self, v: f32) -> String {
         if v >= self.max && let Some(top) = self.top {
             return top.into();
@@ -1021,12 +1061,11 @@ impl<'a> Slider<'a> {
         let d = self.decimals;
         let abs = v.abs();
         let num = format!("{abs:.d$}");
-        let sign = if v < -0.0005 {
-            "−"
-        } else if self.bipolar && v > 0.0005 {
-            "+"
-        } else {
-            ""
+        let sign = match v {
+            _ if num.bytes().all(|c| b"0.".contains(&c)) => "",
+            ..0.0 => "−",
+            _ if self.bipolar => "+",
+            _ => "",
         };
         match self.unit {
             "" => format!("{sign}{num}"),
@@ -1070,46 +1109,58 @@ impl<'a> Slider<'a> {
         *self.value = next;
     }
 
-    /// What someone typed, in this slider's unit: "-12", "1.2k", "35%", "4:1".
+    /// What someone typed, in this slider's unit: "-12", "1.2k", "1,250", "35%", "4:1", "0.2 s".
     fn parse(&self, text: &str) -> Option<f32> {
-        let t = text.trim().to_lowercase().replace('−', "-").replace(',', ".");
+        let t = text.trim().to_lowercase().replace('−', "-");
         let t = t.trim_start_matches('q').trim_start();
         if t.starts_with('∞') || t.starts_with("inf") {
             return Some(self.max);
         }
-        let end = t.find(|c: char| !(c.is_ascii_digit() || "+-.".contains(c))).unwrap_or(t.len());
-        let v: f32 = t[..end].parse().ok()?;
-        let k = if t[end..].trim_start().starts_with('k') { 1000.0 } else { 1.0 };
+        let end = t.find(|c: char| !(c.is_ascii_digit() || "+-.,e".contains(c))).unwrap_or(t.len());
+        let (num, unit) = (&t[..end], t[end..].trim_start());
+        // "1,250" is over a thousand where the slider goes that far, any other comma a decimal point.
+        let thousands = self.max >= 1000.0
+            && !unit.starts_with('k')
+            && num.split_once(',').is_some_and(|(whole, rest)| !["", "0"].contains(&whole) && rest.len() == 3 && !rest.contains('.'));
+        let v: f32 = num.replace(',', if thousands { "" } else { "." }).parse().ok()?;
+        let k = if unit.starts_with('k') || self.unit == "ms" && unit.starts_with('s') { 1000.0 } else { 1.0 };
         let v = if self.percent { v / 100.0 } else { v * k };
         v.is_finite().then(|| v.clamp(self.min, self.max))
     }
 
-    /// The value's text; a click turns it into a text box. True if a typed value came in.
-    fn value_text(&mut self, ui: &mut Ui, id: egui::Id, rect: Rect, align: Align2, color: Color32) -> bool {
+    /// The value's text; a click turns it into a text box. True if a typed value came in: it counts
+    /// while it is typed, so leaving the page keeps it.
+    fn value_text(&mut self, ui: &mut Ui, id: egui::Id, rect: Rect, align: Align2, size: f32, color: Color32) -> bool {
         let id = id.with("typing");
-        let typing = |ui: &Ui| ui.data(|d| d.get_temp::<String>(id));
-        let Some(mut text) = typing(ui) else {
-            let shown = self.format(*self.value);
-            let galley = one_line(ui, shown.clone(), FontId::proportional(14.0), color, rect.width());
+        let pass = ui.ctx().cumulative_pass_nr();
+        // What is in the box, the value from before and when the box was painted: not a pass ago,
+        // then its page was left with it open.
+        let typing = ui.data(|d| d.get_temp::<(String, f32, u64)>(id)).filter(|t| t.2 + 1 >= pass);
+        let Some((mut text, old, _)) = typing else {
+            let galley = one_line(ui, self.text(), FontId::proportional(size), Color32::PLACEHOLDER, rect.width());
             let at = align.align_size_within_rect(galley.size(), rect);
             let resp = ui.interact(at.expand2(Vec2::new(6.0, 1.0)).intersect(rect.expand(6.0)), id, Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("Type {}", self.label)));
             if resp.hovered() {
                 ui.painter().rect_filled(resp.rect, 4.0, pal(ui).subtle);
             }
-            ui.painter().galley(at.min, galley, color);
+            ui.painter().galley(at.min, galley, if resp.hovered() { pal(ui).text } else { color });
             focus_ring(ui, &resp, 4.0);
             if resp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to type a value").clicked() {
-                ui.data_mut(|d| d.insert_temp(id, shown.replace('−', "-")));
+                ui.data_mut(|d| d.insert_temp(id, (self.text(), *self.value, pass)));
             }
             return false;
         };
         let left = if align == Align2::RIGHT_CENTER { rect.right() - 84.0 } else { rect.left() };
         let box_rect = rect.with_min_x(left).expand2(Vec2::new(0.0, 2.0));
+        let p = pal(ui);
+        ui.painter().rect(box_rect, 4.0, p.graph, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
+        ui.painter().hline(box_rect.x_range().shrink(2.0), box_rect.bottom() - 1.0, Stroke::new(2.0, p.accent));
         let edit = egui::TextEdit::singleline(&mut text)
             .id(id.with("box"))
             .align(align)
-            .margin(Margin::symmetric(6, 2))
+            .font(FontId::proportional(size))
+            .frame(egui::Frame::new().inner_margin(Margin::symmetric(6, 2)))
             .desired_width(box_rect.width() - 12.0);
         // In a place of its own, or what follows moves. egui makes a field as tall as a button.
         let mut place = ui.new_child(egui::UiBuilder::new().max_rect(box_rect));
@@ -1122,19 +1173,20 @@ impl<'a> Slider<'a> {
             state.cursor.set_char_range(Some(all));
             state.store(ui.ctx(), r.id);
         }
-        if !r.lost_focus() {
-            ui.data_mut(|d| d.insert_temp(id, text));
-            return false;
-        }
-        ui.data_mut(|d| d.remove::<String>(id));
+        let before = *self.value;
         // Left as it was it stays exact: the text is rounded.
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || text == self.format(*self.value).replace('−', "-") {
-            return false;
+        if r.changed() && let Some(v) = self.parse(&text) {
+            *self.value = v;
         }
-        let Some(v) = self.parse(&text) else { return false };
-        let changed = v != *self.value;
-        *self.value = v;
-        changed
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                *self.value = old;
+            }
+            ui.data_mut(|d| d.remove::<(String, f32, u64)>(id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, (text, old, pass)));
+        }
+        *self.value != before
     }
 
     /// Pointer, wheel and keys on the slider's track. True if the value changed.
@@ -1142,7 +1194,11 @@ impl<'a> Slider<'a> {
         let before = *self.value;
         let rect = resp.rect;
         let grab = resp.id.with("grab");
-        if resp.is_pointer_button_down_on() && let Some(pos) = resp.interact_pointer_pos() {
+        if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) && let Some(pos) = resp.interact_pointer_pos() {
+            // The arrow keys go on from where the mouse left it.
+            if !resp.has_focus() {
+                resp.request_focus();
+            }
             let at = match vertical {
                 true => (rect.bottom() - 10.0 - pos.y) / (rect.height() - 20.0).max(1.0),
                 false => (pos.x - rect.left() - 10.0) / (rect.width() - 20.0).max(1.0),
@@ -1220,17 +1276,22 @@ impl<'a> Slider<'a> {
         let zero = if self.bipolar { self.to_norm(0.0) } else { 0.0 };
         let thumb = place(t);
         let painter = ui.painter();
-        let bar = |a: Pos2, b: Pos2, color: Color32| {
-            painter.rect_filled(Rect::from_two_pos(a, b).expand(2.0), 2.0, color);
-        };
         // Two pieces beside the thumb, not one under it: the colours are see-through.
         let gap = if vertical { Vec2::new(0.0, -10.0) } else { Vec2::new(10.0, 0.0) };
+        // From a up to b; with the thumb at an end there is no room for that piece.
+        let bar = |a: Pos2, b: Pos2, color: Color32| {
+            if (b - a).dot(gap) > 0.0 {
+                painter.rect_filled(Rect::from_two_pos(a, b).expand(2.0), 2.0, color);
+            }
+        };
         let ends = if vertical { (Pos2::new(rect.center().x, rect.bottom() - 2.0), Pos2::new(rect.center().x, rect.top() + 2.0)) } else { (Pos2::new(rect.left() + 2.0, rect.center().y), Pos2::new(rect.right() - 2.0, rect.center().y)) };
         bar(ends.0, thumb - gap, off);
         bar(thumb + gap, ends.1, off);
         let from = if self.bipolar { place(zero) } else { ends.0 };
-        if (t - zero).abs() > 1e-4 {
-            bar(from, if t > zero { thumb - gap } else { thumb + gap }, on);
+        if t > zero {
+            bar(from, thumb - gap, on);
+        } else {
+            bar(thumb + gap, from, on);
         }
         let down = resp.is_pointer_button_down_on();
         let ring = Stroke::new(1.0, if ui.visuals().dark_mode { Color32::from_black_alpha(46) } else { p.control_edge });
@@ -1257,7 +1318,7 @@ impl<'a> Slider<'a> {
         let value_w = if width < 150.0 { 58.0 } else { 76.0 };
         let name = line.with_max_x(line.right() - value_w);
         line_at(ui, name, Align2::LEFT_CENTER, self.label, FontId::proportional(14.0), text);
-        changed |= self.value_text(ui, id, line.with_min_x(line.right() - value_w), Align2::RIGHT_CENTER, text);
+        changed |= self.value_text(ui, id, line.with_min_x(line.right() - value_w), Align2::RIGHT_CENTER, 14.0, text);
 
         self.announce(ui, &resp);
         let hot = ui.is_enabled() && (resp.is_pointer_button_down_on() || ui.rect_contains_pointer(block) && !ui.input(|i| i.pointer.any_down()));
@@ -1278,9 +1339,9 @@ impl<'a> Slider<'a> {
         let track = Rect::from_center_size(block.center(), Vec2::new(20.0, 112.0));
         let mut resp = ui.interact(track, id, Self::sense(ui));
         let mut changed = self.moved(ui, &resp, true);
-        let text = if ui.is_enabled() { p.text } else { p.text4 };
-        line_at(ui, block.with_max_y(track.top()), Align2::CENTER_CENTER, self.label, FontId::proportional(12.0), p.text2);
-        changed |= self.value_text(ui, id, block.with_min_y(track.bottom()), Align2::CENTER_CENTER, text);
+        let text = if ui.is_enabled() { p.text2 } else { p.text4 };
+        line_at(ui, block.with_max_y(track.top()), Align2::CENTER_CENTER, self.label, FontId::proportional(12.0), text);
+        changed |= self.value_text(ui, id, block.with_min_y(track.bottom()), Align2::CENTER_CENTER, 12.0, text);
         self.announce(ui, &resp);
         let hot = ui.is_enabled() && (resp.is_pointer_button_down_on() || resp.hovered());
         self.paint_track(ui, &resp, true, hot);
@@ -1338,7 +1399,7 @@ impl<'a> Slider<'a> {
         }
         let field = Rect::from_min_max(rect.min + Vec2::new(10.0, 6.0), Pos2::new(steps.left() - 2.0, rect.bottom() - 6.0));
         let text = if ui.is_enabled() { p.text } else { p.text4 };
-        self.value_text(ui, id, field, Align2::LEFT_CENTER, text);
+        self.value_text(ui, id, field, Align2::LEFT_CENTER, 14.0, text);
         self.announce(ui, &resp);
         spot(ui, self.label, rect);
         if *self.value != before {
@@ -1348,7 +1409,7 @@ impl<'a> Slider<'a> {
     }
 
     fn announce(&self, ui: &Ui, resp: &Response) {
-        let (value, text) = (*self.value as f64, self.format(*self.value));
+        let (value, text) = (*self.value as f64, self.text());
         resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), value, format!("{}, {text}", self.label)));
     }
 }
@@ -1593,7 +1654,13 @@ pub fn context_menu<R>(anchor: &Response, add: impl FnOnce(&mut Ui) -> R) -> Opt
 
 /// A flyout under a button, with controls: it stays open until a click outside or Escape.
 pub fn flyout<R>(anchor: &Response, width: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let popup = popup(anchor).width(width).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    flyout_at(anchor, egui::RectAlign::BOTTOM_START, width, add)
+}
+
+/// The same on another side of the button, when there is room.
+pub fn flyout_at<R>(anchor: &Response, side: egui::RectAlign, width: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    // Not a menu's stretched layout: a button would take clicks beside it.
+    let popup = popup(anchor).align(side).width(width).layout(Layout::top_down(Align::Min)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1624,12 +1691,18 @@ pub fn pick_item(ui: &mut Ui, picked: bool, text: &str) -> Response {
 
 /// Both in one: what the other two are made of.
 pub fn item(ui: &mut Ui, enabled: bool, picked: bool, icon: &str, text: &str, note: &str) -> Response {
+    item_with(ui, enabled, picked, icon, text, note, 0.0)
+}
+
+/// The same with this much room free at the right, for buttons on the line.
+pub fn item_with(ui: &mut Ui, enabled: bool, picked: bool, icon: &str, text: &str, note: &str, room: f32) -> Response {
     let p = pal(ui);
     let enabled = enabled && ui.is_enabled();
     let color = if enabled { p.text } else { p.text4 };
     let text_x = if icon.is_empty() { 12.0 } else { 40.0 };
-    let note_g = ui.painter().layout_no_wrap(note.into(), FontId::proportional(12.0), p.text2);
-    let note_w = if note.is_empty() { 0.0 } else { note_g.size().x + 24.0 };
+    let note_color = if enabled { p.text2 } else { p.text4 };
+    let note_g = ui.painter().layout_no_wrap(note.into(), FontId::proportional(12.0), note_color);
+    let note_w = room + if note.is_empty() { 0.0 } else { note_g.size().x + 24.0 };
     let want = text_x + ui.painter().layout_no_wrap(text.into(), FontId::proportional(14.0), color).size().x + note_w + 16.0;
     let width = if ui.is_sizing_pass() { want.max(168.0) } else { ui.available_width() };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -1646,9 +1719,11 @@ pub fn item(ui: &mut Ui, enabled: bool, picked: bool, icon: &str, text: &str, no
         painter.text(rect.left_center() + Vec2::new(20.0, 0.0), Align2::CENTER_CENTER, icon, icon_font(16.0), color);
     }
     let line = Rect::from_min_max(rect.min + Vec2::new(text_x, 0.0), rect.max - Vec2::new(note_w + 12.0, 0.0));
-    line_at(ui, line, Align2::LEFT_CENTER, text, FontId::proportional(14.0), color);
-    painter.galley(Pos2::new(rect.right() - 12.0 - note_g.size().x, rect.center().y - note_g.size().y / 2.0), note_g, p.text2);
-    resp
+    let words = one_line(ui, text, FontId::proportional(14.0), color, line.width());
+    let cut = words.elided;
+    painter.galley(Align2::LEFT_CENTER.anchor_size(line.left_center(), words.size()).min, words, color);
+    painter.galley(Pos2::new(rect.right() - 12.0 - note_g.size().x, rect.center().y - note_g.size().y / 2.0), note_g, note_color);
+    if cut { resp.on_hover_text(text) } else { resp }
 }
 
 /// The 3x16 accent bar at the left of a picked row.
@@ -1682,9 +1757,11 @@ pub fn combo_after(ui: &mut Ui, name: &str, picked: &str, width: f32, room: f32,
     ui.painter().text(rect.right_center() - Vec2::new(17.0, 0.0), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(12.0), p.text2);
     focus_ring(ui, &resp, 4.0);
     spot(ui, name, rect);
-    popup(&resp).width(width).show(|ui| {
+    // As wide as the box: 4 on each side are the frame's.
+    popup(&resp).width(width - 8.0).show(|ui| {
+        ui.set_min_width(width - 8.0);
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, add);
+        egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, add);
     });
     resp
 }
@@ -1711,6 +1788,14 @@ pub fn text_box(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Respo
 /// A dialog over the smoked window: title, body, then one button per name side by side, the first
 /// in accent. The number of the button pressed; Escape or a click outside is the last one.
 pub fn dialog(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body: impl FnOnce(&mut Ui)) -> Option<usize> {
+    dialog_when(ctx, id, title, buttons, |ui| {
+        body(ui);
+        true
+    })
+}
+
+/// The same with a first button that only works when the body says so.
+pub fn dialog_when(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body: impl FnOnce(&mut Ui) -> bool) -> Option<usize> {
     let p = pal_ctx(ctx);
     let width = 440.0_f32.min(ctx.content_rect().width() - 32.0);
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(0).corner_radius(8);
@@ -1718,13 +1803,13 @@ pub fn dialog(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body
     let shown = modal.show(ctx, |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::Frame::new().inner_margin(24).show(ui, |ui| {
+        let ready = egui::Frame::new().inner_margin(24).show(ui, |ui| {
             ui.set_width(width - 48.0);
             ui.label(RichText::new(title).font(semibold(20.0)));
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 6.0;
-            body(ui);
-        });
+            body(ui)
+        }).inner;
         let foot = egui::Frame::new().fill(p.mica).inner_margin(24).corner_radius(CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 });
         foot.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1732,7 +1817,7 @@ pub fn dialog(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body
             ui.horizontal(|ui| {
                 let mut pressed = None;
                 for (i, text) in buttons.iter().enumerate() {
-                    let btn = Btn::new(text).min_width(each);
+                    let btn = Btn::new(text).min_width(each).enabled(i > 0 || ready);
                     if if i == 0 && buttons.len() > 1 { btn.accent() } else { btn }.show(ui).clicked() {
                         pressed = Some(i);
                     }
@@ -1839,7 +1924,7 @@ pub fn meter(ui: &Ui, rect: Rect, db: f32, zone: Option<(f32, f32)>) {
     if let Some((lo, hi)) = zone {
         painter.rect_filled(Rect::from_x_y_ranges(x(lo)..=x(hi), rect.y_range()), 0.0, p.text4);
     }
-    if db > -60.0 {
+    if db > -59.5 {
         let color = if db > -1.0 { p.danger } else if zone.is_some_and(|z| db > z.1) { p.warn } else { p.accent };
         painter.rect_filled(rect.with_max_x(x(db).max(rect.left() + rect.height())), r, color);
     }
@@ -1984,7 +2069,6 @@ pub fn find_window_by_title(_title: &str) -> Option<isize> {
     None
 }
 
-
 /// Handles borderless window edge/corner resizing on Windows/macOS.
 pub fn handle_window_resize(ctx: &egui::Context) {
     if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
@@ -2039,7 +2123,12 @@ mod tests {
         assert_eq!(read(0.1, 18.0, "Q", "Q 0.7"), Some(0.7));
         assert_eq!(read(-60.0, 0.0, "dB", "99"), Some(0.0));
         assert_eq!(read(-60.0, 0.0, "dB", "loud"), None);
+        assert_eq!(read(20.0, 20000.0, "Hz", "1,250"), Some(1250.0));
+        assert_eq!(read(20.0, 20000.0, "Hz", "1e3"), Some(1000.0));
+        assert_eq!(read(1.0, 500.0, "ms", "0.2 s"), Some(200.0));
         assert_eq!(Slider::new("", &mut v, 0.0, 1.0, 0.05, 0.0, "%").percent().parse("35%"), Some(0.35));
+        v = -0.01;
+        assert_eq!(Slider::new("", &mut v, -20.0, 20.0, 0.5, 0.0, "dB").text(), "0.0 dB", "nothing has no sign");
     }
 
     /// Lays texts out in the installed fonts and gives their sizes.

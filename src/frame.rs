@@ -55,7 +55,7 @@ pub struct Fit {
     pub rail: bool,
     /// Under 1008 wide: the live bar keeps the state, the meters, Mute and "...".
     pub small: bool,
-    /// Under 1200 wide: the live bar's other buttons are icons.
+    /// Under 1320 wide: the live bar's other buttons are icons.
     pub mid: bool,
     /// Under 640 high: lower headers, no captions, tighter gaps.
     pub low: bool,
@@ -68,7 +68,7 @@ impl Fit {
         let small = window.x < 1008.0;
         let rail = small || folded;
         let page = window.x - if rail { RAIL_W } else { LIST_W };
-        Self { rail, small, mid: window.x < 1200.0, low: window.y < 640.0, narrow: page < 800.0 }
+        Self { rail, small, mid: window.x < 1320.0, low: window.y < 640.0, narrow: page < 800.0 }
     }
 
     /// The one the window is drawn with now.
@@ -227,10 +227,14 @@ impl App {
     pub fn live(&self, m: &Meters) -> (Live, &'static str, String) {
         if !self.running() {
             (Live::Problem, "Problem", "Nothing is going out".into())
+        } else if self.saved.devices.output.is_empty() {
+            (Live::Problem, "No output yet", "Pick where your voice goes".into())
         } else if self.mute_output {
             (Live::Muted, "Muted by you", "Nothing is going out".into())
+        } else if let Some(why) = self.held_back() {
+            (Live::Muted, why, "Others hear silence".into())
         } else if self.saved.params.bypass || self.bypass_hold {
-            (Live::Bypassed, "Bypassed", "Your raw mic is going out".into())
+            (Live::Bypassed, "Bypassed", "Going out without cleaning".into())
         } else if self.gate_shut(m) {
             (Live::Quiet, "Muted while you're quiet", "Opens when you talk".into())
         } else {
@@ -240,7 +244,7 @@ impl App {
 
     /// The level going out, nothing while muted.
     pub fn out_db(&self, m: &Meters) -> f32 {
-        if self.mute_output { -60.0 } else { m.out_db.clamp(-60.0, 0.0) }
+        if self.mute_output || self.held_back().is_some() { -60.0 } else { m.out_db.clamp(-60.0, 0.0) }
     }
 
     pub fn gate_shut(&self, m: &Meters) -> bool {
@@ -280,18 +284,29 @@ impl App {
         }
     }
 
+    /// The plugin in a rack slot: its key, and what is saved about it (nothing when it's lost).
+    fn plugin_of(&self, n: Node) -> Option<(u32, Option<&plugins::Entry>)> {
+        let Node::Fx(i) = n else { return None };
+        let Some(dsp::Slot { fx: Fx::Plugin { key }, .. }) = self.saved.params.rack[i] else { return None };
+        Some((key, self.saved.plugins.iter().find(|e| e.key == key)))
+    }
+
     /// What a step does right now, for its row. Empty when it does nothing.
     pub fn reading(&self, n: Node, m: &Meters) -> String {
         let pr = &self.saved.params;
+        let plugin = self.plugin_of(n);
+        if plugin.is_some_and(|(_, e)| e.is_some_and(|e| e.crashed)) {
+            return "Kept off".into();
+        }
         let ends = matches!(n, Node::Input | Node::Output | Node::Limiter);
         if !self.running() || self.is_on(n) == Some(false) || (pr.bypass || self.bypass_hold) && !ends && n != Node::Echo {
             return String::new();
         }
         let cut = |db: f32| format!("{}{:.1} dB", if db < 0.05 { "" } else { "−" }, db.abs());
-        let plus = |db: f32| format!("{db:+.1} dB").replace('-', "−");
+        let plus = |db: f32| if db.abs() < 0.05 { "0.0 dB".into() } else { format!("{db:+.1} dB").replace('-', "−") };
         match n {
-            Node::Input => pages::level_text(m.in_db),
-            Node::Output => pages::level_text(self.out_db(m)),
+            Node::Input => pages::level_text(self.meter_in_smooth),
+            Node::Output => pages::level_text(self.meter_out_smooth),
             Node::Echo => m.echo_erle_db.map_or("Listening".into(), cut),
             Node::Noise => cut(m.denoise_db),
             Node::Gate if m.gate_open => "Open".into(),
@@ -311,7 +326,7 @@ impl App {
                 Some(Fx::Plugin { key }) => match self.plugins.get(key) {
                     Some(Ok(_)) => plus(m.fx[i].change_db),
                     Some(Err(_)) => "Error".into(),
-                    None if self.saved.plugins.iter().any(|e| e.key == key && e.crashed) => "Kept off".into(),
+                    None if plugin.is_some_and(|(_, e)| e.is_none()) => "Missing".into(),
                     None if !plugins::SUPPORTED => "Windows only".into(),
                     None => "Loading".into(),
                 },
@@ -367,8 +382,13 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::Key;
         const KEYS: [Key; 12] = [Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F12, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
-        let typing = ctx.egui_wants_keyboard_input();
-        let free = !egui::Popup::is_any_open(ctx) && !typing;
+        let typing = ctx.text_edit_focused();
+        // Escape already took the focus from the field it was typed in.
+        let was_typing = std::mem::replace(&mut self.typing, typing);
+        if ctx.memory(|mem| mem.top_modal_layer()).is_some() {
+            return; // a dialog waits for its answer
+        }
+        let free = !egui::Popup::is_any_open(ctx) && !typing && !was_typing;
         // Read first: what the keys do asks egui for things itself.
         let (key, find, esc) = ctx.input_mut(|i| {
             let find = i.consume_key(egui::Modifiers::COMMAND, Key::F);
@@ -379,10 +399,12 @@ impl App {
         if find {
             self.find.focus = true;
         }
-        if esc && self.list_over {
-            self.list_over = false;
-        } else if esc && free && self.page.is_tool() {
-            self.leave_tool();
+        if esc && free {
+            if self.list_over {
+                self.list_over = false;
+            } else if self.page.is_tool() {
+                self.leave_tool();
+            }
         }
         let first_fx = self.saved.params.rack.iter().flatten().next().map(|s| Page::Fx(s.id));
         match key {
@@ -407,8 +429,8 @@ impl App {
         let ctx = ui.ctx().clone();
         let bar = ui.max_rect();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        // Everything the bar's controls leave free moves the window.
-        let drag = ui.interact(bar, ui.scope_id().with("drag"), Sense::click_and_drag());
+        // Everything the bar's controls leave free moves the window. Nothing for the Tab key.
+        let drag = ui.interact(bar, ui.scope_id().with("drag"), Sense::CLICK | Sense::DRAG);
         if drag.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
@@ -430,7 +452,7 @@ impl App {
         if !fit.small {
             ui::line_at(ui, slot(bar, 84.0, 200.0), Align2::LEFT_CENTER, APP_NAME, FontId::proportional(12.0), p.text);
         }
-        let picker = if fit.small { slot(bar, 84.0, 200.0) } else { slot(bar, LIST_W + 24.0, 248.0) };
+        let picker = if fit.small { slot(bar, 84.0, 200.0) } else { slot(bar, LIST_W + 24.0, if fit.mid { 248.0 } else { 264.0 }) };
         self.preset_picker(ui, picker, fit.small);
         let buttons = 3.0 * 46.0;
         let room = Rect::from_x_y_ranges(picker.right()..=bar.right() - buttons, picker.y_range());
@@ -461,10 +483,15 @@ impl App {
         painter.text(rect.right_center() - vec2(17.0, 0.0), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, ui::icon_font(12.0), p.text2);
         let text = Rect::from_min_max(rect.min + vec2(37.0, 0.0), rect.max - vec2(32.0, 0.0));
         let changed = state.is_some_and(|(_, changed)| changed);
-        let note_w = if changed && !small { 122.0 } else { 0.0 };
+        let name_w = ui::one_line(ui, name, FontId::proportional(14.0), p.text, f32::INFINITY).size().x;
+        let (note, note_w) = match changed && !small {
+            false => ("", 0.0),
+            true if name_w + 122.0 <= text.width() => ("changed since saved", 122.0),
+            true => ("changed", 62.0),
+        };
         let shown = ui::line_at(ui, text.with_max_x(text.right() - note_w), Align2::LEFT_CENTER, name, FontId::proportional(14.0), p.text);
         if note_w > 0.0 {
-            ui::line_at(ui, text.with_min_x(shown.right() + 12.0), Align2::LEFT_CENTER, "changed since saved", FontId::proportional(12.0), p.text2);
+            ui::line_at(ui, text.with_min_x(shown.right() + 12.0), Align2::LEFT_CENTER, note, FontId::proportional(12.0), p.text2);
         }
         ui::focus_ring(ui, &resp, 4.0);
         ui::spot(ui, "Presets", rect);
@@ -480,7 +507,7 @@ impl App {
         egui::ScrollArea::vertical().max_height(288.0).show(ui, |ui| {
             for (i, pr) in self.saved.presets.iter().enumerate() {
                 ui.push_id(i, |ui| {
-                    let resp = ui::pick_item(ui, state.is_some_and(|(k, _)| k == i), &pr.name);
+                    let resp = ui::item_with(ui, true, state.is_some_and(|(k, _)| k == i), "", &pr.name, "", 66.0);
                     let tools = Rect::from_min_max(Pos2::new(resp.rect.right() - 70.0, resp.rect.top()), resp.rect.max);
                     inside(ui, tools, |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -514,11 +541,10 @@ impl App {
             ui::caption(ui, "A preset is a style. What Smart setup measured for your mic and voice stays as it is.");
         });
         if let Some(i) = pick {
-            let open = self.page.node(&self.saved.params).and_then(|n| if let Node::Fx(i) = n { self.saved.params.rack[i] } else { None });
-            self.saved.params = with_preset(&self.saved.params, &self.saved.presets[i].params);
-            // The rack is another one now: stay with the same kind of effect.
-            if let Some(open) = open {
-                self.page = self.saved.params.first(open.fx.kind()).map_or(Page::Overview, |s| Page::Fx(s.id));
+            let new = with_preset(&self.saved.params, &self.saved.presets[i].params);
+            let old = std::mem::replace(&mut self.saved.params, new);
+            for page in [&mut self.page, &mut self.back] {
+                *page = same_page(*page, &old, &self.saved.params);
             }
             self.saved.last_preset = self.saved.presets[i].name.clone();
             ui.close();
@@ -537,10 +563,10 @@ impl App {
             PresetEdit::Delete(_) => ("Delete this preset?", "Delete"),
         };
         let mut enter = false;
-        let pressed = ui::dialog(ctx, "preset dialog", title, &[ok, "Cancel"], |ui| {
+        let pressed = ui::dialog_when(ctx, "preset dialog", title, &[ok, "Cancel"], |ui| {
             if let PresetEdit::Delete(_) = what {
-                ui.label(format!("{name} is gone for good. Your settings stay as they are now."));
-                return;
+                ui.label(format!("{name} will be gone for good. Your settings stay as they are now."));
+                return true;
             }
             let hint = "Name";
             let resp = ui::text_box(ui, &mut name, hint, ui.available_width());
@@ -549,11 +575,13 @@ impl App {
                 resp.request_focus();
             }
             let taken = self.saved.presets.iter().position(|p| p.name == name.trim());
-            if what == PresetEdit::New && taken.is_some() {
-                ui::caption(ui, "Replaces the preset of the same name");
-            } else if taken.is_some_and(|t| what != PresetEdit::Rename(t)) {
+            let clash = what != PresetEdit::New && taken.is_some_and(|t| what != PresetEdit::Rename(t));
+            if clash {
                 ui::caption(ui, "Another preset has this name");
+            } else if what == PresetEdit::New && taken.is_some() {
+                ui::caption(ui, "Replaces the preset of the same name");
             }
+            !clash && !name.trim().is_empty()
         });
         let open = match if enter { Some(0) } else { pressed } {
             None => true,
@@ -588,8 +616,10 @@ impl App {
     /// Everything your voice goes through, top to bottom, with what each step does right now.
     fn list(&mut self, ui: &mut Ui, m: &Meters, rail: bool) {
         let p = ui::pal(ui);
-        let row_h = if rail && Fit::of(ui).low { 24.0 } else { 34.0 };
         let all = ui.max_rect();
+        // The strip of icons shows every step at once: 10 rows and the effects, lines between them.
+        let rows = 10 + self.saved.params.rack.iter().flatten().count();
+        let row_h = if rail { ((all.height() - 50.0) / rows as f32 - 1.0).floor().clamp(22.0, 34.0) } else { 34.0 };
         let foot_h = 2.0 * (row_h + 1.0) + 9.0;
         let (body, foot) = all.split_top_bottom_at_y(all.bottom() - foot_h);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -615,16 +645,12 @@ impl App {
         ui.scope_builder(UiBuilder::new().max_rect(foot), |ui| {
             ui.painter().hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.divider));
             ui.add_space(5.0);
-            for (page, glyph, tip) in [(Page::Tools, icon::TOOLS, ""), (Page::Settings, icon::SETTINGS, "F10")] {
+            for (page, glyph, note) in [(Page::Tools, icon::TOOLS, ""), (Page::Settings, icon::SETTINGS, "F10")] {
                 let picked = self.page == page || page == Page::Tools && self.page.is_tool();
                 let name = self.page_name(page);
-                let look = Row { glyph, name: &name, reading: "", picked, off: false, moves: false };
-                let resp = look.show(ui, page, row_h, rail).1;
-                if resp.clicked() {
+                let look = Row { glyph, name: &name, note, reading: "", picked, off: false, moves: false };
+                if look.show(ui, page, row_h, rail).1.clicked() {
                     self.goto(page);
-                }
-                if !tip.is_empty() {
-                    resp.on_hover_text(tip);
                 }
             }
         });
@@ -642,18 +668,32 @@ impl App {
         }
         let head = section(ui, "Effects", "3", rail);
         if !rail {
-            inside(ui, Rect::from_center_size(Pos2::new(head.right() - 28.0, head.center().y + 4.0), Vec2::splat(28.0)), |ui| {
+            inside(ui, Rect::from_center_size(Pos2::new(head.right() - 32.0, head.center().y + 4.0), Vec2::splat(28.0)), |ui| {
                 let plus = Btn::new("Add an effect").icon(icon::ADD).subtle().icon_only(true).show(ui);
                 ui::spot(ui, "Add an effect", plus.rect);
-                ui::flyout(&plus, 300.0, |ui| self.add_list(ui));
+                if plus.clicked() {
+                    self.plugin_filter.clear();
+                }
+                // Beside the list, so it doesn't cover it.
+                let mut edge = plus;
+                edge.rect.max.x = head.right();
+                edge.interact_rect = edge.rect;
+                ui::flyout_at(&edge, egui::RectAlign::RIGHT_START, 300.0, |ui| self.add_list(ui));
             });
         }
         let top = ui.cursor().top();
         let mut change = None;
         for &(i, id) in &rack {
             let resp = self.list_row(ui, m, Page::Fx(id), rail, row_h);
-            if resp.dragged() {
+            if resp.dragged_by(egui::PointerButton::Primary) {
                 let y = resp.interact_pointer_pos().map_or(top, |at| at.y);
+                // At the ends of the list it goes on.
+                let clip = ui.clip_rect();
+                let on = if y < clip.top() + 24.0 { 6.0 } else if y > clip.bottom() - 24.0 { -6.0 } else { 0.0 };
+                if on != 0.0 {
+                    ui.scroll_with_delta(vec2(0.0, on));
+                    ui.ctx().request_repaint();
+                }
                 // The gap the pointer is nearest to: 0 is above the first effect.
                 let gap = drop_gap(y - top, row_h + 1.0, rack.len());
                 let line = Rect::from_min_size(Pos2::new(resp.rect.left() + 4.0, top + gap as f32 * (row_h + 1.0) - 1.0), vec2(resp.rect.width() - 8.0, 2.0));
@@ -661,7 +701,7 @@ impl App {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique("drop gap"), gap));
             }
-            if resp.drag_stopped() && let Some(gap) = ui.data(|d| d.get_temp::<usize>(egui::Id::unique("drop gap"))) {
+            if resp.drag_stopped_by(egui::PointerButton::Primary) && let Some(gap) = ui.data(|d| d.get_temp::<usize>(egui::Id::unique("drop gap"))) {
                 change = Some((i, Move::To(if gap > i { gap - 1 } else { gap })));
             }
             if resp.has_focus() {
@@ -674,10 +714,16 @@ impl App {
                     change = Some((i, Move::Remove));
                 }
             }
-            change = ui::context_menu(&resp, |ui| move_items(ui, i, rack.len())).flatten().map(|by| (i, by)).or(change);
+            change = ui::context_menu(&resp, |ui| move_items(ui, i, rack.len(), true)).flatten().map(|by| (i, by)).or(change);
         }
         if let Some((i, by)) = change {
+            let id_of = |app: &Self, i: usize| app.saved.params.rack[i].map(|s| ui.scope_id().with(Page::Fx(s.id)));
+            let focused = id_of(self, i).is_some_and(|id| ui.memory(|mem| mem.has_focus(id)));
             self.change_rack(i, by);
+            // The keys go on from the row that took its place.
+            if focused && let Move::Remove = by && let Some(id) = id_of(self, i).or_else(|| id_of(self, i.checked_sub(1)?)) {
+                ui.memory_mut(|mem| mem.request_focus(id));
+            }
         }
         section(ui, "Output", "4 and 5", rail);
         self.list_row(ui, m, Page::Limiter, rail, row_h);
@@ -691,8 +737,19 @@ impl App {
         let name = self.page_name(page);
         let reading = node.map(|n| self.reading(n, m)).unwrap_or_default();
         let on = node.and_then(|n| self.is_on(n));
-        let look = Row { glyph, name: &name, reading: &reading, picked: self.page == page, off: on == Some(false), moves: matches!(page, Page::Fx(_)) };
+        let picked = self.page == page;
+        let note = match page {
+            Page::Mic => &self.saved.devices.input,
+            Page::Output => &self.saved.devices.output,
+            _ => "",
+        };
+        let look = Row { glyph, name: &name, note, reading: &reading, picked, off: on == Some(false), moves: matches!(page, Page::Fx(_)) };
         let (rect, resp) = look.show(ui, page, row_h, rail);
+        let shown = ui.scope_id().with("shown");
+        if picked && ui.data(|d| d.get_temp(shown)) != Some(page) {
+            ui.data_mut(|d| d.insert_temp(shown, page));
+            resp.scroll_to_me(None);
+        }
         if !rail {
             let end = Rect::from_center_size(Pos2::new(rect.right() - 28.0, rect.center().y), vec2(40.0, 24.0));
             match (node, on) {
@@ -707,7 +764,7 @@ impl App {
                     ui.interact(end, ui.scope_id().with("lock"), Sense::hover()).on_hover_text("Always on, so loud peaks never clip");
                 }
                 (Some(n @ (Node::Input | Node::Output)), _) => {
-                    let db = if n == Node::Input { m.in_db } else { self.meter_out_smooth };
+                    let db = if n == Node::Input { self.meter_in_smooth } else { self.meter_out_smooth };
                     ui::meter(ui, Rect::from_center_size(end.center(), vec2(32.0, 4.0)), db, None);
                 }
                 _ => {}
@@ -716,12 +773,7 @@ impl App {
         if resp.clicked() {
             self.goto(page);
         }
-        let device = match page {
-            Page::Mic => &self.saved.devices.input,
-            Page::Output => &self.saved.devices.output,
-            _ => return resp,
-        };
-        if device.is_empty() { resp } else { resp.on_hover_text(device) }
+        resp
     }
 
     /// Moves or removes a rack effect. A removed page's neighbour takes its place.
@@ -752,7 +804,12 @@ impl App {
             ui::caption(ui, if full { "The list is full: it takes 8 effects. Remove one first." } else { "Goes in at the end. Drag it to where you want it." });
         });
         for kind in FxKind::ALL {
-            let note = if pr.first(kind).is_some() { "Adds a second" } else { "" };
+            let note = match pr.rack.iter().flatten().filter(|s| s.fx.kind() == kind).count() {
+                _ if full => "",
+                0 => "",
+                1 => "Adds a second",
+                _ => "Adds another",
+            };
             if ui::menu_item(ui, !full, kind_icon(kind), kind.title(), note).clicked() {
                 added = Some(kind.new());
             }
@@ -770,10 +827,14 @@ impl App {
                     ui::text_box(ui, &mut self.plugin_filter, "Find a plugin", 276.0);
                 });
                 ui.add_space(4.0);
-                let q = self.plugin_filter.to_lowercase();
-                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                let q = self.plugin_filter.trim().to_lowercase();
+                let few = self.saved.plugin_list.len() < 5;
+                // As high while you type, however few are left.
+                egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, few]).show(ui, |ui| {
+                    let mut none = true;
                     for (i, x) in self.saved.plugin_list.iter().enumerate() {
-                        if q.is_empty() || x.name.to_lowercase().contains(&q) || x.vendor.to_lowercase().contains(&q) {
+                        if x.name.to_lowercase().contains(&q) || x.vendor.to_lowercase().contains(&q) {
+                            none = false;
                             let resp = ui.push_id(i, |ui| ui::menu_item(ui, !full, icon::PLUGIN, &x.name, x.format.name())).inner;
                             if resp.clicked() {
                                 plugin = Some(i);
@@ -782,6 +843,9 @@ impl App {
                                 resp.on_hover_text(&x.vendor);
                             }
                         }
+                    }
+                    if none {
+                        egui::Frame::new().inner_margin(12).show(ui, |ui| ui::caption(ui, "No plugin has that name."));
                     }
                 });
             }
@@ -810,14 +874,16 @@ impl App {
         let bar = ui.max_rect();
         ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.divider));
         let disc = Pos2::new(bar.left() + if fit.small { 24.0 } else { 32.0 }, bar.center().y);
-        let block = if fit.small { 224.0 } else if fit.mid { 268.0 } else { 308.0 };
+        let block = if fit.small { 224.0 } else if fit.mid { 248.0 } else { 308.0 };
         self.live_state(ui, m, disc, block - 32.0);
-        let meter_w = if fit.mid { 120.0 } else { 160.0 };
+        let meter_w = if fit.small { 120.0 } else if fit.mid { 100.0 } else { 160.0 };
         let x = if fit.small { bar.left() + 260.0 } else { bar.left() + 44.0 + block };
-        self.in_and_out(ui, m, Pos2::new(x, bar.center().y), meter_w);
+        self.in_and_out(ui, Pos2::new(x, bar.center().y), meter_w);
 
         self.bypass_hold = false;
         let room = Rect::from_min_max(Pos2::new(x + 32.0 + meter_w + 60.0, bar.top()), bar.max - vec2(if fit.small { 16.0 } else { 24.0 }, 0.0));
+        // The buttons say what they are when there is room for it.
+        let fit = Fit { mid: room.width() < 680.0, ..fit };
         ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if fit.small {
@@ -825,23 +891,23 @@ impl App {
                 ui::flyout(&more, 280.0, |ui| {
                     egui::Frame::new().inner_margin(12).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        self.hear_button(ui, false);
-                        self.bypass_button(ui, false);
+                        self.hear_button(ui, fit);
+                        self.bypass_button(ui, fit);
                         self.loudness().show(ui);
                     });
                 });
             } else {
-                let gain = self.saved.params.output_gain_db;
-                ui::reading(ui, 60.0, format!("{:+.1} dB", gain).replace('-', "−").replace("+0.0", "0.0"));
+                let text = self.loudness().text();
+                ui::reading(ui, 60.0, text);
                 ui.allocate_ui_with_layout(vec2(110.0, 32.0), Layout::left_to_right(Align::Center), |ui| self.loudness().bare(ui));
                 ui.add_space(4.0);
                 ui.label("Loudness");
                 ui.add_space(16.0);
-                self.bypass_button(ui, fit.mid);
-                self.hear_button(ui, fit.mid);
+                self.bypass_button(ui, fit);
+                self.hear_button(ui, fit);
             }
             let (text, glyph) = if self.mute_output { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
-            let btn = Btn::new(text).icon(glyph).min_width(104.0);
+            let btn = Btn::new(text).icon(glyph).min_width(104.0).left();
             if if self.mute_output { btn.accent() } else { btn }.show(ui).clicked() {
                 self.mute_output = !self.mute_output;
             }
@@ -861,29 +927,28 @@ impl App {
     }
 
     /// The two levels, one line over the other around `left`'s height: 92 wider than the meters.
-    pub fn in_and_out(&self, ui: &Ui, m: &Meters, left: Pos2, meter_w: f32) {
+    pub fn in_and_out(&self, ui: &Ui, left: Pos2, meter_w: f32) {
         let p = ui::pal(ui);
-        for (y, name, db, bar) in [(-10.0, "In", m.in_db, m.in_db), (10.0, "Out", self.out_db(m), self.meter_out_smooth)] {
+        for (y, name, db) in [(-10.0, "In", self.meter_in_smooth), (10.0, "Out", self.meter_out_smooth)] {
             let line = Rect::from_min_size(left + vec2(0.0, y - 9.0), vec2(32.0 + meter_w + 60.0, 18.0));
             ui::line_at(ui, line, Align2::LEFT_CENTER, name, FontId::proportional(12.0), p.text2);
-            ui::meter(ui, Rect::from_center_size(Pos2::new(left.x + 32.0 + meter_w / 2.0, line.center().y), vec2(meter_w, 4.0)), bar, Some(ui::GOOD));
+            ui::meter(ui, Rect::from_center_size(Pos2::new(left.x + 32.0 + meter_w / 2.0, line.center().y), vec2(meter_w, 4.0)), db, Some(ui::GOOD));
             ui::line_at(ui, line, Align2::RIGHT_CENTER, pages::level_text(db), FontId::proportional(12.0), p.text);
         }
     }
 
-    fn hear_button(&mut self, ui: &mut Ui, icon_only: bool) {
+    fn hear_button(&mut self, ui: &mut Ui, fit: Fit) {
         let on = self.saved.devices.monitor.is_some();
-        let resp = Btn::new("Hear myself").icon(icon::HEADPHONE).on(on).icon_only(icon_only).show(ui);
+        let tip = if on { "Stop playing your cleaned voice to you" } else { "Play your cleaned voice to you" };
+        let resp = live_button("Hear myself", icon::HEADPHONE, fit).on(on).tip(tip).show(ui);
         ui::spot(ui, "Hear myself", resp.rect);
         if resp.clicked() {
             self.saved.devices.monitor = if on { None } else { listen_device(&self.outputs) };
         }
-        resp.on_hover_text(if on { "Stop playing your cleaned voice to you" } else { "Play your cleaned voice to you" });
     }
 
-    fn bypass_button(&mut self, ui: &mut Ui, icon_only: bool) {
-        let btn = Btn::new("Hold to bypass").icon(icon::COMPARE).icon_only(icon_only);
-        self.bypass_hold |= ui::hold_button(ui, btn, "Hold to send your raw mic");
+    fn bypass_button(&mut self, ui: &mut Ui, fit: Fit) {
+        self.bypass_hold |= ui::hold_button(ui, live_button("Hold to bypass", icon::COMPARE, fit), "Hold to send your mic without cleaning");
     }
 
     pub fn loudness(&mut self) -> ui::Slider<'_> {
@@ -894,7 +959,8 @@ impl App {
     fn info_bars(&mut self, ui: &mut Ui) {
         self.scan_bar(ui);
         let Some((id, title, desc, fix)) = self.problem() else { return };
-        if self.page == Page::Setup && matches!(fix, Some(Fix::Setup)) {
+        // Not on the page that says it itself.
+        if self.page == Page::Setup && matches!(fix, Some(Fix::Setup)) || self.page == Page::Scope && id == "bypass" {
             return;
         }
         let severity = match id {
@@ -945,7 +1011,8 @@ impl App {
             let found = format!("{} found", s.found_count);
             ui::info_bar(ui, ui::Severity::Info, title, &found, false, |ui| {
                 ui.add_space(8.0);
-                let (rect, _) = ui.allocate_exact_size(vec2(160.0, 4.0), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(vec2(160.0, 4.0), Sense::hover());
+                resp.on_hover_text(&s.current_dir);
                 let p = ui::pal(ui);
                 ui.painter().rect_filled(rect, 2.0, p.track);
                 ui.painter().rect_filled(rect.with_max_x(rect.left() + rect.width() * done), 2.0, p.accent);
@@ -966,11 +1033,23 @@ impl App {
             Node::Input | Node::Output => n.title().to_string(),
             n => n.name(&self.saved.params, &self.saved.plugins),
         };
-        let about = self.step_about(n, m);
-        let plugin = match n {
-            Node::Fx(i) => self.saved.params.rack[i].and_then(|s| if let Fx::Plugin { key } = s.fx { Some(key) } else { None }),
-            _ => None,
+        let (what, live) = self.step_about(n, m);
+        let about = match live {
+            None => what,
+            Some(live) => {
+                // Twice a second at most: a number that changes faster can't be read.
+                let (id, now) = (egui::Id::unique("live line").with((self.page, &what)), ui.input(|i| i.time));
+                let live = ui.data_mut(|d| {
+                    let shown = d.get_temp_mut_or_insert_with(id, || (now, live.clone()));
+                    if now - shown.0 >= 0.5 {
+                        *shown = (now, live);
+                    }
+                    shown.1.clone()
+                });
+                format!("{what}. {live}")
+            }
         };
+        let (plugin, lost) = self.plugin_of(n).map_or((None, false), |(key, e)| (Some(key), e.is_none()));
         let stage = match n {
             Node::Noise => Some(Stage::Denoise),
             Node::Gate => Some(Stage::Gate),
@@ -991,28 +1070,25 @@ impl App {
                 change = if let Some(dsp::Slot { id, fx: Fx::Eq(t), .. }) = &mut self.saved.params.rack[i] {
                     // It has settings in there as well, so a click doesn't close it.
                     self.eq_ui.spots(ui, more.rect);
-                    let room = ui.ctx().content_rect().bottom() - more.rect.bottom() - 24.0;
+                    let room = ui.ctx().content_rect().height() - 32.0;
                     let can_hear = self.saved.devices.monitor.is_some();
                     ui::flyout(&more, 300.0, |ui| {
                         egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
                             self.eq_ui.whole(ui, t, *id, can_hear, self.listen_shown, &mut self.listen_hold);
                             ui::menu_line(ui);
-                            move_items(ui, i, rack)
+                            move_items(ui, i, rack, false)
                         }).inner
                     })
                 } else {
-                    ui::menu(&more, |ui| {
-                        pop_out |= docked && ui::menu_item(ui, true, icon::POP_OUT, "Open in its own window", "").clicked();
-                        move_items(ui, i, rack)
-                    })
+                    ui::menu(&more, |ui| move_items(ui, i, rack, false))
                 }
                 .flatten()
                 .map(|by| (i, by));
             }
             if plugin.is_none() && n != Node::Echo {
-                let resp = Btn::new("Reset").icon(icon::UNDO).subtle().icon_only(fit.narrow).show(ui);
+                let resp = Btn::new("Reset").icon(icon::UNDO).subtle().icon_only(fit.narrow).tip("Puts this page's settings back to how they came").show(ui);
                 ui::spot(ui, "Reset", resp.rect);
-                if resp.on_hover_text("Puts this page's settings back to how they came").clicked() {
+                if resp.clicked() {
                     n.reset(&mut self.saved.params);
                 }
             }
@@ -1025,15 +1101,14 @@ impl App {
                 }
             }
             if n.smart(&self.saved.params) {
-                let btn = Btn::new("Suggest").icon(icon::SMART).subtle().icon_only(fit.narrow).show(ui);
+                let btn = Btn::new("Suggest").icon(icon::SMART).subtle().icon_only(fit.narrow).tip("What Smart setup measured for this step").show(ui);
                 ui::spot(ui, "Suggest", btn.rect);
                 ui::flyout(&btn, 300.0, |ui| self.suggestion(ui, n));
-                btn.on_hover_text("What Smart setup measured for this step");
             }
             if docked {
-                pop_out |= Btn::new("Pop out").icon(icon::POP_OUT).subtle().icon_only(fit.narrow).show(ui).on_hover_text("Open the plugin in its own window").clicked();
+                pop_out = Btn::new("Pop out").icon(icon::POP_OUT).subtle().icon_only(fit.narrow).tip("Open the plugin in its own window").show(ui).clicked();
             }
-            if on == Some(false) && !fit.rail && Btn::new("Turn on").accent().show(ui).clicked() {
+            if on == Some(false) && !fit.rail && !lost && Btn::new("Turn on").accent().show(ui).clicked() {
                 self.set_on(n, true);
             }
         });
@@ -1053,7 +1128,7 @@ impl App {
         egui::Frame::new().inner_margin(12).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let Some(smart) = &self.saved.smart else {
-                ui.label("Smart setup listens to you for 18 seconds and picks this step's settings for your mic and voice.");
+                ui.label("Smart setup listens to your room, then to you for 15 seconds, and picks this step's settings for your mic and voice.");
                 if ui::accent_button(ui, true, "Go to Smart setup").clicked() {
                     self.goto(Page::Overview);
                     ui.close();
@@ -1079,10 +1154,10 @@ impl App {
     }
 
     /// The line under a step's title: what it is for, and what it does right now.
-    fn step_about(&self, n: Node, m: &Meters) -> String {
+    fn step_about(&self, n: Node, m: &Meters) -> (String, Option<String>) {
         let p = &self.saved.params;
         if self.is_on(n) == Some(false) {
-            return "Off. Your voice passes through unchanged".into();
+            return ("Off. Your voice passes through unchanged".into(), None);
         }
         let now = self.running() && !p.bypass && !self.bypass_hold;
         let what = match n {
@@ -1098,13 +1173,13 @@ impl App {
                 Some(Fx::Air(_)) => "Opens up the top end of a dull mic",
                 Some(Fx::Deess(_)) => "Softens sharp S sounds",
                 Some(Fx::Warmth(_)) => "Adds a little of what old studio gear does to a voice",
-                Some(Fx::Comp(_)) => "Turns loud words down, so you stay at one volume",
-                Some(Fx::Plugin { key }) => {
-                    let info = self.saved.plugins.iter().find(|e| e.key == key).map(|e| &e.info);
-                    return info.map_or("A plugin from another maker".into(), |x| {
-                        let by = if x.vendor.is_empty() { String::new() } else { format!(" by {}", x.vendor) };
-                        format!("{} plugin{by}", x.format.name())
+                Some(Fx::Comp(_)) => "Evens out loud words",
+                Some(Fx::Plugin { .. }) => {
+                    let about = self.plugin_of(n).and_then(|p| p.1).map_or("A plugin from another maker".into(), |e| {
+                        let by = if e.info.vendor.is_empty() { String::new() } else { format!(" by {}", e.info.vendor) };
+                        format!("{} plugin{by}", e.info.format.name())
                     });
+                    return (about, None);
                 }
                 None => "",
             },
@@ -1129,7 +1204,7 @@ impl App {
             },
             _ => None,
         };
-        live.map_or(what.into(), |live| format!("{what}. {live}"))
+        (what.into(), live)
     }
 }
 
@@ -1137,6 +1212,8 @@ impl App {
 struct Row<'a> {
     glyph: &'a str,
     name: &'a str,
+    /// More about it, for its tooltip.
+    note: &'a str,
     reading: &'a str,
     picked: bool,
     /// Its step is switched off.
@@ -1186,13 +1263,14 @@ impl Row<'_> {
             }
         }
         ui::focus_ring(ui, &resp, 4.0);
-        let resp = match self.reading {
-            "" if rail || cut => resp.on_hover_text(self.name),
-            reading if rail => resp.on_hover_text(format!("{}: {reading}", self.name)),
-            _ if cut => resp.on_hover_text(self.name),
-            _ => resp,
+        let tip = match (rail, self.reading) {
+            (true, "") => self.name.to_string(),
+            (true, reading) => format!("{}: {reading}", self.name),
+            _ if cut && self.note.is_empty() => self.name.to_string(),
+            _ => String::new(),
         };
-        (rect, resp)
+        let tip = [&tip, self.note].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        (rect, if tip.is_empty() { resp } else { resp.on_hover_text(tip) })
     }
 }
 
@@ -1214,15 +1292,15 @@ fn drop_gap(y: f32, pitch: f32, n: usize) -> usize {
     ((y / pitch).round().max(0.0) as usize).min(n)
 }
 
-/// What a rack effect's menus offer.
-fn move_items(ui: &mut Ui, i: usize, count: usize) -> Option<Move> {
+/// What a rack effect's menus offer. The keys are its row's, so only the row's menu names them.
+fn move_items(ui: &mut Ui, i: usize, count: usize, keys: bool) -> Option<Move> {
     let mut picked = None;
     for (enabled, glyph, text, key, by) in [
-        (i > 0, icon::UP, "Move up", "Alt+Up", Move::By(-1)),
-        (i + 1 < count, icon::DOWN, "Move down", "Alt+Down", Move::By(1)),
+        (i > 0, icon::UP, "Move up", os::MOVE_UP, Move::By(-1)),
+        (i + 1 < count, icon::DOWN, "Move down", os::MOVE_DOWN, Move::By(1)),
         (true, icon::DELETE, "Remove from the list", "Delete", Move::Remove),
     ] {
-        if ui::menu_item(ui, enabled, glyph, text, key).clicked() {
+        if ui::menu_item(ui, enabled, glyph, text, if keys { key } else { "" }).clicked() {
             picked = Some(by);
             ui.close();
         }
@@ -1230,12 +1308,19 @@ fn move_items(ui: &mut Ui, i: usize, count: usize) -> Option<Move> {
     picked
 }
 
+/// One of the live bar's buttons: an icon in a narrower window, a whole line in the flyout of a
+/// small one.
+fn live_button<'a>(text: &'a str, glyph: &'a str, fit: Fit) -> Btn<'a> {
+    let btn = Btn::new(text).icon(glyph).icon_only(fit.mid && !fit.small);
+    if fit.small { btn.min_width(256.0).left() } else { btn }
+}
+
 /// The disc beside the live state: its fill, its sign's colour and the sign.
 pub fn live_look(p: &ui::Palette, live: Live) -> (Color32, Color32, &'static str) {
     match live {
         Live::On => (p.accent, p.on_accent, icon::MIC),
         Live::Quiet => (p.strong, p.on_accent, icon::MIC),
-        Live::Muted => (p.danger, p.on_accent, icon::MIC_OFF),
+        Live::Muted => (p.warn_bg, p.warn, icon::MIC_OFF),
         Live::Bypassed => (p.warn, p.on_accent, icon::COMPARE),
         Live::Problem => (p.danger, p.on_accent, icon::WARNING),
     }
@@ -1259,10 +1344,23 @@ fn preset_state(s: &Saved) -> Option<(usize, bool)> {
     last.or_else(|| s.presets.iter().position(same).map(|i| (i, false)))
 }
 
+/// Where an open page goes when a preset brings another rack: to the same kind of effect, the first
+/// to the first and the second to the second.
+fn same_page(page: Page, old: &Params, new: &Params) -> Page {
+    let Page::Fx(id) = page else { return page };
+    let Some(open) = old.rack.iter().flatten().find(|s| s.id == id) else { return Page::Overview };
+    let alike = |p: &Params| p.rack.iter().flatten().filter(|s| s.fx.kind() == open.fx.kind()).map(|s| s.id).collect::<Vec<_>>();
+    let nth = alike(old).iter().position(|&x| x == id).unwrap_or(0);
+    let there = alike(new);
+    there.get(nth).or(there.last()).map_or(Page::Overview, |&id| Page::Fx(id))
+}
+
 /// Does what a preset dialog was opened for. False leaves it open: the name is no good.
 fn edit_preset(s: &mut Saved, what: PresetEdit, name: &str) -> bool {
     let taken = s.presets.iter().position(|p| p.name == name);
     match what {
+        // The list changed under the dialog.
+        PresetEdit::Rename(i) | PresetEdit::Delete(i) if i >= s.presets.len() => {}
         PresetEdit::New | PresetEdit::Rename(_) if name.is_empty() => return false,
         PresetEdit::Rename(i) if taken.is_some_and(|t| t != i) => return false,
         PresetEdit::New => {
@@ -1363,5 +1461,119 @@ mod tests {
         assert_eq!((preset_state(&s), s.presets.len()), (Some((3, false)), 4));
         assert!(edit_preset(&mut s, PresetEdit::Delete(3), "Mine"));
         assert_eq!(s.last_preset, "");
+
+        // The list changed under the dialog: it closes and nothing happens.
+        let before = s.presets.len();
+        assert!(edit_preset(&mut s, PresetEdit::Rename(99), "Lost") && edit_preset(&mut s, PresetEdit::Delete(99), ""));
+        assert!(s.presets.len() == before && s.presets.iter().all(|p| p.name != "Lost"));
+    }
+
+    /// The window with both devices picked, so nothing asks to set it up. Time only passes with sound.
+    fn shot(params: Params, sound: bool, size: [usize; 2]) -> crate::shot::Shot {
+        let devices = crate::Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Default::default() };
+        let clip = if sound { dsp::tests::read_wav("tests/fixtures/pink.wav") } else { Vec::new() };
+        let mut s = crate::shot::Shot::new(Saved { params, devices, ..Default::default() }, clip, size, true);
+        s.run(0.2, vec![]);
+        s
+    }
+
+    fn two_compressors() -> Params {
+        let rack = std::array::from_fn(|i| (i < 2).then(|| dsp::Slot { id: 7 + i as u32, on: true, fx: FxKind::Comp.new() }));
+        Params { rack, ..Params::default() }
+    }
+
+    #[test]
+    fn the_live_state_says_why_nothing_goes_out() {
+        let mut s = shot(Params { gate: false, ..Params::default() }, false, [1320, 820]);
+        let state = |s: &crate::shot::Shot| s.app.live(&s.app.meters);
+        assert_eq!(state(&s).0, Live::On);
+        s.app.saved.params.bypass = true;
+        assert_eq!(state(&s).0, Live::Bypassed);
+        (s.app.viz, s.app.listen_shown) = (true, Listen::Denoise);
+        assert_eq!((state(&s).0, state(&s).1), (Live::Muted, "Muted while you listen"));
+        assert_eq!(s.app.out_db(&Meters { out_db: -10.0, ..Default::default() }), -60.0);
+        s.app.mute_output = true;
+        assert_eq!((state(&s).0, state(&s).1), (Live::Muted, "Muted by you"));
+        s.app.saved.devices.output.clear();
+        assert_eq!(state(&s).0, Live::Problem);
+    }
+
+    #[test]
+    fn a_preset_keeps_the_second_of_two_open() {
+        let (old, mut new) = (two_compressors(), two_compressors());
+        for (slot, id) in new.rack.iter_mut().flatten().zip([20, 21]) {
+            slot.id = id;
+        }
+        assert_eq!(same_page(Page::Fx(7), &old, &new), Page::Fx(20));
+        assert_eq!(same_page(Page::Fx(8), &old, &new), Page::Fx(21));
+        new.rack[1] = None;
+        assert_eq!(same_page(Page::Fx(8), &old, &new), Page::Fx(20));
+        new.rack[0] = None;
+        assert_eq!(same_page(Page::Fx(8), &old, &new), Page::Overview);
+        assert_eq!(same_page(Page::Gate, &old, &new), Page::Gate);
+    }
+
+    /// A value typed in one compressor stays when its page is left, and doesn't turn up in the other.
+    #[test]
+    fn a_typed_value_stays_with_its_effect() {
+        let mut s = shot(two_compressors(), true, [1320, 820]);
+        s.app.goto(Page::Fx(7));
+        s.run(0.2, vec![]);
+        let ratio = s.find("Ratio").unwrap();
+        s.act(&format!("click {},{}; type 6", ratio.left() + 190.0, ratio.center().y));
+        assert!(s.ctx.text_edit_focused(), "no field to type in");
+        let other = s.texts().filter(|t| t.0.starts_with("Compressor") && t.1.right() < LIST_W).last().unwrap().1.center();
+        s.act(&format!("click {},{}; wait 0.3", other.x, other.y));
+        assert_eq!(s.app.page, Page::Fx(8));
+        let ratios = s.app.saved.params.rack.iter().flatten().map(|s| match &s.fx {
+            dsp::Fx::Comp(c) => c.ratio,
+            _ => unreachable!(),
+        });
+        let dsp::Fx::Comp(usual) = FxKind::Comp.new() else { unreachable!() };
+        assert!(ratios.eq([6.0, usual.ratio]) && !s.ctx.text_edit_focused());
+    }
+
+    /// Hold to bypass stays held for as long as the button is down, wherever the pointer slips to.
+    #[test]
+    fn a_held_button_stays_held() {
+        let mut s = shot(Params::default(), true, [1320, 820]);
+        let at = s.find("Hold to bypass").unwrap().center();
+        s.act(&format!("press {},{}; wait 2; move {},{}; wait 0.5", at.x, at.y, at.x, at.y - 90.0));
+        assert!(s.app.bypass_hold);
+        s.act(&format!("release {},{}", at.x, at.y - 90.0));
+        assert!(!s.app.bypass_hold);
+    }
+
+    /// Bypass leaves the limiter at work, and its graph says so.
+    #[test]
+    fn the_limiter_is_measured_through_bypass() {
+        let mut s = shot(Params { bypass: true, agc: true, ..Params::default() }, true, [1320, 820]);
+        for (page, off) in [(Page::Limiter, false), (Page::Level, true)] {
+            s.app.goto(page);
+            s.run(0.5, vec![]);
+            assert_eq!(s.app.trace.off, off, "{page:?}");
+        }
+    }
+
+    /// The strip of icons shows every step, however low the window.
+    #[test]
+    fn the_strip_holds_every_step() {
+        for size in [[720, 520], [900, 640], [960, 660]] {
+            let s = shot(crate::shot::full_rack(), false, size);
+            let icon = |page| s.texts().find(|t| t.0 == s.app.page_icon(page) && t.1.right() < RAIL_W).map(|t| t.1);
+            let (last, tools) = (icon(Page::Output).expect("the output is out of view"), icon(Page::Tools).unwrap());
+            assert!(last.bottom() < tools.top() - 8.0, "{size:?}: {last} over {tools}");
+        }
+    }
+
+    /// The live bar's buttons never lie on its levels, at any width.
+    #[test]
+    fn the_live_bar_has_room_for_its_buttons() {
+        for w in [720, 860, 1007, 1008, 1100, 1180, 1190, 1200, 1319, 1320, 1400] {
+            let s = shot(Params::default(), false, [w, 820]);
+            let bar = |text: &str| s.texts().filter(|t| t.0.ends_with(text) && t.1.top() > 820.0 - LIVE_H).last().map(|t| t.1);
+            let (level, mute) = (bar("Silent").expect("no level"), bar("Mute").expect("no Mute"));
+            assert!(level.right() + 16.0 < mute.left(), "{w}: {level} beside {mute}");
+        }
     }
 }

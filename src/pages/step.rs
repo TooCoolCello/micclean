@@ -12,8 +12,9 @@ impl App {
             self.fx_shown = slot.map_or(0, |s| s.id);
             return self.plugin(ui, node, key);
         }
-        // Off or bypassed it measures nothing, which isn't 0 dB.
-        let on = self.is_on(node) != Some(false) && m.reason != "bypassed";
+        // Off or bypassed it measures nothing, which isn't 0 dB. Only the limiter works through Bypass.
+        let runs = m.reason != "bypassed" || node == Node::Limiter;
+        let on = self.is_on(node) != Some(false) && runs;
         let quiet = FxMeter { level_db: -120.0, ..FxMeter::default() };
         let (id, fx) = match node {
             Node::Fx(i) => (slot.map_or(0, |s| s.id), if on { m.fx[i] } else { quiet }),
@@ -28,7 +29,7 @@ impl App {
             _ => (id, fx.level_db, fx.change_db),
         };
         // The compressor's meter is at 0 until it hears something.
-        let measured = if let Node::Fx(_) = node { on && (comp.is_none() || level != 0.0) } else { m.reason != "bypassed" };
+        let measured = if let Node::Fx(_) = node { on && (comp.is_none() || level != 0.0) } else { runs };
         let (level, change) = if measured { (level, change) } else { (-120.0, 0.0) };
         // Make-up and mix come after the compressor's gain.
         let after = comp.filter(|_| measured).map_or(level + change, |c| dsp::comp_out_db(&c, &fx));
@@ -47,13 +48,11 @@ impl App {
             listen: &mut self.listen_hold,
         };
         let pr = &mut self.saved.params;
-        // Every one of these keeps its graph in place and scrolls the controls under it.
-        match node {
-            Node::Noise => {
-                if panels::noise(ui, pr, &mut self.saved.profiles.noises, &mut cx) {
-                    self.goto(Page::Learn);
-                }
-            }
+        // Every one of these keeps its graph in place and scrolls the controls under it. Two of a kind
+        // are two pages: what is typed or open on one isn't on the other.
+        let mut learn = false;
+        ui.push_id(of, |ui| match node {
+            Node::Noise => learn = panels::noise(ui, pr, &mut self.saved.profiles.noises, &mut cx),
             Node::Gate => panels::gate(ui, pr, &self.pitch_hist, &mut cx),
             Node::Level => panels::level(ui, pr, &self.agc_hist, &mut cx),
             Node::Limiter => panels::limiter(ui, &mut pr.limiter, &mut cx),
@@ -69,6 +68,9 @@ impl App {
                 Some(Fx::Plugin { .. }) | None => {}
             },
             Node::Input | Node::Echo | Node::Output => {}
+        });
+        if learn {
+            self.goto(Page::Learn);
         }
     }
 }

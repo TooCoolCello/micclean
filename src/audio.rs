@@ -1545,7 +1545,7 @@ fn wasapi_err(e: wasapi::WasapiError) -> String {
     match code {
         0x8889_000A => "another app is using it".into(), // AUDCLNT_E_DEVICE_IN_USE
         0x8889_000E => "exclusive control is turned off for it in Sound settings".into(), // AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
-        0x8889_0008 => "it doesn't take MicClean's format in exclusive mode".into(), // AUDCLNT_E_UNSUPPORTED_FORMAT
+        0x8889_0008 => "it doesn't take Tacet's format in exclusive mode".into(), // AUDCLNT_E_UNSUPPORTED_FORMAT
         _ => e.to_string(),
     }
 }

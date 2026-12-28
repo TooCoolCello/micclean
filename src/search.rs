@@ -211,7 +211,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
     (Where::At(Page::Tools), &[
         ("", "help extras"),
         ("Presets", "save load delete name profile f5 manage"),
-        ("Restart audio", "stuck frozen no sound device reconnect f12"),
+        ("Restart audio", "stuck frozen no sound device reconnect refresh f12"),
     ]),
     (Where::At(Page::TestMic), &[("", "record playback try hear"), ("Hear the difference", "record play original cleaned before after")]),
     (Where::At(Page::Learn), &[("", "teach profile noise voice"), ("Learn a noise", "teach mute dog click sound"), ("Learn your voice", "teach profile speaker"), ("Looseness", "how close a match strict")]),
@@ -228,7 +228,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("Tell me when one is ready", "update popup window notify"),
         ("Install updates automatically", "auto update"),
         ("Backups", "settings restore export import save folder"),
-        ("Plugin folders", "vst vst3 clap scan search"),
+        ("Plugin folders", "vst vst3 clap scan search refresh"),
         ("Reset all settings", "default factory clear"),
         ("Licenses", "open source third party about"),
         ("Open log file", "error crash debug"),
@@ -288,9 +288,12 @@ impl App {
             (find.open, find.text) = (false, String::new());
         }
         if !find.open && !resp.has_focus() {
-            resp.on_hover_text("Any setting, by its name or what it does (Ctrl+F)");
+            resp.on_hover_text(format!("Any setting, by its name or what it does ({}+F)", os::CMD));
         } else if find.open {
-            let shown = ui::suggestions(&resp, 340.0, |ui| {
+            // Under the whole box, not only its text.
+            let mut under = resp.clone();
+            (under.rect, under.interact_rect) = (rect, rect);
+            let shown = ui::suggestions(&under, 332.0, |ui| {
                 for (i, hit) in find.hits.iter().enumerate() {
                     if ui.push_id(i, |ui| ui::item(ui, true, i == find.picked, hit.icon, &hit.title, &hit.place)).inner.clicked() {
                         chosen = Some(i);
@@ -448,7 +451,7 @@ mod tests {
         let s = shot([1320, 820]);
         let find = |text: &str| s.app.find_hits(text).into_iter().map(|h| if h.place.is_empty() { h.title } else { format!("{}: {}", h.place, h.title) }).collect::<Vec<_>>();
         assert_eq!(find("esser")[0], "De-esser");
-        assert_eq!(find("start with windows")[0], "Settings: Start with Windows");
+        assert_eq!(find(&os::AUTOSTART.to_lowercase())[0], format!("Settings: {}", os::AUTOSTART));
         assert_eq!(find("autostart")[0], format!("Settings: {}", os::AUTOSTART));
         for typed in ["threshold", "Thresh", "treshold", "thershold", "threshhold"] {
             let hits = find(typed);

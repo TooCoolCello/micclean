@@ -208,7 +208,8 @@ impl Shot {
                 let t = Instant::now();
                 if self.tray {
                     ui.ctx().set_theme(self.app.saved.theme);
-                    self.app.meter_out_smooth = self.app.meters.out_db; // the main window eases it
+                    // The main window eases them.
+                    (self.app.meter_in_smooth, self.app.meter_out_smooth) = (self.app.meters.in_db, self.app.meters.out_db);
                     self.app.tray_flyout(ui, &self.app.meters.clone());
                 } else {
                     eframe::App::ui(&mut self.app, ui, &mut frame);

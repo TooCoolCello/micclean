@@ -713,10 +713,11 @@ struct App {
     bypass_hold: bool,
     /// Mute output toggle.
     mute_output: bool,
-    /// Smoothed output level for the live bar's meter (dBFS).
+    /// Smoothed levels for the live bar's meters (dBFS).
+    meter_in_smooth: f32,
     meter_out_smooth: f32,
-    /// Last frame timestamp for smooth ~300 ms meter easing.
-    last_ui_time: Instant,
+    /// A text field had the keyboard on the last pass.
+    typing: bool,
     /// Transient status toast in Settings header.
     settings_msg: Option<(String, Instant)>,
     calib: Option<Calib>,
@@ -891,8 +892,9 @@ impl App {
             find: Default::default(),
             bypass_hold: false,
             mute_output: false,
+            meter_in_smooth: -60.0,
             meter_out_smooth: -60.0,
-            last_ui_time: now,
+            typing: false,
             settings_msg: None,
             calib: None,
             smart_report: Vec::new(),
@@ -1094,6 +1096,17 @@ impl App {
         }
     }
 
+    /// Why nothing goes out although nobody pressed Mute.
+    pub fn held_back(&self) -> Option<&'static str> {
+        if self.calib.is_some() {
+            Some("Muted during Smart setup")
+        } else if self.viz && self.listen_shown != Listen::Off {
+            Some("Muted while you listen")
+        } else {
+            None
+        }
+    }
+
     /// `fall`: how far the peak holds drop since the last pass (dB).
     fn sync(&mut self, fall: f32) {
         if self.saved.params.denoiser == Denoiser::DeepFilterNet {
@@ -1123,7 +1136,7 @@ impl App {
         sh.viz = self.viz || self.calib.is_some();
         sh.listen = if self.viz { self.listen_shown } else { Listen::Off };
         sh.watch = self.fx_shown;
-        sh.mute_sent = self.calib.is_some() || self.mute_output || sh.listen != Listen::Off;
+        sh.mute_sent = self.mute_output || self.held_back().is_some();
         self.latency_us = (sh.latency.capture_us.load(Ordering::Relaxed), sh.latency.output_us.load(Ordering::Relaxed));
         // Dropped here, on the GUI thread: the audio thread never frees anything.
         (sh.old_profiles, sh.discarded, sh.old_plugins) = (None, None, None);
@@ -1300,16 +1313,19 @@ impl App {
             return Some(("stopped", "Audio isn't running".into(), self.status.clone(), Some(Fix::Restart)));
         }
         if self.saved.params.bypass {
-            let desc = "Your mic is being sent without any cleaning.".into();
+            let stays = if d.echo_ref.is_some() { "echo cancellation and the limiter stay" } else { "the limiter stays" };
+            let desc = format!("Your mic is sent without cleaning. Only {stays} on.");
             return Some(("bypass", "Bypass is on".into(), desc, Some(Fix::BypassOff)));
         }
+        let crashed = |key| self.saved.plugins.iter().any(|e| e.key == key && e.crashed);
+        // Its page says so itself, and removed from the list it's no problem any more.
         if let Some(name) = &self.plugin_crash
             && open("plugin_crash")
+            && let Some(slot) = self.saved.params.rack.iter().flatten().find(|s| matches!(s.fx, Fx::Plugin { key } if crashed(key)))
+            && self.page != Page::Fx(slot.id)
         {
             let desc = "Tacet kept running without it. It stays off until you try it again on its page.".into();
-            let crashed = |key| self.saved.plugins.iter().any(|e| e.key == key && e.crashed);
-            let slot = self.saved.params.rack.iter().flatten().find(|s| matches!(s.fx, Fx::Plugin { key } if crashed(key))).map(|s| s.id);
-            return Some(("plugin_crash", format!("Plugin {name} stopped"), desc, slot.map(Fix::Plugin)));
+            return Some(("plugin_crash", format!("Plugin {name} stopped"), desc, Some(Fix::Plugin(slot.id))));
         }
         if audio::is_cable(&d.input) && open("mic_cable") {
             let desc = "Tacet would hear its own output and loop it back. Pick your real mic in Setup.".into();
@@ -1366,7 +1382,6 @@ impl App {
         }
         None
     }
-
 
     /// An empty buffer ends a recording at once.
     fn stop_recording(&self) {
@@ -1452,7 +1467,6 @@ impl App {
         }
     }
 
-
     fn active_plugin_folder_count(&self) -> usize {
         let std_cnt = standard_plugin_folders()
             .into_iter()
@@ -1496,11 +1510,10 @@ impl App {
         loaded.devices = self.saved.devices.clone();
         loaded.setup_done = true;
         self.saved = loaded;
-        (self.smart_report, self.smart_undo, self.reset_undo) = (Vec::new(), None, None);
+        (self.smart_report, self.smart_undo, self.reset_undo, self.preset_edit) = (Vec::new(), None, None, None);
         self.backup_msg = format!("Loaded {name}. Your settings from before are the newest backup.");
         logfile::line(&format!("Loaded settings from {}", path.display()));
     }
-
 }
 
 impl eframe::App for App {
@@ -1706,12 +1719,11 @@ impl eframe::App for App {
         ui::set_accent(&ctx, self.saved.accent);
 
         self.viz = !self.hidden;
-        let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last_ui_time).as_secs_f32();
-        self.last_ui_time = now;
+        let dt = ctx.input(|i| i.unstable_dt);
         let m = self.live_meters();
         let out_db = self.out_db(&m);
         ui::ease_towards(&mut self.meter_out_smooth, out_db, dt, 0.14);
+        ui::ease_towards(&mut self.meter_in_smooth, m.in_db.clamp(-60.0, 0.0), dt, 0.14);
 
         // Always keep the secondary tray popup viewport registered so logic() can show it
         // instantaneously even while the main window is hidden in the tray.

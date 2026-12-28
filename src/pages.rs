@@ -61,9 +61,9 @@ impl App {
     }
 }
 
-/// "−23 dB", or "−∞ dB" at the bottom of a meter.
+/// "−23 dB", or "Silent" at the bottom of a meter.
 pub fn level_text(db: f32) -> String {
-    if db <= -59.5 { "−∞ dB".into() } else { format!("{db:.0} dB").replace('-', "−") }
+    if db <= -59.5 { "Silent".into() } else { format!("{:.0} dB", db.round() + 0.0).replace('-', "−") }
 }
 
 /// How much of a meter's line its name takes.

@@ -136,7 +136,7 @@ impl App {
         ui.painter().rect(all, 8.0, p.flyout, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
         let (left, width) = (all.left() + 16.0, all.width() - 32.0);
         self.live_state(ui, m, Pos2::new(left + 20.0, all.top() + 36.0), width - 52.0);
-        self.in_and_out(ui, m, Pos2::new(left, all.top() + 91.0), width - 92.0);
+        self.in_and_out(ui, Pos2::new(left, all.top() + 91.0), width - 92.0);
         let at = |y: f32, h: f32| egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(left, all.top() + y), vec2(width, h)));
 
         ui.scope_builder(at(124.0, 32.0).layout(Layout::left_to_right(Align::Center)), |ui| {
