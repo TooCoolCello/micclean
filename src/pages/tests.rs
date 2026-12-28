@@ -233,3 +233,16 @@ fn the_trays_buttons_work() {
     s.act(&format!("drag 150,{y} 200,{y}"));
     assert!(s.app.saved.params.output_gain_db > 5.0);
 }
+
+/// Its boxes count whichever button is pressed, and Later doesn't ask again for that version.
+#[test]
+fn the_update_window_asks_once() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.updater.set(update::State::Available(update::Release::sample("9.9.9")));
+    s.app.update_prompt = true;
+    s.run(0.2, vec![]);
+    assert!(s.find("Tacet 9.9.9 is available").is_some());
+    click(&mut s, "Don't show this again");
+    click(&mut s, "Later");
+    assert!(s.app.saved.update_popup_off && !s.app.update_prompt && s.app.update_dismissed.as_deref() == Some("9.9.9"));
+}

@@ -178,7 +178,7 @@ impl App {
                     });
                 });
             }
-            add = ui::Btn::new("Add folder").icon(icon::ADD).subtle().show(ui).clicked();
+            add = ui::icon_button(ui, true, icon::ADD, "Add folder").clicked();
         });
         if let Some(path) = remove {
             let own = self.saved.plugin_dirs.len();

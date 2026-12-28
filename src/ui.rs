@@ -1710,7 +1710,7 @@ pub fn info_bar(ui: &mut Ui, severity: Severity, title: &str, desc: &str, can_di
     frame.inner_margin(Margin { left: 16, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
             if can_dismiss {
-                dismissed = Btn::new("Dismiss").icon(icon::CLOSE).subtle().icon_only(true).show(ui).clicked();
+                dismissed = Btn::new("Hide until Tacet restarts").icon(icon::CLOSE).subtle().icon_only(true).show(ui).clicked();
             }
             buttons(ui);
             ui.add_space(8.0);

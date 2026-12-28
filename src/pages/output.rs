@@ -9,7 +9,7 @@ impl App {
         frame::scroll(ui, |ui| {
             ui::card(ui, |ui| {
                 level_row(ui, "Going out", self.meter_out_smooth, Some(ui::GOOD));
-                level_note(ui, "Peaks should land in the lighter part, −20 to −6 dB. Loudness moves them.");
+                level_note(ui, "Peaks should land in the marked part, −20 to −6 dB. Loudness moves them.");
             });
             rows(ui, |ui| self.output_rows(ui));
         });
@@ -23,7 +23,7 @@ impl App {
         if audio::can_be_exclusive(output) {
             let desc = match self.engine.as_ref().and_then(|e| e.shared_output.as_deref()) {
                 Some(why) if self.saved.devices.exclusive_output => format!("Couldn't take the cable for itself: {why}"),
-                _ => "Tacet takes the virtual cable for itself, so a screen share doesn't send your voice twice.".into(),
+                _ => "Tacet takes the virtual cable for itself, so a screen share doesn't send your voice twice".into(),
             };
             ui::setting(ui, icon::SCREEN, "Keep my voice out of screen shares", &desc, |ui| {
                 ui::switch(ui, &mut self.saved.devices.exclusive_output, "Keep my voice out of screen shares");

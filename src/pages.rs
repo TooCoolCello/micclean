@@ -112,7 +112,7 @@ pub fn progress(ui: &mut egui::Ui, part: f32) {
 }
 
 /// The last 6 seconds under their heading: your mic in grey and, where the page has `out`, what goes
-/// out over it (Some(false): nothing does). The numbers stand beside the plot, and the lighter band
+/// out over it (Some(false): nothing does). The numbers stand beside the plot, and the marked band
 /// is where a voice should peak.
 fn history(ui: &mut egui::Ui, trace: &panels::Trace, height: f32, out: Option<bool>) {
     let p = ui::pal(ui);

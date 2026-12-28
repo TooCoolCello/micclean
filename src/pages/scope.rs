@@ -39,7 +39,11 @@ impl App {
                     });
                 }
             });
-            let desc = "Sends your mic without cleaning, to compare. Echo cancellation and the limiter stay on";
+            let desc = if self.saved.devices.monitor.is_some() {
+                "Sends your mic without cleaning, to compare. Echo cancellation and the limiter stay on"
+            } else {
+                "Sends your mic without cleaning, to compare. Turn on Hear myself to hear the difference yourself"
+            };
             ui::setting(ui, icon::POWER, "Bypass", desc, |ui| {
                 ui::switch(ui, &mut self.saved.params.bypass, "Bypass");
             });
