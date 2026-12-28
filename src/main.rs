@@ -131,7 +131,9 @@ fn main() -> eframe::Result {
             .with_title(APP_NAME)
             // None of eframe's: ui::setup_window takes the exe's, a Mac the app's.
             .with_icon(Arc::new(egui::IconData::default()))
-            .with_visible(!hidden),
+            .with_visible(!hidden)
+            // eframe shows it for a moment even so: then at least not in front of a game.
+            .with_active(!hidden),
         ..Default::default()
     };
     eframe::run_native(
