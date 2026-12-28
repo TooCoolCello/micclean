@@ -1,6 +1,6 @@
-// The MicClean audio device for macOS: an Audio Server plug-in, which runs inside Core Audio's
-// own process (no kernel extension, no Apple licence). One device, "MicClean", whose output
-// loops back to its input: the MicClean app plays the cleaned voice into it, and Discord (or
+// The Tacet audio device for macOS: an Audio Server plug-in, which runs inside Core Audio's
+// own process (no kernel extension, no Apple licence). One device, "Tacet", whose output
+// loops back to its input: the Tacet app plays the cleaned voice into it, and Discord (or
 // any app) records it as a mic.
 //
 // Written from Apple's AudioServerPlugIn.h; no code from other virtual audio drivers.
@@ -9,7 +9,7 @@
 // Format: 2 channels of 32-bit float, 44.1 or 48 kHz (48 by default).
 // Clock: the host clock, one zero time stamp every RING frames.
 // Loopback: the output writes into a ring at its sample time, the input reads the same sample
-// times back. Frames nobody wrote (MicClean not running) read as silence, not old sound.
+// times back. Frames nobody wrote (Tacet not running) read as silence, not old sound.
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <dispatch/dispatch.h>
@@ -22,6 +22,7 @@ enum { kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kInStream = 3, kOutStrea
 
 #define CHANNELS 2
 #define RING 16384 // frames: about 1/3 s, far more than any IO cycle
+// From when the app was called MicClean: other apps remember the device by its UID.
 #define DEVICE_UID "MicClean_Device"
 #define MODEL_UID "MicClean_Model"
 
@@ -112,7 +113,7 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress* a, UIn
         case kAudioObjectPropertyClass: PUT((AudioClassID)kAudioPlugInClassID);
         case kAudioObjectPropertyOwner: PUT((AudioObjectID)kAudioObjectUnknown);
         case kAudioObjectPropertyName:
-        case kAudioObjectPropertyManufacturer: PUT_STR("MicClean");
+        case kAudioObjectPropertyManufacturer: PUT_STR("Tacet");
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: {
             AudioObjectID list[] = {kDevice};
@@ -133,8 +134,8 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress* a, UIn
         case kAudioObjectPropertyBaseClass: PUT((AudioClassID)kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT((AudioClassID)kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: PUT((AudioObjectID)kPlugIn);
-        case kAudioObjectPropertyName: PUT_STR("MicClean");
-        case kAudioObjectPropertyManufacturer: PUT_STR("MicClean");
+        case kAudioObjectPropertyName: PUT_STR("Tacet");
+        case kAudioObjectPropertyManufacturer: PUT_STR("Tacet");
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams: {
             AudioObjectID both[] = {kInStream, kOutStream};

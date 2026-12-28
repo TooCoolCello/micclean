@@ -7,7 +7,7 @@
 //! On a Mac, one-click updates wait for the `mac-updates` feature (off until they've been tried
 //! on a Mac; build-mac.sh turns it on with MICCLEAN_MAC_UPDATES=1). Without it a Mac copy in
 //! Applications does what 0.11 did: it asks GitHub for the newest release, and Download opens
-//! that release's MicClean.dmg in the browser (`dmg`).
+//! that release's Tacet.dmg in the browser (`dmg`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,7 @@ static RESTARTED: AtomicBool = AtomicBool::new(false);
 
 /// Velopack's start-up work; the first thing in main. Its installer and updater run this exe
 /// with --veloapp-* arguments at install, update and uninstall time, and this answers them and
-/// exits. A downloaded update is only applied when MicClean asks (`install`), never on its own
+/// exits. A downloaded update is only applied when Tacet asks (`install`), never on its own
 /// at start-up: plugin hosts are copies of this exe too, and one must never restart the app.
 pub fn startup() {
     let mut app = VelopackApp::build().set_auto_apply_on_startup(false).on_restarted(|_| RESTARTED.store(true, Ordering::Relaxed));
@@ -56,7 +56,7 @@ pub struct Release {
 #[derive(Clone, Debug)]
 enum Get {
     Velopack(Arc<UpdateInfo>),
-    /// The release's MicClean.dmg, for the browser (a Mac without one-click updates).
+    /// The release's Tacet.dmg, for the browser (a Mac without one-click updates).
     Browser(String),
 }
 
@@ -206,7 +206,7 @@ pub fn failed_version() -> Option<String> {
 }
 
 /// The 0.11 way, for a Mac without one-click updates: GitHub's newest release, if it's newer, and
-/// its MicClean.dmg. curl ships with macOS, so no HTTP library is linked in for this.
+/// its Tacet.dmg. curl ships with macOS, so no HTTP library is linked in for this.
 // ponytail: compiled on Windows too, unused there, so its tests run on every build.
 #[cfg_attr(windows, allow(dead_code))]
 mod dmg {
@@ -214,13 +214,13 @@ mod dmg {
     use serde::Deserialize;
 
     const REPO: &str = "TooCoolCello/micclean";
-    const DMG: &str = "MicClean.dmg";
+    const DMG: &str = "Tacet.dmg";
 
     pub fn latest() -> Result<Option<Release>, String> {
         let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
         let out = std::process::Command::new("/usr/bin/curl")
             .args(["--silent", "--show-error", "--fail", "--location", "--connect-timeout", "30", "--max-time", "120"])
-            .args(["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: MicClean", &url])
+            .args(["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: Tacet", &url])
             .output()
             .map_err(|e| format!("couldn't run curl: {e}"))?;
         if out.status.success() {

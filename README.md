@@ -1,4 +1,4 @@
-# MicClean
+# Tacet
 
 A small Windows and Mac app that cleans up your microphone before Discord (or anything else) hears it.
 The Mac version is new and untested so far; it has everything except plugins.
@@ -10,8 +10,8 @@ The Mac version is new and untested so far; it has everything except plugins.
   open about 4 to 7% and 8 to 14% (a fast desktop PC, the usual effects on). DeepFilterNet rests
   while the room is silent
 - Echo cancellation (WebRTC AEC3, for speakers or open-back headphones). It can listen to everything
-  you hear except MicClean, so hearing yourself doesn't cancel your own voice
-- Keeps your voice out of screen shares: MicClean takes VB-Cable for itself (exclusive mode), so a
+  you hear except Tacet, so hearing yourself doesn't cancel your own voice
+- Keeps your voice out of screen shares: Tacet takes VB-Cable for itself (exclusive mode), so a
   Discord screen share with sound doesn't send your voice a second time
 - Gate, which knows the difference between singing and fan hum, so long held notes aren't cut
   off. Its Level mode opens for anything loud enough. Threshold, how much lower it closes, floor,
@@ -50,43 +50,49 @@ The Mac version is new and untested so far; it has everything except plugins.
 
 ## Install
 
-Download `MicClean-win-Setup.exe` from the [latest release](../../releases/latest) and run it. It
+Download `Tacet-Setup.exe` from the [latest release](../../releases/latest) and run it. It
 installs for your account only (no admin needed) in `%LOCALAPPDATA%\MicClean` and adds a Start menu
-entry. Windows will probably show "Windows protected your PC" because the installer isn't
-code-signed. Choose More info, then Run anyway. The checksum for each download is published next
-to it. To remove MicClean, use Settings → Apps; your settings stay in `%APPDATA%\MicClean` (delete
+entry. (Tacet was called MicClean before. Its folders, its program file and this repository keep that
+name, so installed copies go on working.) Windows will probably show "Windows protected your PC"
+because the installer isn't code-signed. Choose More info, then Run anyway. The checksum for each download is published next
+to it. To remove Tacet, use Settings → Apps; your settings stay in `%APPDATA%\MicClean` (delete
 that folder too to remove them).
 
-On a Mac (macOS 14.2 or later), download `MicClean.dmg`, open it and drag MicClean into
+On a Mac (macOS 14.2 or later), download `Tacet.dmg`, open it and drag Tacet into
 Applications. The app isn't signed with an Apple Developer ID, so macOS refuses it the first time:
-go to System Settings → Privacy & Security and choose Open Anyway. MicClean then asks for the microphone,
+go to System Settings → Privacy & Security and choose Open Anyway. Tacet then asks for the microphone,
 and for system audio recording if you turn on echo cancellation. Settings live in
 `~/Library/Application Support/MicClean`.
+
+If MicClean is already on your Mac, quit it, delete MicClean.app from Applications, then open Tacet
+once: it finds your settings, and Open at login starts it instead.
 
 On Windows, installing and updating are done by [Velopack](https://velopack.io). The installed copy
 checks GitHub once a day for new versions and updates with one click, or by itself once you aren't
 talking; both can be turned off in Settings. If an update can't be installed, the version you had
 keeps running. Velopack's own log is `%LOCALAPPDATA%\velopack\velopack_MicClean.log`. On a Mac, the
-copy in Applications checks GitHub too, and Download in Settings gets the new `MicClean.dmg`, to drag
+copy in Applications checks GitHub too, and Download in Settings gets the new `Tacet.dmg`, to drag
 in over the old one. Your settings are copied to the `backups` folder in
 the settings folder above (the last 10 versions), and a damaged settings file is replaced by the
 newest copy.
 
-Coming from 0.11 or older: its update to 0.12.0 moves MicClean over to Velopack by itself. On
+Coming from 0.11 or older: its update to 0.12.0 moves the app over to Velopack by itself. On
 Windows the old copy in `%LOCALAPPDATA%\Programs\MicClean` is removed, with its Start menu and
 Settings → Apps entries, and "Start with Windows" moves to the new copy. Your settings are kept.
 Nothing changes on a Mac.
 
 ## Use it with Discord
 
-MicClean sends its output to a virtual cable. Install the free [VB-Cable](https://vb-audio.com/Cable/)
+Tacet sends its output to a virtual cable. Install the free [VB-Cable](https://vb-audio.com/Cable/)
 (not bundled, its license doesn't allow that), then open Setup (F9). The steps for Discord
 itself are under "Set up Discord or OBS" (Show steps) on the output's page, the last step in the list.
 
-On a Mac, MicClean brings its own virtual device, "MicClean": Setup's Install button adds it (macOS asks
+On a Mac, Tacet brings its own virtual device, "Tacet": Setup's Install button adds it (macOS asks
 for your password once, and all sound pauses for a moment while Core Audio restarts). Then pick
-MicClean as Discord's mic. To remove the device later:
-`sudo rm -rf /Library/Audio/Plug-Ins/HAL/MicClean.driver && sudo killall coreaudiod`.
+Tacet as Discord's mic. To remove the device later:
+`sudo rm -rf /Library/Audio/Plug-Ins/HAL/MicClean.driver && sudo killall coreaudiod`. A device you
+installed before the new name is still called MicClean and works as it is; to rename it, remove it that
+way and press Install again.
 
 ## Build
 
@@ -97,14 +103,14 @@ the `velopack` crate (`dotnet tool restore` fetches it), so it also needs the .N
 
 ```
 cargo test
-./build-installer.ps1      # dist\releases: MicClean-win-Setup.exe and the update feed
+./build-installer.ps1      # dist\releases: Tacet-Setup.exe and the update feed
 ```
 
 On a Mac (Xcode command line tools, `rustup target add aarch64-apple-darwin x86_64-apple-darwin`):
 
 ```
 cargo test
-bash build-mac.sh          # dist/MicClean.dmg, Apple Silicon and Intel
+bash build-mac.sh          # dist/Tacet.dmg, Apple Silicon and Intel
 ```
 
 One-click updates on a Mac aren't switched on yet: `MICCLEAN_MAC_UPDATES=1 bash build-mac.sh` builds
@@ -117,10 +123,10 @@ published with 0.12.0 only. `build-installer-old.ps1` and `build-mac-old.sh` are
 before Velopack, kept for now; what they build doesn't update itself.
 
 To try an update without publishing anything, set `MICCLEAN_TEST_FEED` to an empty folder and run
-the build script. It builds "MicCleanTest", a separate app beside the real MicClean (its own
+the build script. It builds "Tacet Test", a separate app beside the real Tacet (its own
 settings and install, no audio) that updates from that folder. Install it with
-`MicCleanTest-win-Setup.exe` (or, for one-click updates on a Mac, `MicCleanTest-osx-Setup.pkg`) from that folder, raise the version
-in `Cargo.toml` and build again: that publishes the update to the folder.
+`TacetTest-Setup.exe` (or, for one-click updates on a Mac, `MicCleanTest-osx-Setup.pkg`) from that
+folder, raise the version in `Cargo.toml` and build again: that publishes the update to the folder.
 
 Both noise removal engines are written in this repo (`src/rnn.rs`, `src/dfn.rs`) and run the original
 weights, in `assets`. Only the tests use the original libraries (nnnoiseless, and deep_filter from

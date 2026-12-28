@@ -27,7 +27,7 @@ pub fn app_dir() -> PathBuf {
 }
 
 /// Where eframe keeps app.ron. eframe's own choice is this on Windows but the bare app folder
-/// on a Mac; MicClean uses the data folder on both, so the backups folder sits beside it.
+/// on a Mac; Tacet uses the data folder on both, so the backups folder sits beside it.
 pub fn settings_dir() -> PathBuf {
     app_dir().join("data")
 }
@@ -152,7 +152,7 @@ mod imp {
     /// The free virtual cable Discord listens to.
     pub mod cable {
         pub const NAME: &str = "VB-Cable";
-        /// The end MicClean sends to: a device name containing this.
+        /// Part of the name of the end Tacet sends to.
         pub const SEND: &str = "CABLE Input";
         /// The end Discord uses as its mic.
         pub const MIC: &str = "CABLE Output";
@@ -170,7 +170,12 @@ mod imp {
             "5. Windows Settings → System → Sound → your mic: Audio enhancements off.",
         ];
 
-        /// Either end, also when renamed in Windows: as a mic, MicClean would hear itself.
+        /// The end Tacet sends to.
+        pub fn is_send(name: &str) -> bool {
+            name.contains(SEND)
+        }
+
+        /// Either end, also when renamed in Windows: as a mic, Tacet would hear itself.
         pub fn is(name: &str) -> bool {
             name.contains("CABLE") || name.contains("VB-Audio")
         }
@@ -314,36 +319,43 @@ mod imp {
 </plist>
 "#
             );
-            path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, xml).is_ok()
+            // Set at each start (see App::new): macOS may report a new login item when the file changes.
+            std::fs::read_to_string(&path).is_ok_and(|now| now == xml)
+                || path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, xml).is_ok()
         }
     }
 
-    /// MicClean's own device (mac-driver/, inside the app at Contents/PlugIns): one device,
-    /// "MicClean", whose output comes back as its input. BlackHole still counts as a cable.
+    /// Tacet's own device (mac-driver/, inside the app at Contents/PlugIns): one device,
+    /// "Tacet", whose output comes back as its input. BlackHole still counts as a cable.
     pub mod cable {
         use std::path::Path;
         use std::process::Command;
         use std::sync::Mutex;
 
-        pub const NAME: &str = "the MicClean device";
-        /// The device MicClean sends to: a name containing this.
-        pub const SEND: &str = "MicClean";
+        pub const NAME: &str = "the Tacet device";
+        /// The device Tacet sends to.
+        pub const SEND: &str = "Tacet";
         /// What Discord uses as its mic: the same device.
-        pub const MIC: &str = "MicClean";
-        pub const FOUND: &str = "The MicClean device is installed";
-        pub const MISSING: &str = "The MicClean device isn't installed";
+        pub const MIC: &str = "Tacet";
+        pub const FOUND: &str = "The Tacet device is installed";
+        pub const MISSING: &str = "The Tacet device isn't installed";
         pub const MISSING_NOTE: &str = "Other apps hear Tacet through it. Your Mac asks for your password once";
         pub const GET: &str = "Install it";
         /// Steps for connecting your voice app in Setup. Tacet sets the device to 48000 Hz itself.
         pub const STEPS: &[&str] = &[
-            "1. In your voice or recording app, set Input Device to MicClean. Not in the list? Quit and reopen that app.",
+            "1. In your voice or recording app, set Input Device to Tacet (a device installed before the new name is called MicClean). Not in the list? Quit and reopen that app.",
             "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
             "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet's Gate mutes between words.",
         ];
 
-        /// As a mic, MicClean would hear itself.
+        /// MicClean is the same device, installed before the app was renamed.
+        pub fn is_send(name: &str) -> bool {
+            name == SEND || name == "MicClean"
+        }
+
+        /// As a mic, Tacet would hear itself.
         pub fn is(name: &str) -> bool {
-            name == "MicClean" || name.contains("BlackHole")
+            is_send(name) || name.contains("BlackHole")
         }
 
         /// What the last install said, and whether the device list should be read again.
@@ -354,7 +366,7 @@ mod imp {
             *STATE.lock().unwrap() = (Some("Installing…".into()), false);
             std::thread::spawn(|| {
                 let r = install();
-                crate::logfile::line(&format!("Installing the MicClean device: {}", r.as_ref().map_or_else(|e| e.as_str(), |_| "done")));
+                crate::logfile::line(&format!("Installing the Tacet device: {}", r.as_ref().map_or_else(|e| e.as_str(), |_| "done")));
                 if r.is_ok() {
                     *STATE.lock().unwrap() = (Some("Installed. Core Audio is restarting…".into()), false);
                     // Core Audio takes a moment to come back with the new device.
@@ -385,9 +397,10 @@ mod imp {
                 .and_then(Path::parent)
                 .map(|contents| contents.join("PlugIns").join("MicClean.driver"))
                 .filter(|p| p.is_dir())
-                .ok_or("this copy of MicClean has no device in it (it's built by build-mac.sh)")?;
+                .ok_or("this copy of Tacet has no device in it (it's built by build-mac.sh)")?;
             let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
             let dir = "/Library/Audio/Plug-Ins/HAL";
+            // The file keeps its old name, so this replaces a device installed as MicClean.
             let dst = format!("{dir}/MicClean.driver");
             // Quarantine and other attributes from the download are cleared, or Core Audio may
             // refuse the copy. kickstart is refused under SIP on newer macOS, then killall
@@ -398,7 +411,7 @@ mod imp {
                 quote(&src.to_string_lossy())
             );
             // The script goes in as an argument, so no AppleScript quoting is needed.
-            let prompt = r#"do shell script (item 1 of argv) with prompt "MicClean wants to add its audio device." with administrator privileges"#;
+            let prompt = r#"do shell script (item 1 of argv) with prompt "Tacet wants to add its audio device." with administrator privileges"#;
             let out = Command::new("/usr/bin/osascript")
                 .args(["-e", "on run argv", "-e", prompt, "-e", "end run", &script])
                 .output()

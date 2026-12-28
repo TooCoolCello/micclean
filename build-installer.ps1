@@ -1,6 +1,7 @@
 # Builds the Windows release with Velopack's vpk (pinned in dotnet-tools.json; needs the .NET SDK).
-# Into dist\releases: MicClean-win-Setup.exe (the installer: per user, no admin, Start menu entry,
+# Into dist\releases: Tacet-Setup.exe (the installer: per user, no admin, Start menu entry,
 # Settings -> Apps entry), and the update feed: MicClean-<version>-full.nupkg and releases.win.json.
+# The pack id stays MicClean, the app's old name: installed copies find their updates and folder by it.
 #
 # Also dist\MicClean-Setup.exe: the bridge for copies from before Velopack (0.11 and older),
 # whose updater can only run the old setup program. It is that program with Velopack's setup
@@ -23,10 +24,10 @@ if ($LASTEXITCODE) { throw "cargo build failed" }
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 if ($env:MICCLEAN_TEST_FEED) {
-    $id, $title, $out = 'MicCleanTest', 'MicClean Test', $env:MICCLEAN_TEST_FEED
+    $id, $title, $out = 'MicCleanTest', 'Tacet Test', $env:MICCLEAN_TEST_FEED
 } else {
     # Full packages only: deltas would need the last release downloaded first (vpk download github).
-    $id, $title, $out = 'MicClean', 'MicClean', "$PSScriptRoot\dist\releases"
+    $id, $title, $out = 'MicClean', 'Tacet', "$PSScriptRoot\dist\releases"
     Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 }
 # vpk packs a whole folder: just the exe (it carries everything else inside it).
@@ -40,7 +41,8 @@ dotnet vpk pack --packId $id --packVersion $version --packDir $pack --mainExe mi
     --packTitle $title --runtime win-x64 --packAuthors TooCoolCello --icon assets\micclean.ico --shortcuts StartMenuRoot --noPortable --outputDir $out
 if ($LASTEXITCODE) { throw "vpk pack failed" }
 
-$setup = "$out\$id-win-Setup.exe"
+$setup = "$out\$($title -replace ' ')-Setup.exe"
+Move-Item "$out\$id-win-Setup.exe" $setup -Force
 $stub = [IO.File]::ReadAllBytes("$PSScriptRoot\target\release\micclean-setup.exe")
 $payload = [IO.File]::ReadAllBytes($setup)
 $bridge = [IO.File]::Create("$PSScriptRoot\dist\MicClean-Setup.exe")

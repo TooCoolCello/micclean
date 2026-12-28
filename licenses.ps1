@@ -1,4 +1,4 @@
-# Writes THIRD-PARTY-NOTICES.txt: the license files of every library compiled into MicClean,
+# Writes THIRD-PARTY-NOTICES.txt: the license files of every library compiled into Tacet,
 # read from cargo's local copy of each crate. The app shows it under Settings. Run it after
 # changing dependencies; build-installer.ps1 runs it before every release build.
 $ErrorActionPreference = 'Stop'

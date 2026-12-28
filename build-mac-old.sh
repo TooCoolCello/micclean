@@ -2,8 +2,8 @@
 # The Mac build from before Velopack, kept until it's no longer wanted: build-mac.sh is the
 # current one. A copy from this disk image doesn't update itself (only a vpk-built app does).
 #
-# Builds dist/MicClean.dmg on a Mac: MicClean.app (Apple Silicon and Intel in one binary) on a
-# disk image with an Applications shortcut to drag it onto. The app carries the MicClean audio
+# Builds dist/Tacet.dmg on a Mac: Tacet.app (Apple Silicon and Intel in one binary) on a
+# disk image with an Applications shortcut to drag it onto. The app carries the Tacet audio
 # device (mac-driver/) in Contents/PlugIns; Setup installs it from there. Needs Xcode's command
 # line tools and both Rust targets: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 #
@@ -14,8 +14,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-app=dist/MicClean.app
-rm -rf "$app" dist/dmg dist/MicClean.dmg
+app=dist/Tacet.app
+rm -rf "$app" dist/dmg dist/Tacet.dmg
 
 # The device first: it's quick, so a C mistake shows before the long Rust builds.
 driver="$app/Contents/PlugIns/MicClean.driver"
@@ -41,6 +41,6 @@ codesign --verify --strict --deep "$app"
 mkdir dist/dmg
 cp -R "$app" dist/dmg/
 ln -s /Applications dist/dmg/Applications
-hdiutil create -volname MicClean -srcfolder dist/dmg -format UDZO -ov dist/MicClean.dmg
+hdiutil create -volname Tacet -srcfolder dist/dmg -format UDZO -ov dist/Tacet.dmg
 rm -rf dist/dmg
-echo "Built dist/MicClean.dmg ($version)"
+echo "Built dist/Tacet.dmg ($version)"

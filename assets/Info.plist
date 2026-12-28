@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- MicClean.app's Info.plist. build-mac.sh fills in @VERSION@ from Cargo.toml. -->
+<!-- Tacet.app's Info.plist. build-mac.sh fills in @VERSION@ from Cargo.toml. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>MicClean</string>
+	<string>Tacet</string>
 	<key>CFBundleDisplayName</key>
-	<string>MicClean</string>
+	<string>Tacet</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.toocoolcello.micclean</string>
 	<key>CFBundleExecutable</key>
@@ -26,8 +26,8 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>MicClean cleans up your mic before Discord and other apps hear it.</string>
+	<string>Tacet cleans up your mic before Discord and other apps hear it.</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>For echo cancellation, MicClean listens to what your Mac plays, so it can take it back out of your mic.</string>
+	<string>For echo cancellation, Tacet listens to what your Mac plays, so it can take it back out of your mic.</string>
 </dict>
 </plist>

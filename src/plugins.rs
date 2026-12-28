@@ -1,12 +1,12 @@
 //! VST3, VST2 (64-bit) and CLAP effect plugins in the rack.
 //!
-//! Searching runs each plugin file in a child copy of MicClean (`--scan-plugin`), so one that
+//! Searching runs each plugin file in a child copy of Tacet (`--scan-plugin`), so one that
 //! crashes or hangs costs that file, not the app. Each plugin in the rack runs in a child copy
 //! of its own too (`--plugin-host`, see the end of win.rs): a plugin that crashes or hangs
-//! ends only that process, and MicClean carries on without it. The audio thread gets each
+//! ends only that process, and Tacet carries on without it. The audio thread gets each
 //! plugin's `Proc` through the mailbox; the GUI talks to its process through `Host`.
 //!
-//! The host is Windows only so far. On a Mac the rack has MicClean's own effects, and a plugin
+//! The host is Windows only so far. On a Mac the rack has Tacet's own effects, and a plugin
 //! in a settings file from Windows stays off.
 
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ pub struct Entry {
     /// The plugin's own settings, hex.
     pub state: String,
     /// It crashed or hung while it ran: it stays unloaded until "Try again". (Before plugins
-    /// had their own processes: it crashed MicClean.)
+    /// had their own processes: it crashed Tacet.)
     pub crashed: bool,
 }
 

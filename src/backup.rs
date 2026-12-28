@@ -116,7 +116,7 @@ fn write_safely(file: &Path, text: &str) -> std::io::Result<()> {
     fs::rename(&tmp, file)
 }
 
-/// The MicClean settings in a settings file, a backup or one a friend sent, if it is one.
+/// The Tacet settings in a settings file, a backup or one a friend sent, if it is one.
 pub fn settings_in(text: &str) -> Option<String> {
     ron::from_str::<HashMap<String, String>>(text).ok()?.remove(eframe::APP_KEY)
 }

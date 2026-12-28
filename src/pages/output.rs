@@ -61,7 +61,7 @@ impl App {
         if let Some(r) = self.rates[1].filter(|&r| r != dsp::SR as u32) {
             rate_note(ui, &self.saved.devices.output, r, &converts());
         }
-        let found = self.outputs.iter().find(|n| n.contains(cable::SEND));
+        let found = self.outputs.iter().find(|n| cable::is_send(n));
         let note = cable::note();
         match found {
             Some(c) if self.saved.devices.output != *c => ui::setting(ui, icon::INFO, cable::FOUND, &note.unwrap_or_default(), |ui| {

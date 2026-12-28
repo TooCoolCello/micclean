@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- MicClean.driver's Info.plist. build-mac.sh fills in @VERSION@ from Cargo.toml. -->
+<!-- MicClean.driver's Info.plist. build-mac.sh fills in @VERSION@ from Cargo.toml. The file and
+     its ids keep the app's old name, so installing it replaces the device people already have. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>MicClean</string>
+	<string>Tacet</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.toocoolcello.micclean.driver</string>
 	<key>CFBundleExecutable</key>

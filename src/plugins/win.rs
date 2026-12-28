@@ -446,7 +446,7 @@ impl IHostApplicationTrait for HostApp {
         }
         let dst = unsafe { &mut *name };
         dst.fill(0);
-        for (d, c) in dst.iter_mut().zip("MicClean".encode_utf16()) {
+        for (d, c) in dst.iter_mut().zip("Tacet".encode_utf16()) {
             *d = c;
         }
         kResultOk
@@ -782,8 +782,8 @@ impl ClapHost {
             host: clap_host {
                 clap_version: CLAP_VERSION,
                 host_data: null_mut(),
-                name: c"MicClean".as_ptr(),
-                vendor: c"MicClean".as_ptr(),
+                name: c"Tacet".as_ptr(),
+                vendor: c"Tacet".as_ptr(),
                 url: c"".as_ptr(),
                 version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char,
                 get_extension: Some(host_extension),
@@ -1385,7 +1385,7 @@ impl Loaded {
                     f(plugin);
                 }
                 if host.restart.swap(false, Relaxed) {
-                    // ponytail: restarts while the sound thread waits (MicClean gets those frames dry).
+                    // ponytail: restarts while the sound thread waits (Tacet gets those frames dry).
                     let mut p = self.local.lock().unwrap_or_else(|e| e.into_inner());
                     if p.started {
                         (*plugin).stop_processing.map(|f| f(plugin));
@@ -1875,13 +1875,13 @@ unsafe fn open_clap_editor(plugin: *const clap_plugin, host: &ClapHost, title: &
 // ---------------------------------------------------------------------------------------------
 // Each plugin in its own process
 //
-// MicClean starts `micclean --plugin-host <name>` for each plugin in the rack. That process
+// Tacet starts `micclean --plugin-host <name>` for each plugin in the rack. That process
 // loads the plugin and runs it as above (its main thread is the plugin's GUI thread, a second
-// thread its sound). MicClean talks to it in JSON lines on its stdin and stdout, and hands it
+// thread its sound). Tacet talks to it in JSON lines on its stdin and stdout, and hands it
 // the sound one frame at a time through shared memory `name` and two events. A plugin that
-// crashes or hangs takes only its own process down: MicClean's audio goes on without it.
+// crashes or hangs takes only its own process down: Tacet's audio goes on without it.
 
-/// What MicClean asks of a plugin process.
+/// What Tacet asks of a plugin process.
 #[derive(Serialize, Deserialize)]
 enum Cmd {
     /// The first line: which plugin, with its saved settings (hex).
@@ -1897,7 +1897,7 @@ enum Cmd {
     Quit,
 }
 
-/// What a plugin process tells MicClean.
+/// What a plugin process tells Tacet.
 #[derive(Serialize, Deserialize)]
 enum Msg {
     Ready,
@@ -1907,9 +1907,9 @@ enum Msg {
     Editor { open: bool, error: Option<String> },
 }
 
-/// The memory a plugin's sound goes through. MicClean writes a frame and its number in
+/// The memory a plugin's sound goes through. Tacet writes a frame and its number in
 /// `sent`; the plugin process works on it in place and puts the number in `done`. The buffer
-/// belongs to whoever's turn it is: MicClean's while `done == sent`, the plugin's otherwise.
+/// belongs to whoever's turn it is: Tacet's while `done == sent`, the plugin's otherwise.
 #[repr(C)]
 struct Shm {
     sent: AtomicU32,
@@ -1931,12 +1931,12 @@ struct Link {
 unsafe impl Send for Link {}
 
 impl Link {
-    /// MicClean's side: makes them.
+    /// Tacet's side: makes them.
     fn create(name: &str) -> Result<Link, String> {
         Link::make(name, true)
     }
 
-    /// The plugin process's side: opens MicClean's.
+    /// The plugin process's side: opens Tacet's.
     fn open(name: &str) -> Result<Link, String> {
         Link::make(name, false)
     }
@@ -2074,7 +2074,7 @@ impl Drop for Proc {
     }
 }
 
-/// The plugin process's sound thread: each frame MicClean hands over goes through the
+/// The plugin process's sound thread: each frame Tacet hands over goes through the
 /// plugin and back, until `quit`.
 fn serve(link: &Link, local: &Mutex<Local>, quit: &AtomicBool) {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -2088,7 +2088,7 @@ fn serve(link: &Link, local: &Mutex<Local>, quit: &AtomicBool) {
         if n == shm.done.load(Relaxed) {
             continue;
         }
-        // SAFETY: sent != done: MicClean handed this frame over and leaves it alone until done.
+        // SAFETY: sent != done: Tacet handed this frame over and leaves it alone until done.
         let buf = unsafe { &mut *shm.buf.get() };
         local.lock().unwrap_or_else(|e| e.into_inner()).process(buf);
         shm.done.store(n, Release);
@@ -2096,8 +2096,8 @@ fn serve(link: &Link, local: &Mutex<Local>, quit: &AtomicBool) {
     }
 }
 
-/// One job for every plugin process, which Windows closes with MicClean: none is left running
-/// after MicClean ends, however it ends.
+/// One job for every plugin process, which Windows closes with Tacet: none is left running
+/// after Tacet ends, however it ends.
 fn job() -> HANDLE {
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -2126,7 +2126,7 @@ enum Status {
     Died(String),
 }
 
-/// A plugin running in its own process, as MicClean's GUI sees it.
+/// A plugin running in its own process, as Tacet's GUI sees it.
 pub struct Instance {
     pub info: Info,
     /// Why its window didn't open, until it's asked again.
@@ -2378,7 +2378,7 @@ impl Host {
                 continue;
             }
             let Some(e) = entries.iter().find(|e| e.key == key && !e.crashed) else { continue };
-            let exe = self.exe.clone().or_else(|| std::env::current_exe().ok()).ok_or("MicClean can't find its own exe".to_string());
+            let exe = self.exe.clone().or_else(|| std::env::current_exe().ok()).ok_or("Tacet can't find its own exe".to_string());
             let r = exe.and_then(|exe| Instance::spawn(&exe, key, &e.info, &from_hex(&e.state)));
             if let Err(why) = &r {
                 crate::logfile::line(&format!("Plugin {} didn't load: {why}", e.info.name));
@@ -2427,7 +2427,7 @@ impl Host {
     }
 
     /// Hears from every plugin process, each frame. Returns the plugins whose process crashed
-    /// or hung, and how: they're out of the list now (MicClean marks them crashed, which keeps
+    /// or hung, and how: they're out of the list now (Tacet marks them crashed, which keeps
     /// them out until "Try again").
     pub fn idle(&mut self) -> Vec<(u32, String)> {
         let mut dead = Vec::new();
@@ -2451,7 +2451,7 @@ impl Host {
                     self.resend = true;
                 }
                 Status::Died(why) => {
-                    crate::logfile::line(&format!("Plugin {name} ended: {why}. MicClean carries on without it"));
+                    crate::logfile::line(&format!("Plugin {name} ended: {why}. Tacet carries on without it"));
                     if let (_, Ok(inst)) = self.loaded.remove(i) {
                         self.closing.push(inst);
                     }
@@ -2487,13 +2487,13 @@ impl Host {
     }
 }
 
-/// `micclean --plugin-host <name>`: runs one plugin for MicClean (see above).
+/// `micclean --plugin-host <name>`: runs one plugin for Tacet (see above).
 pub fn host_main(args: &[String]) {
     use std::io::Write;
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     // SAFETY: process-wide settings, before anything else runs. A crash just ends this process
-    // (no "stopped working" box): MicClean notices. Plugin windows draw sharp at any scaling.
+    // (no "stopped working" box): Tacet notices. Plugin windows draw sharp at any scaling.
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2536,7 +2536,7 @@ pub fn host_main(args: &[String]) {
             }
             wake_main();
         }
-        // MicClean closed our input, or ended: stop.
+        // Tacet closed our input, or ended: stop.
         let _ = tx.send(Cmd::Quit);
         wake_main();
     });
@@ -2762,7 +2762,7 @@ mod tests {
     }
 
     /// A real plugin in its own process, through Host as the app uses it: it starts, runs
-    /// sound, hands its settings over, and when its process is killed MicClean hears of it and
+    /// sound, hands its settings over, and when its process is killed Tacet hears of it and
     /// carries on dry without waiting. `cargo build --release`, then
     /// `MICCLEAN_PLUGIN=... cargo test -- --ignored own_process`.
     #[test]
@@ -2835,7 +2835,7 @@ mod tests {
         p.lock().unwrap().process(&mut x);
         assert!(t.elapsed() < Duration::from_millis(2) && x[0] == 0.25, "dry, no wait");
         drop(procs);
-        entries[0].crashed = true; // as MicClean marks it
+        entries[0].crashed = true; // as Tacet marks it
         assert!(host.sync(&[1], &mut entries).is_some_and(|p| p.is_empty()));
         host.shutdown();
     }

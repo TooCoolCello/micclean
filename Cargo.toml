@@ -51,7 +51,7 @@ ndarray = "0.15" # deep_filter takes its frames as these
 nnnoiseless = "0.5" # what src/rnn.rs is tested against
 png = "0.18" # a test writes the icon files (src/appicon.rs)
 
-# sonora with a few changes: AudioProcessingBuilder::aec3_config, so MicClean can tune the echo
+# sonora with a few changes: AudioProcessingBuilder::aec3_config, so Tacet can tune the echo
 # canceller's suppressor (sonora only exposes transparent mode), and in it and sonora-aec3 less
 # work for the same result, plus a rest while nothing plays. Each change is marked
 # "MicClean patch" in vendor/sonora/src and vendor/sonora-aec3/src.

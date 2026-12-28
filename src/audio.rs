@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 /// Input channels with their own level meter.
 pub const MAX_CH: usize = 8;
-/// A raw mic peak this close to full scale (-0.3 dBFS) is clipping before MicClean.
+/// A raw mic peak this close to full scale (-0.3 dBFS) is clipping before Tacet.
 const CLIP_LEVEL: f32 = 0.966;
 
 /// GUI <-> processing thread mailbox. The thread only ever try_locks it, and never allocates or
@@ -85,14 +85,14 @@ pub struct Shared {
 pub struct Stats {
     /// How many talking looks so far (one every 30 ms).
     pub voiced: u32,
-    /// Typical peak before MicClean's input gain, and at the output (dBFS).
+    /// Typical peak before Tacet's input gain, and at the output (dBFS).
     pub raw_peak: f32,
     pub out_peak: f32,
     /// Share of talking looks the limiter worked on.
     pub lim_busy: f32,
     /// Last time you were talking, so an automatic update waits for a pause.
     pub last_voice: Option<Instant>,
-    /// The mic's last two clips before MicClean, and the last time there were three in 10 s.
+    /// The mic's last two clips before Tacet, and the last time there were three in 10 s.
     clips: [Option<Instant>; 2],
     pub clipping: Option<Instant>,
 }
@@ -146,7 +146,7 @@ pub struct Devices {
     /// What you listen on (speakers, or open-back headphones), cancelled out of the mic:
     /// a device, or EVERYTHING. None = no echo cancellation.
     pub echo_ref: Option<String>,
-    /// Take the output for MicClean alone (exclusive mode) when it's a virtual cable, so a
+    /// Take the output for Tacet alone (exclusive mode) when it's a virtual cable, so a
     /// screen share doesn't send your voice a second time.
     #[serde(default = "yes")]
     pub exclusive_output: bool,
@@ -162,12 +162,13 @@ impl Default for Devices {
     }
 }
 
-/// The echo source that hears every app except MicClean itself (Windows' per-app loopback,
+/// The echo source that hears every app except Tacet itself (Windows' per-app loopback,
 /// Windows 10 2004 and later), so your own voice from Hear myself never lands in it.
+/// The old name stays: people's settings hold this text. echo_label shows it with the new one.
 #[cfg(windows)]
 pub const EVERYTHING: &str = "Everything you hear (except MicClean)";
-/// On a Mac: what the default output plays, MicClean's Hear myself included.
-// ponytail: cpal's tap records every app; leaving MicClean out needs an own tap (next Mac round).
+/// On a Mac: what the default output plays, Tacet's Hear myself included.
+// ponytail: cpal's tap records every app; leaving Tacet out needs an own tap (next Mac round).
 #[cfg(not(windows))]
 pub const EVERYTHING: &str = "Everything you hear";
 
@@ -184,7 +185,7 @@ pub fn default_output_name() -> Option<String> {
     d.description().ok().map(|d| d.name().to_string())
 }
 
-/// The virtual cable (VB-Cable, BlackHole on a Mac): as a mic, MicClean would hear itself.
+/// The virtual cable (VB-Cable, BlackHole on a Mac): as a mic, Tacet would hear itself.
 pub fn is_cable(name: &str) -> bool {
     crate::os::cable::is(name)
 }
@@ -254,7 +255,7 @@ fn on_error(shared: Arc<Mutex<Shared>>, dev: String) -> impl FnMut(cpal::Error) 
 }
 
 /// What the glitch count names when the processing thread fell 100 ms behind.
-const PROCESSING: &str = "MicClean (processing fell behind)";
+const PROCESSING: &str = "Tacet (processing fell behind)";
 
 /// Keeps the streams alive; dropping it stops everything (the streams first, then the threads).
 pub struct Engine {
@@ -371,7 +372,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                 info += &format!(", echo ref {ref_rate} Hz");
                 echo = Some((cons, ref_rate));
             }
-            Err(e) if name == EVERYTHING => failed.push((name.clone(), e)),
+            Err(e) if name == EVERYTHING => failed.push((crate::echo_label(name), e)),
             Err(e) => skipped(name, e, &mut missing, &mut failed),
         }
     }
@@ -1113,7 +1114,7 @@ mod tests {
             }
             out
         };
-        for (name, tuning) in [("AEC3 default", EchoCanceller3Config::default()), ("MicClean", aec3_tuning())] {
+        for (name, tuning) in [("AEC3 default", EchoCanceller3Config::default()), ("Tacet", aec3_tuning())] {
             let alone = run(&tuning, &vec![0.0; n]);
             let with = run(&tuning, &far[..n]);
             let per_s: Vec<String> = (0..n / FRAME / 100)
@@ -1157,7 +1158,7 @@ mod tests {
             .collect();
         let fars = [("friend", at_db(&take(read_wav(&std::env::var("MC_FAR").expect("MC_FAR"))), -20.0)), ("music", at_db(&music, -20.0))];
         // Add tunings to try here.
-        let tunings = [("AEC3 default", EchoCanceller3Config::default()), ("MicClean", aec3_tuning())];
+        let tunings = [("AEC3 default", EchoCanceller3Config::default()), ("Tacet", aec3_tuning())];
         println!("{:<18} {:>14} {:>22} {:>22} {:>22}", "tuning", "headphones cut", "speakers ERLE 0-3s/5s+", "double talk cut", "double talk ERLE gaps");
         for (name, tuning) in &tunings {
             let alone = through(tuning, &vec![0.0; n], &near);
@@ -1260,7 +1261,7 @@ mod tests {
         assert_eq!(f32::from_le_bytes(out), 0.25);
     }
 
-    /// What MicClean's own code in the I/O threads costs per 10 ms, tight and once every 10 ms:
+    /// What Tacet's own code in the I/O threads costs per 10 ms, tight and once every 10 ms:
     /// `cargo test --release io_cost -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1483,7 +1484,7 @@ impl DriftReader {
     }
 }
 
-/// A thread of MicClean's own (processing, or a WASAPI stream cpal can't open). Dropping it
+/// A thread of Tacet's own (processing, or a WASAPI stream cpal can't open). Dropping it
 /// stops the thread.
 pub struct Worker {
     stop: Arc<AtomicBool>,

@@ -133,7 +133,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "MicClean",
+        app_title,
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc);
@@ -439,10 +439,10 @@ fn read_saved(text: Option<&str>) -> Result<Saved, ron::error::SpannedError> {
 
 /// Visible application name (internal storage/mutex/updater stay MicClean for compatibility).
 const APP_NAME: &str = if os::TEST_FEED.is_some() { "TacetTest" } else { "Tacet" };
-/// Displays an echo reference name with Tacet branding without changing the saved string.
+/// An echo reference's name as shown: EVERYTHING's saved text still has the old app name.
 fn echo_label(name: &str) -> String {
     if name == audio::EVERYTHING {
-        "Everything you hear (except Tacet)".into()
+        name.replace("MicClean", "Tacet")
     } else {
         name.to_string()
     }
@@ -468,7 +468,7 @@ fn listen_device(outputs: &[String]) -> Option<String> {
     audio::default_output_name().filter(|n| !cable(n)).or_else(|| outputs.iter().find(|n| !cable(n)).cloned())
 }
 
-/// What echo cancellation can listen to: every app but MicClean (the default), or one device.
+/// What echo cancellation can listen to: every app but Tacet (the default), or one device.
 fn echo_choices(outputs: &[String]) -> Vec<String> {
     std::iter::once(audio::EVERYTHING.to_string()).chain(outputs.iter().cloned()).collect()
 }
@@ -733,7 +733,7 @@ struct App {
     /// How many channels the input device has, for its channel picker.
     in_channels: u16,
     /// Falling peak holds for the meters (dBFS): each input channel and the input before
-    /// MicClean's gain, and what gets sent.
+    /// Tacet's gain, and what gets sent.
     chan_hold: [f32; audio::MAX_CH],
     raw_hold: f32,
     out_hold: f32,
@@ -784,7 +784,7 @@ impl App {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
             _ => None,
         });
-        logfile::line(&format!("MicClean {} started", update::VERSION));
+        logfile::line(&format!("Tacet {} started", update::VERSION));
         let saved = cc.storage.map(load).unwrap_or_default();
         // Nothing saved yet. (No storage at all isn't one: it would turn autostart on each start.)
         let first_start = cc.storage.is_some_and(|s| s.get_string(eframe::APP_KEY).is_none());
@@ -946,6 +946,11 @@ impl App {
             if let Ok(exe) = std::env::current_exe() {
                 install::remove_legacy(&exe).iter().for_each(|n| logfile::line(n));
             }
+            // MicClean.app became Tacet.app, and the login item names the app's path: this copy's.
+            #[cfg(not(windows))]
+            if app.autostart {
+                autostart::set(true);
+            }
             // An update to this version didn't take: it isn't installed on its own again or
             // offered in a popup (Settings can still try).
             match update::failed_version() {
@@ -979,7 +984,7 @@ impl App {
         }
         if d.output.is_empty() {
             // VB-Cable's playback side is what Discord then picks up as "CABLE Output".
-            d.output = app.outputs.iter().find(|n| n.contains(os::cable::SEND)).cloned().unwrap_or_default();
+            d.output = app.outputs.iter().find(|n| os::cable::is_send(n)).cloned().unwrap_or_default();
         }
         app.restart();
         // Auto-scan plugin folders once on first start (a bar over the page shows it).
@@ -993,6 +998,10 @@ impl App {
     fn refresh_devices(&mut self) {
         self.inputs = audio::device_names(true);
         self.outputs = audio::device_names(false);
+        // The Mac device was called MicClean: once it's installed again as Tacet, your output follows.
+        if cfg!(not(windows)) && self.saved.devices.output == "MicClean" && !self.outputs.iter().any(|n| n == "MicClean") && self.outputs.iter().any(|n| n == os::cable::SEND) {
+            self.saved.devices.output = os::cable::SEND.into();
+        }
     }
 
     fn restart(&mut self) {
@@ -1006,7 +1015,7 @@ impl App {
             return; // tests never open a device
         }
         if os::TEST_FEED.is_some() && !audio::test_cables_only(&self.saved.devices) {
-            // Beside the real MicClean, a test build would take the mic and the cable from it.
+            // Beside the real Tacet, a test build would take the mic and the cable from it.
             self.status = "Test build: no audio (it plays only into the test cables CABLE-A to CABLE-D).".into();
             return;
         }
@@ -1940,6 +1949,15 @@ mod tests {
         let mut app = start(&Saved { muted: true, ..Default::default() });
         app.load_settings_file(&path);
         assert!(app.saved.muted && app.saved.setup_done);
+    }
+
+    #[test]
+    fn the_echo_choice_keeps_its_saved_text_and_shows_the_new_name() {
+        if cfg!(windows) {
+            assert_eq!(audio::EVERYTHING, "Everything you hear (except MicClean)", "people's settings hold it");
+            assert_eq!(echo_label(audio::EVERYTHING), "Everything you hear (except Tacet)");
+        }
+        assert_eq!(echo_label("MicClean"), "MicClean", "a device keeps its own name");
     }
 
     #[test]
