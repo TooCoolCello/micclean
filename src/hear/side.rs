@@ -580,6 +580,8 @@ mod tests {
         let hear = Hear { device: Some("Headphones".into()), ..Default::default() };
         let mut s = Shot::new(Saved { devices, hear, ..Default::default() }, Vec::new(), [720, 520], true);
         logic(&mut s);
+        // Here every start of the engine fails. Only a test that asks for it lets the watchdog see that.
+        s.app.next_check = Instant::now() + Duration::from_secs(3600);
         s
     }
 
@@ -874,6 +876,20 @@ mod tests {
             // Only when asked.
             s.app.try_fast(driver());
             assert!(fast(&mut s) && went(&s) == Went::Trying);
+        }
+    }
+
+    /// A driver that keeps the mic for itself, so Tacet's own sound can't start again: excused while
+    /// the PC wakes, but not for longer.
+    #[test]
+    fn an_engine_that_stays_down_is_its_fault() {
+        let mut s = tries(driver());
+        let _on = plays(&mut s);
+        s.app.side.watch.sleep();
+        for pass in 0..=5 {
+            s.app.next_check = Instant::now();
+            assert_eq!(fast(&mut s), pass < 5, "pass {pass}: {:?}", went(&s));
+            s.app.side.watch.age(Duration::from_secs(3));
         }
     }
 

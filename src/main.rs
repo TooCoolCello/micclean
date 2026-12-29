@@ -1345,8 +1345,11 @@ impl App {
         }
         if self.engine.is_none() || stalled || came_back || self.needs_restart {
             self.refresh_devices();
+            let down = self.engine.is_none();
             self.side.restarted = (stalled || self.needs_restart) && self.inputs.contains(&self.saved.devices.input);
             self.restart();
+            // Down for longer than one pass: a driver that plays may be what keeps it down.
+            self.side.restarted |= down && self.engine.is_none();
         }
     }
 
