@@ -376,7 +376,7 @@ impl App {
 
     /// Records you, then plays it back as it was and cleaned.
     fn hear(&mut self, ui: &mut egui::Ui, can_start: bool) {
-        const ABOUT: &str = "Only you hear this. Others hear silence while it plays.";
+        const ABOUT: &str = "Plays in your headphones. Others hear silence meanwhile.";
         if let Some(part) = self.record_progress.filter(|_| self.calib.is_none()) {
             block(ui, icon::RECORD, |ui, text| {
                 ui::line_at(ui, text.with_max_y(text.center().y + 4.0), Align2::LEFT_CENTER, "Recording", FontId::proportional(14.0), ui::pal(ui).text);

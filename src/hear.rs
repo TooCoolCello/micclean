@@ -319,6 +319,8 @@ impl App {
 /// What each way is, wherever you pick one.
 pub const RAW: &str = "Raw is straight from your mic, with the least delay.";
 pub const CLEANED: &str = "Cleaned is what the others hear, a little later.";
+/// A screen share takes every program's sound out of Windows' mixer, whatever it plays on.
+pub const ONLY_YOU: &str = "Only you hear this, unless you share your screen with sound.";
 
 /// Its controls, the same ones everywhere.
 impl App {
@@ -453,7 +455,7 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             self.hear_volume().show(ui);
-            ui::caption(ui, "Only you hear this");
+            ui::caption(ui, ONLY_YOU);
         });
         // Its list would close the flyout it opens from: that's on the page.
         ui::row(ui, &format!("Plays on {}", self.hear_on().map_or("your default output", |d| d)), |ui| {

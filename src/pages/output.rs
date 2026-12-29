@@ -1,7 +1,7 @@
 //! Output: what the others hear (where your clean voice goes and how loud), and what you hear.
 
 use super::*;
-use hear::{CLEANED, Channels, Fast, Faster, RAW, Way, Went};
+use hear::{CLEANED, Channels, Fast, Faster, ONLY_YOU, RAW, Way, Went};
 use os::cable;
 
 const DIRECT: &str = "Many interfaces and headsets can play your mic in your headphones by themselves (direct monitoring or sidetone). That's the fastest way there is; turn Raw off if you use it.";
@@ -87,7 +87,7 @@ impl App {
             }
         });
         ui::setting(ui, icon::COMPARE, "Raw or cleaned", &format!("{RAW} {CLEANED}"), |ui| self.hear_way(ui, false));
-        ui::setting(ui, icon::VOLUME, "Your volume", "Only you hear this", |ui| {
+        ui::setting(ui, icon::VOLUME, "Your volume", ONLY_YOU, |ui| {
             self.hear_volume().width(96.0).number_box(ui);
             ui.add_space(4.0);
             self.hear_volume().width(200.0).bare(ui);
