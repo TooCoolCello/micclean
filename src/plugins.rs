@@ -157,6 +157,7 @@ mod none {
         }
         pub fn hide_all_docked_except(&mut self, _: Option<u32>) {}
         pub fn retry(&mut self, _: u32) {}
+        pub fn put_away(&mut self) {}
         pub fn warm_up(&mut self, _: std::collections::HashSet<PathBuf>) {}
         pub fn read_ahead(&mut self, _: &std::path::Path) {}
         pub fn window_ahead(&mut self, _: u32, _: Option<isize>, _: bool) {}

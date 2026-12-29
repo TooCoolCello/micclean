@@ -29,7 +29,7 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
@@ -101,7 +101,8 @@ fn files(extra: &[PathBuf], skip: &[PathBuf]) -> Vec<File> {
 
 fn walk(dir: &Path, format: Format, out: &mut Vec<File>, depth: u32) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for path in rd.flatten().map(|e| e.path()) {
+    // A name that isn't proper text (Windows allows it) can't be saved, and nothing else would be.
+    for path in rd.flatten().map(|e| e.path()).filter(|p| p.to_str().is_some()) {
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         match (format, ext.as_deref(), meta.is_dir()) {
@@ -127,31 +128,14 @@ type Read = (Vec<Info>, bool);
 /// nothing if it failed.
 pub fn scan_main(args: &[String]) {
     use std::io::Write;
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     let (Some(f), Some(path)) = (args.first(), args.get(1)) else { return };
     let Some(format) = Format::parse(f) else { return };
-    // SAFETY: process-wide settings, before anything else runs; the output is ours alone from here.
-    let mut out = unsafe {
-        // A plugin that crashes here just ends this copy: no "stopped working" box to wait on.
-        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-        // A program the plugin starts doesn't get our output: it would keep it open after we ended,
-        // and the search would wait for more.
-        let out = GetStdHandle(STD_OUTPUT_HANDLE);
-        SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
-        SetStdHandle(STD_OUTPUT_HANDLE, null_mut());
-        std::fs::File::from_raw_handle(out)
-    };
-    // SAFETY: ends this copy at once, with no more code of the plugin's.
-    let end = || unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-    // Tacet ends a copy that hangs, unless it was closed itself meanwhile.
-    std::thread::spawn(move || {
-        std::thread::sleep(SCAN_LIMIT + Duration::from_secs(5));
-        end()
-    });
+    // SAFETY: a process-wide setting, before anything else runs. A plugin that crashes here just
+    // ends this copy: no "stopped working" box to wait on.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    let mut out = own_output();
     let lib = Lib::open(Path::new(path), format);
     let read = match lib.as_ref().map_err(String::clone).and_then(|lib| scan_file(lib)) {
         Ok(read) => Some(read),
@@ -165,8 +149,23 @@ pub fn scan_main(args: &[String]) {
     if let Some(line) = read.and_then(|read| serde_json::to_string(&read).ok()) {
         let _ = writeln!(out, "\n{line}");
     }
-    // Before the library closes: some take seconds for that, or crash.
-    end();
+    // SAFETY: ends this copy at once, before the library closes: some take seconds for that, or crash.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// This copy's output, for what it tells Tacet and nothing else. A program the plugin starts doesn't
+/// get it: it would keep it open after this copy ended, and Tacet would wait for more.
+fn own_output() -> std::fs::File {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
+    // SAFETY: our own output, which nothing else uses from here.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
+        SetStdHandle(STD_OUTPUT_HANDLE, null_mut());
+        std::fs::File::from_raw_handle(out)
+    }
 }
 
 /// The effects in one plugin file. It runs the plugin's code, so the search does this in a child
@@ -192,13 +191,15 @@ fn scan_file(lib: &Lib) -> Result<Read, String> {
 }
 
 /// Looks through the plugin folders for what changed since the last search, which left `list` and
-/// `files`. `skip`: the usual folders you removed in Settings.
+/// `files`. `skip`: the usual folders you removed in Settings. Once nobody holds it any more, it
+/// stops: the next one opens the same files.
 pub fn search(extra: Vec<PathBuf>, skip: Vec<PathBuf>, list: Vec<Info>, before: Vec<File>) -> Arc<Mutex<Search>> {
     let s = Arc::new(Mutex::new(Search { list, files: before, ..Default::default() }));
     let out = s.clone();
     std::thread::spawn(move || {
+        let alone = || Arc::strong_count(&out) == 1;
         if let Ok(exe) = std::env::current_exe() {
-            read_new(&out, files(&extra, &skip), |f| scan_child(&exe, f));
+            read_new(&out, files(&extra, &skip), |f| scan_child(&exe, f, alone));
         }
         out.lock().unwrap().done = true;
     });
@@ -298,12 +299,17 @@ fn pick(owner: Option<isize>, title: windows::core::PCWSTR, wav: bool) -> Option
 }
 
 /// Reads one file in a child process, below normal priority: your voice comes first. None if it
-/// crashed, failed or took too long.
-fn scan_child(exe: &Path, f: &File) -> Option<Read> {
+/// crashed, failed or took too long, or once `stop` says so.
+fn scan_child(exe: &Path, f: &File, stop: impl Fn() -> bool) -> Option<Read> {
     use std::io::{BufRead, BufReader};
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::RecvTimeoutError;
     use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    if stop() {
+        return None;
+    }
     let mut child = Command::new(exe)
         .args(["--scan-plugin", f.format.name()])
         .arg(&f.path)
@@ -313,11 +319,19 @@ fn scan_child(exe: &Path, f: &File) -> Option<Read> {
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .spawn()
         .ok()?;
+    // SAFETY: the job and the child's handle are live.
+    unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job(), child.as_raw_handle() as HANDLE) };
     let out = BufReader::new(child.stdout.take().expect("piped above"));
     // Read on the side, so a child that hangs can't hold this up. The plugin may print there too.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(out.split(b'\n').map_while(Result::ok).find_map(|l| serde_json::from_slice(&l).ok())));
-    let read = rx.recv_timeout(SCAN_LIMIT).ok().flatten();
+    let end = Instant::now() + SCAN_LIMIT;
+    let read = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Err(RecvTimeoutError::Timeout) if Instant::now() < end && !stop() => {}
+            read => break read.ok().flatten(),
+        }
+    };
     let _ = child.kill();
     let _ = child.wait();
     read
@@ -2181,6 +2195,8 @@ enum Status {
 /// A plugin running in its own process, as Tacet's GUI sees it.
 pub struct Instance {
     pub info: Info,
+    /// When the plugin's file was last changed, as it was loaded.
+    file: Option<SystemTime>,
     /// Why its window didn't open, until it's asked again.
     pub editor_error: Option<String>,
     proc: Arc<Mutex<Proc>>,
@@ -2252,6 +2268,7 @@ impl Instance {
         let stdin = child.stdin.take();
         Ok(Instance {
             info: Info::default(),
+            file: None,
             editor_error: None,
             proc,
             health,
@@ -2275,7 +2292,7 @@ impl Instance {
     /// Asks it to load the plugin, with its saved settings (hex). Returns at once; `poll` says
     /// when it's ready.
     fn load(&mut self, info: &Info, state: &str) {
-        self.info = info.clone();
+        (self.info, self.file) = (info.clone(), changed(&info.path));
         self.since = Instant::now();
         self.health.late.store(0, Relaxed);
         self.send(&Cmd::Load { info: info.clone(), state: state.into() });
@@ -2457,8 +2474,8 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        // Without waiting for it to be gone: Windows can take seconds over that.
         let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -2523,8 +2540,9 @@ impl Host {
                 continue;
             }
             let Some(e) = entries.iter().find(|e| e.key == key && !e.crashed) else { continue };
-            // One that isn't done going to sleep by now may hang: a new process is surer.
-            let kept = self.kept.iter().rposition(|i| i.is(&e.info) && (i.asleep.is_some() || !i.late(1))).map(|i| self.kept.remove(i));
+            // One that isn't done going to sleep by now may hang: a new process is surer. And an
+            // update may have put a new file there.
+            let kept = self.kept.iter().rposition(|i| i.is(&e.info) && i.file == changed(&e.info.path) && (i.asleep.is_some() || !i.late(1))).map(|i| self.kept.remove(i));
             let spare = || self.spare.take_if(|s| s.is_finished())?.join().ok()?.ok();
             if let Some(mut inst) = kept.or_else(spare).and_then(|mut i| i.runs().then_some(i)) {
                 inst.load(&e.info, &e.state);
@@ -2541,6 +2559,17 @@ impl Host {
         }
         let ready = self.loaded.iter().filter_map(|(k, r)| Some((*k, r.as_ref().ok().filter(|i| i.ready)?.proc.clone())));
         std::mem::take(&mut self.resend).then(|| ready.collect())
+    }
+
+    /// Other settings are loaded: every plugin starts again with what those say, and what it still
+    /// says of its own goes nowhere.
+    pub fn put_away(&mut self) {
+        self.starting.clear();
+        self.sync(&[], &mut []);
+        self.resend = true;
+        for i in self.kept.iter_mut().chain(&mut self.closing) {
+            i.asked.iter_mut().for_each(|key| *key = u32::MAX);
+        }
     }
 
     fn exe(&self) -> Result<PathBuf, String> {
@@ -2738,6 +2767,11 @@ fn read_through(file: &Path) {
     let _ = std::fs::File::open(file).and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()));
 }
 
+/// When a file was last changed.
+fn changed(file: &Path) -> Option<SystemTime> {
+    std::fs::metadata(file).ok()?.modified().ok()
+}
+
 /// The DPI of Tacet's window.
 fn dpi_of(owner: Option<isize>) -> u32 {
     owner.map_or(96, |o| unsafe { GetDpiForWindow(o as HWND) }).max(96)
@@ -2755,9 +2789,9 @@ pub fn host_main(args: &[String]) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     MAIN_TID.store(tid(), Relaxed);
+    let out = own_output();
     let say = |m: &Msg| {
-        let mut o = std::io::stdout().lock();
-        let _ = serde_json::to_string(m).map(|l| writeln!(o, "{l}").and_then(|()| o.flush()));
+        let _ = serde_json::to_string(m).map(|l| (&out).write_all((l + "\n").as_bytes()));
     };
     let Some(name) = args.first() else { return };
     // Commands arrive on their own thread, which wakes this one for each.
@@ -3034,6 +3068,15 @@ mod tests {
         host.idle(&mut entries);
         assert!(host.get(1).is_some() && entries[0].state == "aa" && entries[1].state.is_empty());
 
+        host.put_away();
+        entries[1].state = "file".into();
+        host.sync(&[1], &mut entries);
+        assert!(id(&host) == first && host.get(1).is_none(), "other settings loaded: it starts again with them");
+        says.send(Msg::State("bb".into())).unwrap();
+        says.send(Msg::Ready { file: 0.0, start: 0.0 }).unwrap();
+        host.idle(&mut entries);
+        assert!(host.get(1).is_some() && entries[1].state == "file", "its settings from before went over the loaded ones");
+
         host.loaded[0].1.as_ref().unwrap().health.late.store(1, Relaxed);
         host.sync(&[], &mut entries);
         assert!(host.kept.is_empty() && host.closing.len() == 1, "late: not kept");
@@ -3059,8 +3102,9 @@ mod tests {
         host.sync(&[5], &mut entries);
         assert!(host.loaded.is_empty() && host.starting.is_empty(), "its settings are still on their way");
         host.kept[2].since = ago(2);
-        host.sync(&[7], &mut entries);
-        assert!(host.kept.len() == KEPT && host.starting.len() == 1, "not asleep in time: a new process");
+        (host.kept[0].asked, host.kept[0].file) = (Default::default(), Some(SystemTime::UNIX_EPOCH));
+        host.sync(&[7, 3], &mut entries);
+        assert!(host.kept.len() == KEPT && host.starting.len() == 2, "not asleep in time, or another file by now: a new process");
         host.shutdown();
     }
 
@@ -3090,7 +3134,7 @@ mod tests {
         assert!(all.iter().all(|f| f.path.is_file()));
         for f in all.iter().filter(|f| f.path.to_string_lossy().contains("Nova") || f.path.to_string_lossy().contains("Pro-Q 4")) {
             let t = Instant::now();
-            let (found, _) = scan_child(&release_exe(), f).expect("not read");
+            let (found, _) = scan_child(&release_exe(), f, || false).expect("not read");
             println!("{:?} {} -> {:?} in {:?}", f.format, f.path.display(), found.iter().map(|i| &i.name).collect::<Vec<_>>(), t.elapsed());
             assert!(!found.is_empty());
         }
@@ -3149,6 +3193,27 @@ mod tests {
         s.lock().unwrap().list.iter_mut().find(|i| i.name == "old 30").unwrap().path = "bad".into();
         search(&found);
         assert_eq!(list()[0], "old 30");
+    }
+
+    /// One bad name in a plugin folder is left out (no settings would be saved with it), and a file
+    /// that hangs is let go of once its search is no longer wanted.
+    #[test]
+    fn a_search_gets_past_bad_files() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("tacet-search-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A batch file that never ends stands in for Tacet's exe.
+        let hang = dir.join("hang.cmd");
+        std::fs::write(&hang, ":a\r\n@goto a\r\n").unwrap();
+        std::fs::write(dir.join("good.dll"), "").unwrap();
+        std::fs::write(dir.join(std::ffi::OsString::from_wide(&[0xD800, 46, 100, 108, 108])), "").unwrap();
+        let mut found = Vec::new();
+        walk(&dir, Format::Vst2, &mut found, 0);
+        assert!(found.len() == 1 && found[0].path.ends_with("good.dll") && serde_json::to_string(&found).is_ok());
+        let t = Instant::now();
+        assert!(scan_child(&hang, &found[0], || t.elapsed() > Duration::from_millis(300)).is_none());
+        assert!((0.3..10.0).contains(&t.elapsed().as_secs_f32()), "{:?}", t.elapsed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Runs this thread's messages for `ms`, as a plugin process's loop would.

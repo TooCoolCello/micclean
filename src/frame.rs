@@ -1759,6 +1759,8 @@ mod tests {
         second.lock().unwrap().news = true;
         s.app.plugin_tick();
         assert!(s.app.search.is_none() && s.app.saved.plugin_list.len() == 1 && s.app.search_done.unwrap().1 == 1);
+        s.app.start_search();
+        assert!(s.app.searched.is_none(), "two searches open the same files");
     }
 
     /// The picked row comes into view above where the list fades out, or the list is at its end.

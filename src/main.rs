@@ -1980,12 +1980,14 @@ impl App {
     fn start_search(&mut self) {
         self.search_again = self.search.is_some();
         if !self.search_again {
+            self.searched = None; // what it still opens, the new one opens again
             let s = &self.saved;
             self.search = Some(plugins::search(s.plugin_dirs.clone(), s.hidden_plugin_dirs.clone(), s.plugin_list.clone(), s.plugin_files.clone()));
         }
     }
 
-    fn back_up(&self) -> Result<(), String> {
+    fn back_up(&mut self) -> Result<(), String> {
+        self.plugins.store(&mut self.saved.plugins, Duration::from_secs(1));
         backup::save(&ron::to_string(&self.saved).map_err(|e| e.to_string())?)
     }
 
@@ -2013,6 +2015,7 @@ impl App {
         loaded.hear.fast = self.saved.hear.fast.clone(); // it was tried on this PC, or wasn't
         loaded.setup_done = true;
         (loaded.easy, loaded.full_size, loaded.full_max) = (self.saved.easy, self.saved.full_size, self.saved.full_max);
+        self.plugins.put_away();
         self.saved = loaded;
         (self.smart_report, self.smart_undo, self.ask_save, self.reset_undo, self.preset_edit) = (Vec::new(), None, false, None, None);
         self.settings_toast(ui::Severity::Info, format!("Loaded {name}. Your settings from before are the newest backup."));
