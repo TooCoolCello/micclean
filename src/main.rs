@@ -1294,6 +1294,11 @@ impl App {
         app.pick_devices();
         app.restart();
         app.first_search();
+        if !app.saved.plugin_list.is_empty() || !app.saved.plugins.is_empty() {
+            // The rack's load now anyway.
+            let rack: Vec<u32> = app.saved.params.plugins().collect();
+            app.plugins.warm_up(app.saved.plugins.iter().filter(|e| !rack.contains(&e.key)).map(|e| e.info.path.clone()).collect());
+        }
         app
     }
 
@@ -1524,12 +1529,8 @@ impl App {
     /// Loads and unloads plugins as the rack changes, hands the list to the audio thread and
     /// runs their GUI-thread chores. A finished plugin search comes in here too.
     fn plugin_tick(&mut self) {
-        let wanted: Vec<u32> = self.saved.params.plugins().collect();
-        if let Some(list) = self.plugins.sync(&wanted, &mut self.saved.plugins) {
-            self.shared.lock().unwrap().new_plugins = Some(list);
-        }
         // A plugin whose process crashed or hung stays off (and unloaded) until "Try again".
-        for (key, why) in self.plugins.idle() {
+        for (key, why) in self.plugins.idle(&mut self.saved.plugins) {
             if let Some(e) = self.saved.plugins.iter_mut().find(|e| e.key == key) {
                 e.crashed = true;
                 self.plugin_crash.push((key, format!("{} ({why})", e.info.name)));
@@ -1538,6 +1539,11 @@ impl App {
             for s in self.saved.params.rack.iter_mut().flatten().filter(|s| s.fx == Fx::Plugin { key }) {
                 s.on = false;
             }
+        }
+        // After it: what's ready now goes to the audio thread at once.
+        let wanted: Vec<u32> = self.saved.params.plugins().collect();
+        if let Some(list) = self.plugins.sync(&wanted, &mut self.saved.plugins) {
+            self.shared.lock().unwrap().new_plugins = Some(list);
         }
         if let Some(found) = self.search.as_ref().and_then(|s| s.lock().unwrap().found.take()) {
             logfile::line(&format!("Plugin search found {} effects", found.len()));
@@ -2134,6 +2140,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hidden = true;
         } else if closing {
+            self.quitting = true;
             self.side.quit(); // before the last save, which tells the next start how it ended
         }
         if show {
@@ -2255,7 +2262,8 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.plugins.store(&mut self.saved.plugins);
+        // The last save waits for them longer.
+        self.plugins.store(&mut self.saved.plugins, Duration::from_millis(if self.quitting { 1000 } else { 20 }));
         // Plugins nothing uses any more (not the rack, a preset, Smart setup or an Undo).
         let s = &self.saved;
         let used: Vec<u32> = [Some(&s.params), s.smart.as_ref(), self.reset_undo.as_ref(), self.smart_undo.as_ref()]

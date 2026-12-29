@@ -14,6 +14,7 @@ impl App {
     }
 
     pub fn plugin(&mut self, ui: &mut egui::Ui, node: Node, key: u32) {
+        self.plugins.window_ahead(key, self.hwnd, ui.visuals().dark_mode);
         let can_dock = self.can_dock(ui.ctx()) && self.hwnd.is_some_and(ui::is_foreground_or_plugin);
         let entry = self.saved.plugins.iter_mut().find(|e| e.key == key);
         let (mut retry, mut again) = (false, false);

@@ -778,6 +778,13 @@ impl App {
                 _ => {}
             }
         }
+        // Its page may be next.
+        if resp.hovered()
+            && ui.input(|i| i.pointer.is_still())
+            && let Some((key, _)) = node.and_then(|n| self.plugin_of(n))
+        {
+            self.plugins.window_ahead(key, self.hwnd, ui.visuals().dark_mode);
+        }
         if resp.clicked() {
             self.goto(page);
         }
@@ -846,6 +853,9 @@ impl App {
                             let resp = ui.push_id(i, |ui| ui::menu_item(ui, !full, icon::PLUGIN, &x.name, x.format.name())).inner;
                             if resp.clicked() {
                                 plugin = Some(i);
+                            }
+                            if resp.hovered() && ui.input(|i| i.pointer.is_still()) {
+                                self.plugins.read_ahead(&x.path);
                             }
                             if !x.vendor.is_empty() {
                                 resp.on_hover_text(&x.vendor);
