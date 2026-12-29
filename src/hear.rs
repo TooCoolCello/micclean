@@ -305,6 +305,7 @@ impl App {
                 self.saved.hear.device = Some(d);
             }
         } else if !self.hears() {
+            self.refresh_devices(); // your headphones may have been plugged in since
             let last = self.saved.hear.device.take().filter(|d| self.outputs.contains(d));
             self.saved.devices.monitor = last.or_else(|| listen_device(&self.outputs));
         }
