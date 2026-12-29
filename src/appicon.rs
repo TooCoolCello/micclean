@@ -4,16 +4,12 @@
 /// The signature mint. The accent colour picked in Settings doesn't change it.
 const MINT: [f32; 3] = [126.0, 220.0, 176.0];
 const INK: [f32; 3] = [12.0, 20.0, 16.0];
-const DARK: [f32; 3] = [31.0, 44.0, 40.0];
 const AMBER: [f32; 3] = [255.0, 200.0, 90.0];
 
-/// What the logo says in the tray. Everywhere else it is Live.
+/// What the logo says in the tray. Everywhere else it is Plain.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Look {
-    /// Others can hear you.
-    Live,
-    /// Mint on dark: nothing is going out right now.
-    Quiet,
+    Plain,
     /// Struck through, on amber: muted.
     Muted,
 }
@@ -23,12 +19,8 @@ const SUPER: i32 = 4;
 /// RGBA pixels, n x n. Sizes are on a grid of 32, rounded to whole pixels, so that the staff is
 /// still five clear lines at 16 px. Only the corners and the strike are smoothed.
 pub fn rgba(look: Look, n: u32) -> Vec<u8> {
-    let (tile, sign, faint) = match look {
-        Look::Live => (MINT, INK, 0.42),
-        Look::Quiet => (DARK, MINT, 0.5),
-        Look::Muted => (AMBER, INK, 0.42),
-    };
-    let staff: [f32; 3] = std::array::from_fn(|c| tile[c] + (sign[c] - tile[c]) * faint);
+    let (tile, sign) = (if look == Look::Muted { AMBER } else { MINT }, INK);
+    let staff: [f32; 3] = std::array::from_fn(|c| tile[c] + (sign[c] - tile[c]) * 0.42);
     let size = n as f32;
     let n = n as i32;
     let px = |units: f32, least: i32| ((size * units / 32.0).round() as i32).max(least);
@@ -100,7 +92,7 @@ mod tests {
         let mut offset = 6 + 16 * ICO_SIZES.len() as u32;
         let mut images = Vec::new();
         for n in ICO_SIZES {
-            let img = png(n, &rgba(Look::Live, n));
+            let img = png(n, &rgba(Look::Plain, n));
             head.extend([n as u8, n as u8, 0, 0]); // 256 is written as 0
             head.extend(1u16.to_le_bytes());
             head.extend(32u16.to_le_bytes());
@@ -122,7 +114,7 @@ mod tests {
             let edge = (n as f32 * 0.1).round() as usize;
             let tile = n as usize - 2 * edge;
             let mut all = vec![0; (n * n * 4) as usize];
-            for (y, row) in rgba(Look::Live, tile as u32).chunks(tile * 4).enumerate() {
+            for (y, row) in rgba(Look::Plain, tile as u32).chunks(tile * 4).enumerate() {
                 all[((y + edge) * n as usize + edge) * 4..][..tile * 4].copy_from_slice(row);
             }
             let data = png(n, &all);
@@ -153,7 +145,7 @@ mod tests {
     #[test]
     fn the_logo_has_its_staff_at_every_size() {
         for n in [16, 20, 24, 32, 36, 40, 48, 64, 128, 256] {
-            let px = rgba(Look::Live, n);
+            let px = rgba(Look::Plain, n);
             let at = |x: u32, y: u32| &px[((y * n + x) * 4) as usize..][..4];
             assert_eq!(at(0, 0)[3], 0, "{n}: the corner is see-through");
             assert_eq!(at(n / 2, 1), [126, 220, 176, 255], "{n}: mint");
@@ -169,7 +161,7 @@ mod tests {
     /// draws them again.
     #[test]
     fn the_icon_files_are_current() {
-        let logo = png(256, &rgba(Look::Live, 256));
+        let logo = png(256, &rgba(Look::Plain, 256));
         for (name, want) in [("micclean.ico", ico()), ("micclean.icns", icns()), ("logo.png", logo)] {
             let path = format!("{}/assets/{name}", env!("CARGO_MANIFEST_DIR"));
             if std::env::var_os("WRITE_ICONS").is_some() {

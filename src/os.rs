@@ -97,6 +97,22 @@ mod imp {
         unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32
     }
 
+    /// Windows' accent colour (Settings, Personalization, Colors) as its own apps use it: a light
+    /// shade in dark mode, a dark one in light.
+    pub fn accent() -> Option<[u32; 2]> {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, value) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"), wide("AccentPalette"));
+        // Eight colours, light to dark, as red, green, blue and a spare byte.
+        let (mut c, mut size) = ([0u8; 32], 32u32);
+        // SAFETY: NUL-terminated names, and at most `size` bytes written into `c`.
+        let e = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), c.as_mut_ptr().cast(), &mut size)
+        };
+        let shade = |i: usize| u32::from_be_bytes([0, c[i * 4], c[i * 4 + 1], c[i * 4 + 2]]);
+        (e == 0 && size == 32).then(|| [shade(1), shade(4)])
+    }
+
     /// "Start with Windows" = a value under the per-user Run key, written with reg.exe.
     pub mod autostart {
         use std::os::windows::process::CommandExt;
@@ -268,6 +284,10 @@ mod imp {
         let mut cmd = Command::new("/usr/bin/open");
         cmd.args(["-b", "com.apple.audio.AudioMIDISetup"]);
         run(cmd);
+    }
+
+    pub fn accent() -> Option<[u32; 2]> {
+        None
     }
 
     /// How many pixels wide the menu bar draws its icons: 18 points, on a Retina screen.

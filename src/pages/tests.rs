@@ -270,9 +270,9 @@ fn the_licenses_are_broken_at_spaces() {
 #[test]
 fn the_look_and_the_plugin_folders_can_be_changed() {
     let mut s = shot(Page::Settings, [1320, 1300]);
-    click(&mut s, "Mint");
+    click(&mut s, "Graphite");
     click(&mut s, "Light");
-    assert!(s.app.saved.accent == ui::Accent::Mint && s.app.saved.theme == egui::ThemePreference::Light);
+    assert!(s.app.saved.accent_color == ui::Accent::Graphite && s.app.saved.theme == egui::ThemePreference::Light);
     if plugins::SUPPORTED {
         s.app.saved.plugin_dirs = vec!["C:/My plugins".into()];
         click(&mut s, "Plugin folders");

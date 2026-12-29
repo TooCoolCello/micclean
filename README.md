@@ -48,10 +48,9 @@ The Mac version is new and untested so far; it has everything except plugins.
   in and out
 - Mute stays on through a restart or an update, until you unmute
 - Presets for the whole sound, and undo for everything
-- Dark or light like Windows, with a blue, mint or graphite accent
+- Dark or light like Windows, in mint, blue, graphite or Windows' own accent colour
 - Lives in the tray, can start with Windows, reconnects if the mic is unplugged
-- The logo in the tray shows what others get: mint while they can hear you, dark while nothing goes
-  out, amber and struck through while you're muted
+- The logo in the tray is mint, and amber and struck through while you're muted
 
 ## Easy view and Detailed view
 

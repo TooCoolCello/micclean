@@ -6,8 +6,10 @@ mod backup;
 mod clips;
 mod dfn;
 mod dsp;
+mod follow;
 mod frame;
 mod graphs;
+mod hear;
 #[cfg(windows)]
 mod install;
 mod logfile;
@@ -197,7 +199,9 @@ struct Saved {
     plugins_scanned: bool,
     /// Default plugin folders the user explicitly removed in Settings.
     hidden_plugin_dirs: Vec<std::path::PathBuf>,
-    accent: ui::Accent,
+    /// (Test builds before 0.14.0 had an `accent`, blue unless changed. It's left unread.)
+    accent_color: ui::Accent,
+    hear: hear::Hear,
     theme: egui::ThemePreference,
     /// The preset picked last, by name: the title bar shows it, and whether it was changed since.
     last_preset: String,
@@ -699,7 +703,7 @@ struct App {
     playback: Option<(cpal::Stream, Instant)>,
     tray: Option<TrayIcon>,
     /// The tray's logo per Look.
-    tray_icons: [Option<tray_icon::Icon>; 3],
+    tray_icons: [Option<tray_icon::Icon>; 2],
     /// When it may change again.
     next_dot: Instant,
     tray_events: Receiver<TrayIconEvent>,
@@ -771,6 +775,7 @@ struct App {
     /// What the last Smart setup changed (or why it couldn't), and the settings from before it.
     smart_report: Vec<String>,
     smart_undo: Option<Params>,
+    hearing: hear::Hearing,
     /// Windows' rate for the input, output and monitor devices, looked up on each restart.
     rates: [Option<u32>; 3],
     /// How many channels the input device has, for its channel picker.
@@ -877,11 +882,11 @@ impl App {
             let _ = tx.send(e);
             wake();
         }));
-        let tray_icons = [Look::Live, Look::Quiet, Look::Muted].map(|look| {
+        let tray_icons = [Look::Plain, Look::Muted].map(|look| {
             let n = os::tray_px();
             tray_icon::Icon::from_rgba(appicon::rgba(look, n), n, n).ok()
         });
-        let tray_shows = if saved.muted { Look::Muted } else { Look::Quiet };
+        let tray_shows = if saved.muted { Look::Muted } else { Look::Plain };
         // No tray (e.g. no shell running) just means closing the window quits.
         let mut tray = TrayIconBuilder::new().with_tooltip(tray_tip(tray_shows)).with_menu(Box::new(menu)).with_menu_on_left_click(false);
         if let Some(icon) = &tray_icons[tray_shows as usize] {
@@ -972,6 +977,7 @@ impl App {
             calib: None,
             smart_report: Vec::new(),
             smart_undo: None,
+            hearing: Default::default(),
             rates: [None; 3],
             in_channels: 1,
             chan_hold: [-120.0; audio::MAX_CH],
@@ -1309,16 +1315,9 @@ impl App {
         }
     }
 
-    /// The tray's logo says what the window says: only mint while others can hear you.
+    /// The tray's logo is mint, and says when you're muted.
     fn tray_look(&self) -> Look {
-        let m = self.live_meters();
-        match self.live(&m).0 {
-            Live::Muted => Look::Muted,
-            Live::Bypassed => Look::Live,
-            // `gate_shut` waits for the gate's release, and nothing wakes the app at its end.
-            Live::On if m.gate_open || !self.saved.params.gate => Look::Live,
-            _ => Look::Quiet,
-        }
+        if self.live(&self.live_meters()).0 == Live::Muted { Look::Muted } else { Look::Plain }
     }
 
     /// Why nothing goes out although nobody pressed Mute.
@@ -1988,7 +1987,7 @@ impl eframe::App for App {
         if ctx.options(|o| o.theme_preference) != self.saved.theme {
             ctx.set_theme(self.saved.theme);
         }
-        ui::set_accent(&ctx, self.saved.accent);
+        ui::set_accent(&ctx, self.saved.accent_color);
 
         self.viz = !self.hidden;
         let dt = ctx.input(|i| i.unstable_dt);
@@ -2126,6 +2125,15 @@ mod tests {
         assert_eq!(p.input_gain_db, 6.0, "the gate's Suggest leaves the gain alone");
     }
 
+    /// Mint is the default since 0.14.0; the test builds before it saved a blue nobody had picked.
+    #[test]
+    fn an_older_test_build_turns_mint_and_keeps_the_rest() {
+        let s: Saved = ron::from_str("(accent:Blue,theme:Dark,muted:true)").unwrap();
+        assert!(s.accent_color == ui::Accent::Mint && s.theme == egui::ThemePreference::Dark && s.muted);
+        let s: Saved = ron::from_str("(accent_color:Windows,hear:(raw:true))").unwrap();
+        assert!(s.accent_color == ui::Accent::Windows && s.hear == hear::Hear { raw: true, ..Default::default() });
+    }
+
     #[test]
     fn a_preset_changes_the_style_but_keeps_what_smart_setup_measured() {
         // Presets made on a first start, before Smart setup ran.
@@ -2225,7 +2233,7 @@ mod tests {
         let app = start(&Saved { muted: true, setup_done: true, ..Default::default() });
         assert!(app.saved.muted && app.shared.lock().unwrap().mute_sent && app.tray_shows == Look::Muted);
         let app = start(&Saved::default());
-        assert!(!app.saved.muted && !app.shared.lock().unwrap().mute_sent && app.tray_shows == Look::Quiet);
+        assert!(!app.saved.muted && !app.shared.lock().unwrap().mute_sent && app.tray_shows == Look::Plain);
         // Someone's settings file, or a backup, neither mutes you nor puts you on air.
         let path = std::env::temp_dir().join("tacet-mute-test.ron");
         let file = std::collections::HashMap::from([(eframe::APP_KEY, ron::to_string(&Saved::default()).unwrap())]);

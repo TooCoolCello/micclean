@@ -11,7 +11,7 @@
 //!          first1, first2 or first3 for its first steps
 //! MC_STATE what [Shot::state] does once the recording has played, ' ' between several: "muted tuned"
 //! MC_SIZE  1320x820 (Easy view 440x620), in points; MC_SCALE=1.5 paints that many pixels per point
-//! MC_LIGHT=1 for the light theme; MC_ACCENT=mint or graphite; MC_HEAR=1 turns Hear myself on
+//! MC_LIGHT=1 for the light theme; MC_ACCENT=blue, graphite or windows; MC_HEAR=clean or raw turns Hear myself on
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
 //!          "move 700,400; click 700,400; rclick 700,400; dclick 700,400; drag 700,400 760,350;
 //!          press 700,400; release 700,400; scroll 700,400 -3; key Escape; type 1200; wait 0.5"
@@ -390,14 +390,17 @@ fn screenshot() {
     let clip = dsp::tests::read_wav(&var("MC_WAV").unwrap_or("tests/fixtures/pink.wav".into()));
     let mut devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Default::default() };
     devices.monitor = var("MC_HEAR").map(|_| "Headphones".into());
-    let saved = Saved { params, devices, ..Default::default() };
+    let hear = hear::Hear { raw: var("MC_HEAR").as_deref() == Some("raw"), ..Default::default() };
+    let saved = Saved { params, devices, hear, ..Default::default() };
     let mut s = Shot::new(saved, clip, [w.parse().unwrap(), h.parse().unwrap()], var("MC_LIGHT").is_none());
-    s.app.saved.accent = match var("MC_ACCENT").as_deref() {
-        None | Some("blue") => ui::Accent::Blue,
-        Some("mint") => ui::Accent::Mint,
+    s.app.saved.accent_color = match var("MC_ACCENT").as_deref() {
+        None | Some("mint") => ui::Accent::Mint,
+        Some("blue") => ui::Accent::Blue,
+        Some("windows") => ui::Accent::Windows,
         Some("graphite") => ui::Accent::Graphite,
         Some(a) => panic!("no such accent: {a}"),
     };
+    s.app.hearing.delay = var("MC_HEAR").map(|h| if h == "raw" { 3.4 } else { 36.0 });
     s.zoom(var("MC_SCALE").map_or(1.0, |s| s.parse().unwrap()));
     s.app.saved.easy = easy;
     if easy {

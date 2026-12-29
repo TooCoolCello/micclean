@@ -1501,16 +1501,9 @@ mod tests {
         let mut s = shot(Params { gate: false, ..Params::default() }, false, [1320, 820]);
         let state = |s: &crate::shot::Shot| s.app.live(&s.app.meters);
         assert_eq!(state(&s).0, Live::On);
-        // The tray says the same: mint only while something goes out, never while muted.
-        let tray = |s: &mut crate::shot::Shot| {
-            [true, false].map(|open| {
-                s.app.meters.gate_open = open;
-                s.app.tray_look()
-            })
-        };
-        assert_eq!(tray(&mut s), [Look::Live, Look::Live]);
+        // The tray's logo is mint also between words, but never while muted.
         s.app.saved.params.gate = true;
-        assert_eq!(tray(&mut s), [Look::Live, Look::Quiet]);
+        assert_eq!(s.app.tray_look(), Look::Plain);
         s.app.saved.params.gate = false;
         s.app.saved.params.bypass = true;
         assert_eq!(state(&s).0, Live::Bypassed);
@@ -1519,7 +1512,7 @@ mod tests {
         assert_eq!(s.app.out_db(&Meters { out_db: -10.0, ..Default::default() }), -60.0);
         s.app.saved.muted = true;
         assert_eq!((state(&s).0, state(&s).1), (Live::Muted, "Muted by you"));
-        assert_eq!(tray(&mut s), [Look::Muted, Look::Muted]);
+        assert_eq!(s.app.tray_look(), Look::Muted);
         s.app.saved.devices.output.clear();
         assert_eq!(state(&s).0, Live::Problem);
     }

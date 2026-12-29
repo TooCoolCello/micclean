@@ -7,10 +7,10 @@ use eframe::egui::{
     Theme, Ui, Vec2, WidgetInfo,
 };
 use eframe::egui::epaint::text::{FontTweak, VariationCoords};
-use crate::appicon;
+use crate::{appicon, os};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 /// Cached reduced-motion flag (Windows SPI_GETCLIENTAREAANIMATION == 0).
 static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
@@ -158,13 +158,52 @@ icons! {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
-    Blue,
     Mint,
+    /// The one picked in Windows, also when it changes.
+    Windows,
+    Blue,
     Graphite,
 }
 
-/// What [Palette::of] reads. One window, one accent.
-static ACCENT: AtomicU8 = AtomicU8::new(0);
+/// An accent, and what's written on it: in dark, then in light.
+type Hues = [(u32, u32); 2];
+
+impl Accent {
+    fn hues(self) -> Hues {
+        let (dark, light) = match self {
+            Accent::Mint => (0x7edcb0, 0x2f6b50),
+            Accent::Blue => (0x4cc2ff, 0x005fb8),
+            Accent::Graphite => (0xd0d0d0, 0x4c4c4c),
+            Accent::Windows => match os::accent() {
+                // A black or gray one: the graphs need it to stand out from their own grays.
+                Some([c, _]) if [16, 8].iter().all(|s| (c >> s & 255).abs_diff(c & 255) < 24) => return Accent::Graphite.hues(),
+                Some([dark, light]) => return [readable(dark, 0x202020), readable(light, 0xf3f3f3)],
+                None => return Accent::Mint.hues(),
+            },
+        };
+        [(dark, 0x000000), (light, 0xffffff)]
+    }
+}
+
+fn rgb(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// How well one colour reads on another: 1 to 21, as WCAG counts it.
+fn contrast(a: u32, b: u32) -> f32 {
+    let light = |c: u32| 0.05 + egui::Rgba::from(rgb(c)).intensity();
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+/// Any colour, moved away from the window's until text in it can be read there (Windows allows a
+/// black accent), and black or white, whichever reads better on it.
+fn readable(color: u32, window: u32) -> (u32, u32) {
+    let away = if contrast(window, 0xffffff) > contrast(window, 0) { 255.0 } else { 0.0 };
+    let mix = |t: f32| [16, 8, 0].iter().map(|s| ((color >> s & 255) as f32 * (1.0 - t) + away * t).round() as u32 * (1 << s)).sum();
+    let c = (0..=20).map(|i| mix(i as f32 / 20.0)).find(|&c| contrast(c, window) >= 4.5).unwrap_or(color);
+    (c, if contrast(c, 0) > contrast(c, 0xffffff) { 0 } else { 0xffffff })
+}
 
 /// The colours of one theme and accent. Many are see-through: they go over mica or a card.
 pub struct Palette {
@@ -213,29 +252,23 @@ pub struct Palette {
     pub thumb: Color32,
 }
 
-static PALETTES: LazyLock<[Palette; 6]> = LazyLock::new(|| {
-    let all = [Accent::Blue, Accent::Mint, Accent::Graphite];
-    std::array::from_fn(|i| Palette::make(i < 3, all[i % 3]))
-});
+/// The accent in use with its two palettes, dark and light. One window, one accent.
+static PALETTES: LazyLock<RwLock<(Hues, &'static [Palette; 2])>> = LazyLock::new(|| RwLock::new(palettes(Accent::default().hues())));
+
+/// Never freed: a few hundred bytes each time someone picks another colour.
+fn palettes(hues: Hues) -> (Hues, &'static [Palette; 2]) {
+    (hues, Box::leak(Box::new([Palette::make(true, hues[0]), Palette::make(false, hues[1])])))
+}
 
 impl Palette {
     pub fn of(dark: bool) -> &'static Self {
-        &PALETTES[ACCENT.load(Ordering::Relaxed) as usize % 3 + if dark { 0 } else { 3 }]
+        &PALETTES.read().unwrap().1[if dark { 0 } else { 1 }]
     }
 
-    fn make(dark: bool, accent: Accent) -> Self {
-        let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    fn make(dark: bool, (accent, on_accent): (u32, u32)) -> Self {
         let a = |alpha: f32| (alpha * 255.0).round() as u8;
         let white = |alpha: f32| Color32::from_white_alpha(a(alpha));
         let black = |alpha: f32| Color32::from_black_alpha(a(alpha));
-        let (accent, on_accent) = match (accent, dark) {
-            (Accent::Blue, true) => (0x4cc2ff, 0x000000),
-            (Accent::Blue, false) => (0x005fb8, 0xffffff),
-            (Accent::Mint, true) => (0x7edcb0, 0x000000),
-            (Accent::Mint, false) => (0x2f6b50, 0xffffff),
-            (Accent::Graphite, true) => (0xd0d0d0, 0x000000),
-            (Accent::Graphite, false) => (0x4c4c4c, 0xffffff),
-        };
         let (accent, on_accent) = (rgb(accent), rgb(on_accent));
         if dark {
             Self {
@@ -406,7 +439,9 @@ fn tabular_digits(font: &mut [u8]) -> Option<()> {
 
 /// Picks the accent, for our own controls and for stray stock ones.
 pub fn set_accent(ctx: &egui::Context, accent: Accent) {
-    if ACCENT.swap(accent as u8, Ordering::Relaxed) != accent as u8 {
+    let hues = accent.hues();
+    if PALETTES.read().unwrap().0 != hues {
+        *PALETTES.write().unwrap() = palettes(hues);
         restyle(ctx);
     }
 }
@@ -568,7 +603,7 @@ pub fn draw_logo(ui: &mut Ui, size: f32) -> Response {
     let n = (size * ppp).round() as usize;
     let id = egui::Id::unique(("logo", n));
     let logo = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let px = appicon::rgba(appicon::Look::Live, n as u32);
+        let px = appicon::rgba(appicon::Look::Plain, n as u32);
         let image = egui::ColorImage::from_rgba_unmultiplied([n, n], &px);
         let logo = ui.ctx().load_texture("logo", image, egui::TextureOptions::NEAREST);
         ui.data_mut(|d| d.insert_temp(id, logo.clone()));
@@ -2158,6 +2193,25 @@ pub fn handle_window_resize(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows' accent can be anything, black too.
+    #[test]
+    fn any_accent_can_be_read() {
+        for c in [0x000000, 0xffffff, 0x767676, 0xffff00, 0x0000ff, 0x6b6b6b, 0xe81123] {
+            for window in [0x202020, 0xf3f3f3] {
+                let (accent, on) = readable(c, window);
+                assert!(contrast(accent, window) >= 4.5 && contrast(accent, on) >= 4.5, "{c:06x} on {window:06x}: {accent:06x}, {on:06x}");
+            }
+        }
+        assert_eq!(readable(0x4cc2ff, 0x202020), (0x4cc2ff, 0), "one that reads well stays as it is");
+        let mint = Accent::default().hues();
+        assert!([Accent::Mint, Accent::Blue, Accent::Graphite].iter().all(|a| a.hues().iter().zip([0x202020, 0xf3f3f3]).all(|(h, w)| contrast(h.0, w) >= 4.5)));
+        assert_eq!(mint, Accent::Mint.hues());
+        // On Windows it is there to be read, and never keeps the window from its colours.
+        Accent::Windows.hues();
+        #[cfg(windows)]
+        assert!(os::accent().is_some());
+    }
 
     #[test]
     fn a_typed_value_is_read_in_the_sliders_unit() {
