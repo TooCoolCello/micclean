@@ -89,14 +89,15 @@ pub struct File {
     pub time: u64,
     /// The way it was read (win::READER).
     pub reader: u32,
-    /// Open it again next time all the same: it failed, or its list can change while it doesn't.
+    /// Open it again next time all the same, after the search is done: it failed, or its list can
+    /// change while it doesn't.
     pub again: bool,
     pub format: Format,
     pub path: PathBuf,
 }
 
-/// A search in progress: files opened of those to open, the folder it is in, and the list and the
-/// files as they are by now.
+/// A search in progress: files opened of those that are new, the folder it is in, and the list (in
+/// any order) and the files as they are by now.
 #[derive(Default)]
 pub struct Search {
     pub progress: (usize, usize),
@@ -105,6 +106,7 @@ pub struct Search {
     pub files: Vec<File>,
     /// The list or the files changed since this was last cleared.
     pub news: bool,
+    /// All that is new is read. Files to open again can still change the list.
     pub done: bool,
 }
 

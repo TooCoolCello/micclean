@@ -126,20 +126,47 @@ type Read = (Vec<Info>, bool);
 /// `micclean --scan-plugin <vst3|vst2|clap> <file>`: prints the file's `Read` as a line of JSON, or
 /// nothing if it failed.
 pub fn scan_main(args: &[String]) {
+    use std::io::Write;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
-    // A plugin that crashes here just ends this copy: no "stopped working" box to wait on.
-    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     let (Some(f), Some(path)) = (args.first(), args.get(1)) else { return };
     let Some(format) = Format::parse(f) else { return };
+    // SAFETY: process-wide settings, before anything else runs; the output is ours alone from here.
+    let mut out = unsafe {
+        // A plugin that crashes here just ends this copy: no "stopped working" box to wait on.
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        // A program the plugin starts doesn't get our output: it would keep it open after we ended,
+        // and the search would wait for more.
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
+        SetStdHandle(STD_OUTPUT_HANDLE, null_mut());
+        std::fs::File::from_raw_handle(out)
+    };
+    // SAFETY: ends this copy at once, with no more code of the plugin's.
+    let end = || unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // Tacet ends a copy that hangs, unless it was closed itself meanwhile.
+    std::thread::spawn(move || {
+        std::thread::sleep(SCAN_LIMIT + Duration::from_secs(5));
+        end()
+    });
     let lib = Lib::open(Path::new(path), format);
     let read = match lib.as_ref().map_err(String::clone).and_then(|lib| scan_file(lib)) {
-        Ok(read) => read,
+        Ok(read) => Some(read),
         // No plugin at all, or a 32-bit one: that stays so.
-        Err(e) if e.starts_with("Not a ") || e.contains("os error 193") => (Vec::new(), false),
-        Err(e) => return eprintln!("{e}"),
+        Err(e) if e.starts_with("Not a ") || e.contains("os error 193") => Some((Vec::new(), false)),
+        Err(e) => {
+            eprintln!("{e}");
+            None
+        }
     };
+    if let Some(line) = read.and_then(|read| serde_json::to_string(&read).ok()) {
+        let _ = writeln!(out, "\n{line}");
+    }
     // Before the library closes: some take seconds for that, or crash.
-    println!("\n{}", serde_json::to_string(&read).unwrap_or_default());
+    end();
 }
 
 /// The effects in one plugin file. It runs the plugin's code, so the search does this in a child
@@ -157,11 +184,7 @@ fn scan_file(lib: &Lib) -> Result<Read, String> {
                 (list, about.flags & PFactoryInfo_::FactoryFlags_::kClassesDiscardable != 0)
             }
             Format::Clap => (clap_descriptors(lib)?, false),
-            Format::Vst2 => {
-                let list = vst2::list(lib)?;
-                let shell = list.iter().any(|(uid, ..)| uid.starts_with("shell:"));
-                (list, shell)
-            }
+            Format::Vst2 => vst2::list(lib)?,
         }
     };
     let info = |(uid, name, vendor)| Info { format: lib.format, path: lib.path.clone(), uid, name, vendor };
@@ -183,31 +206,43 @@ pub fn search(extra: Vec<PathBuf>, skip: Vec<PathBuf>, list: Vec<Info>, before: 
 }
 
 /// Reads those of `found` that aren't in the search's `files` just so, several at a time, and
-/// brings its list up to date after each. What takes long comes last: files that failed before,
-/// then big ones. One that fails keeps what it had in the list.
+/// brings its list up to date after each. The big ones come last. Then the search is done, but
+/// those that are only opened again (they failed before, or are shells) are still to come: they can
+/// take long and seldom have anything new. One that fails keeps what it had in the list.
 fn read_new(s: &Mutex<Search>, found: Vec<File>, read: impl Fn(&File) -> Option<Read> + Sync) {
-    let new = {
+    let mut open = Vec::new();
+    {
         let mut s = s.lock().unwrap();
-        let before = std::mem::take(&mut s.files);
         s.list.retain(|i| found.iter().any(|f| f.path == i.path));
-        let (known, mut new): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| before.contains(f));
-        new.sort_by_key(|f| (before.iter().any(|b| b.again && b.path == f.path), f.size));
-        (s.files, s.progress, s.news) = (known, (0, new.len()), true);
-        new
-    };
+        let before = std::mem::take(&mut s.files);
+        for mut f in found {
+            let known = before.iter().find(|b| (b.size, b.time, b.reader, &b.path) == (f.size, f.time, f.reader, &f.path));
+            if let Some(b) = known {
+                f.again = b.again;
+                s.files.push(f.clone());
+            }
+            if known.is_none() || f.again {
+                open.push(f);
+            }
+        }
+        open.sort_by_key(|f| (f.again, f.size));
+        s.progress = (0, open.iter().filter(|f| !f.again).count());
+        (s.done, s.news) = (s.progress.1 == 0, true);
+    }
     let next = AtomicUsize::new(0);
     let work = || {
-        while let Some(f) = new.get(next.fetch_add(1, Relaxed)) {
+        while let Some(f) = open.get(next.fetch_add(1, Relaxed)) {
             s.lock().unwrap().current_dir = f.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
             let got = read(f);
             let mut s = s.lock().unwrap();
+            s.files.retain(|b| b.path != f.path);
             s.files.push(File { again: got.as_ref().is_none_or(|(_, again)| *again), ..f.clone() });
             if let Some((list, _)) = got {
                 s.list.retain(|i| i.path != f.path);
                 s.list.extend(list);
-                s.list.sort_by_cached_key(|i| (i.name.to_lowercase(), i.format));
             }
-            s.progress.0 += 1;
+            s.progress.0 += usize::from(!f.again);
+            s.done = s.progress.0 == s.progress.1;
             s.news = true;
         }
     };
@@ -216,6 +251,9 @@ fn read_new(s: &Mutex<Search>, found: Vec<File>, read: impl Fn(&File) -> Option<
 
 /// How many files are read at a time. Twelve were no faster on 8 cores.
 const AT_ONCE: usize = 8;
+
+/// How long reading one file may take: a licence window nobody sees would wait for good.
+const SCAN_LIMIT: Duration = Duration::from_secs(20);
 
 /// Windows' own folder picker, owned by `owner`. None if cancelled.
 pub fn pick_folder(owner: Option<isize>) -> Option<PathBuf> {
@@ -260,7 +298,7 @@ fn pick(owner: Option<isize>, title: windows::core::PCWSTR, wav: bool) -> Option
 }
 
 /// Reads one file in a child process, below normal priority: your voice comes first. None if it
-/// crashed, failed or took over 20 s (a licence window nobody sees).
+/// crashed, failed or took too long.
 fn scan_child(exe: &Path, f: &File) -> Option<Read> {
     use std::io::{BufRead, BufReader};
     use std::os::windows::process::CommandExt;
@@ -279,7 +317,7 @@ fn scan_child(exe: &Path, f: &File) -> Option<Read> {
     // Read on the side, so a child that hangs can't hold this up. The plugin may print there too.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(out.split(b'\n').map_while(Result::ok).find_map(|l| serde_json::from_slice(&l).ok())));
-    let read = rx.recv_timeout(Duration::from_secs(20)).ok().flatten();
+    let read = rx.recv_timeout(SCAN_LIMIT).ok().flatten();
     let _ = child.kill();
     let _ = child.wait();
     read
@@ -2713,17 +2751,19 @@ mod tests {
     fn a_search_opens_what_is_new() {
         let file = |name: &str, size| File { size, time: 1, reader: READER, again: false, format: Format::Vst3, path: name.into() };
         let s = Mutex::new(Search::default());
-        // What was opened, and how long the list was when "bad" was. Each file but "none" has one
-        // effect, named after it and its size.
+        // What was opened, and when "bad" was: how long the list was, whether the search was done
+        // and whether it still knew "bad". Each file but "none" has one effect, named after it and
+        // its size.
         let search = |found: &[File]| {
-            let (opened, bad) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+            let (opened, bad) = (Mutex::new(Vec::new()), Mutex::new((0, false, false)));
             read_new(&s, found.to_vec(), |f| {
                 let name = f.path.to_str().unwrap();
                 opened.lock().unwrap().push(name.to_string());
                 let one = Info { format: f.format, path: f.path.clone(), uid: String::new(), name: format!("{name} {}", f.size), vendor: String::new() };
                 match name {
                     "bad" => {
-                        bad.store(s.lock().unwrap().list.len(), Relaxed);
+                        let s = s.lock().unwrap();
+                        *bad.lock().unwrap() = (s.list.len(), s.done, s.files.iter().any(|b| b.again && b.path == f.path));
                         None
                     }
                     "none" => Some((vec![], false)),
@@ -2732,22 +2772,30 @@ mod tests {
             });
             let mut opened = opened.into_inner().unwrap();
             opened.sort();
-            (opened, bad.into_inner())
+            assert!(s.lock().unwrap().done);
+            (opened, bad.into_inner().unwrap())
         };
-        let list = || s.lock().unwrap().list.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let list = || {
+            let mut list: Vec<_> = s.lock().unwrap().list.iter().map(|i| i.name.clone()).collect();
+            list.sort();
+            list
+        };
         let mut found = vec![file("bad", 1), file("none", 2), file("old", 3), file("same", 4), file("shell", 5)];
-        assert_eq!(search(&found).0, ["bad", "none", "old", "same", "shell"]);
+        let (opened, bad) = search(&found);
+        assert_eq!((opened, bad.1), (["bad", "none", "old", "same", "shell"].map(String::from).to_vec(), false));
         assert_eq!(list(), ["old 3", "same 4", "shell 5"]);
-        assert_eq!(search(&found).0, ["bad", "shell"], "nothing new");
+        // Nothing new: it is done before it opens those two again, and one cut short here knows
+        // next time that "bad" failed before.
+        assert_eq!(search(&found), (["bad", "shell"].map(String::from).to_vec(), (3, true, true)));
         found[2].size = 30;
         found.remove(3);
         found.extend((0..20).map(|i| file(&format!("x{i:02}"), 100)));
         let (opened, bad) = search(&found);
         assert_eq!((opened.len(), &opened[..3]), (23, &["bad", "old", "shell"].map(String::from)[..]));
-        assert!(bad > 20 - AT_ONCE, "\"bad\" wasn't among the last: {bad}");
+        assert!(bad.0 > 20 - AT_ONCE, "\"bad\" wasn't among the last: {bad:?}");
         assert_eq!((list().len(), &list()[..3]), (22, &["old 30", "shell 5", "x00 100"].map(String::from)[..]));
         // It worked once, then not: what it had stays.
-        s.lock().unwrap().list[0].path = "bad".into();
+        s.lock().unwrap().list.iter_mut().find(|i| i.name == "old 30").unwrap().path = "bad".into();
         search(&found);
         assert_eq!(list()[0], "old 30");
     }

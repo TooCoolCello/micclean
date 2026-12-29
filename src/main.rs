@@ -891,6 +891,10 @@ struct App {
     /// run: key, name and why.
     plugins: plugins::Host,
     search: Option<Arc<Mutex<plugins::Search>>>,
+    /// The last search, which may still open files again unseen, and whether to start another one
+    /// after the search in progress.
+    searched: Option<Arc<Mutex<plugins::Search>>>,
+    search_again: bool,
     plugin_crash: Vec<(u32, String)>,
     /// What the plugin list in "Add effect" is filtered by.
     plugin_filter: String,
@@ -1090,6 +1094,8 @@ impl App {
             title_dark: None,
             plugins: plugins::Host::default(),
             search: None,
+            searched: None,
+            search_again: false,
             plugin_crash: Vec::new(),
             plugin_filter: String::new(),
             search_done: None,
@@ -1189,7 +1195,7 @@ impl App {
     fn first_search(&mut self) {
         let s = &self.saved;
         if plugins::SUPPORTED && !s.easy && !s.plugins_scanned && (s.plugin_list.is_empty() || !s.plugin_files.is_empty()) && os::TEST_FEED.is_none() && !cfg!(test) {
-            self.first_scan = true;
+            self.first_scan = s.plugin_files.is_empty();
             self.start_search();
         }
     }
@@ -1399,16 +1405,27 @@ impl App {
                 s.on = false;
             }
         }
-        if let Some(search) = self.search.clone() {
+        if let Some(search) = self.search.clone().or_else(|| self.searched.clone()) {
             let mut s = search.lock().unwrap();
+            let unseen = self.search.is_none();
             if std::mem::take(&mut s.news) {
-                (self.saved.plugin_list, self.saved.plugin_files) = (s.list.clone(), s.files.clone());
+                let old = std::mem::replace(&mut self.saved.plugin_list, s.list.clone());
+                self.saved.plugin_files = s.files.clone();
+                // New ones come last until "+" is pressed: nothing moves under the pointer.
+                let place: std::collections::HashMap<_, _> = old.iter().enumerate().map(|(n, i)| ((&i.path, &i.uid), n)).collect();
+                self.saved.plugin_list.sort_by_cached_key(|i| place.get(&(&i.path, &i.uid)).copied().unwrap_or(usize::MAX));
+                if unseen && old.len() != s.list.len() {
+                    self.search_done = Some((Instant::now(), s.list.len()));
+                }
             }
-            if s.done {
-                logfile::line(&format!("Plugin search opened {} files, {} effects in all", s.progress.0, s.list.len()));
+            if s.done && !unseen {
+                logfile::line(&format!("Plugin search opened {} new files, {} effects in all", s.progress.0, s.list.len()));
                 self.search_done = Some((Instant::now(), s.list.len()));
                 self.saved.plugins_scanned = true;
-                self.search = None;
+                self.searched = self.search.take();
+                if self.search_again {
+                    self.start_search();
+                }
             }
         }
     }
@@ -1854,8 +1871,11 @@ impl App {
         std_cnt + self.saved.plugin_dirs.len()
     }
 
+    /// The search in progress has its list of files already: with a folder added since, another one
+    /// comes after it.
     fn start_search(&mut self) {
-        if self.search.is_none() {
+        self.search_again = self.search.is_some();
+        if !self.search_again {
             let s = &self.saved;
             self.search = Some(plugins::search(s.plugin_dirs.clone(), s.hidden_plugin_dirs.clone(), s.plugin_list.clone(), s.plugin_files.clone()));
         }
