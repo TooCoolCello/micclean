@@ -179,6 +179,33 @@ fn smart_setup_hears_the_mic() {
     assert!(s.app.calib.as_ref().unwrap().sound.is_empty());
 }
 
+/// A real voice from the recording's sound marks the words in the window, and the last one ends it.
+#[test]
+fn smart_setup_follows_a_voice() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.start_smart();
+    s.app.calib.as_mut().unwrap().start -= Duration::from_secs_f32(CALIB_QUIET);
+    let mut seen = Vec::new();
+    // What the audio thread hands over in a tenth of a second.
+    for part in dsp::tests::read_wav("tests/fixtures/reading.wav").chunks(1600) {
+        let c = s.app.calib.as_mut().unwrap();
+        c.sound.extend(part.iter().flat_map(|x| [x * 0.1; 3]));
+        s.app.smart_step();
+        seen.push(s.app.calib.as_ref().unwrap().word);
+    }
+    s.app.calib.as_mut().unwrap().sound = vec![0.0; dsp::SR as usize];
+    s.app.smart_step();
+    let c = s.app.calib.as_mut().unwrap();
+    assert!(seen.is_sorted() && seen[seen.len() / 2] > 10, "{seen:?}");
+    assert_eq!((c.word, c.read.is_some()), (PASSAGE.split_whitespace().count(), true), "{seen:?}");
+    // Read in twelve seconds, with enough of the voice seen: it's over half a second on.
+    c.talk = vec![smart::tests::take(-26.0, -20.0, -40.0); 300];
+    c.start -= Duration::from_secs(12);
+    c.read = c.read.map(|at| at - Duration::from_millis(500));
+    s.app.smart_step();
+    assert!(s.app.calib.as_ref().unwrap().ending.is_some());
+}
+
 /// It asks whether to keep the setup after it worked, also when nothing had to change, and not
 /// after it failed or was cancelled. Esc is "Not now".
 #[test]
