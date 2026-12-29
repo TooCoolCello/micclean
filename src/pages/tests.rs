@@ -111,6 +111,22 @@ fn smart_setup_leads_through_and_cancels() {
     assert!(s.app.calib.is_none() && s.app.shared.lock().unwrap().record.as_ref().is_some_and(Vec::is_empty));
 }
 
+/// A click beside its window isn't Cancel: not the second one of a double-click on Start, and not
+/// one on the title bar. Escape is.
+#[test]
+fn smart_setup_outlives_a_click_beside_it() {
+    let mut s = shot(Page::Tools, [1320, 820]);
+    let at = s.find("Start").unwrap().center();
+    s.act(&format!("click {},{}; wait 0.1; click {},{}; wait 0.4", at.x, at.y, at.x, at.y));
+    assert!(s.app.calib.is_some(), "the second click of Start ended it");
+    for (x, y) in [(600, 16), (60, 400), (1300, 700)] {
+        s.act(&format!("click {x},{y}; wait 0.4"));
+        assert!(s.app.calib.is_some() && s.find("Cancel").is_some(), "a click at {x},{y} ended it");
+    }
+    s.act("key Escape; wait 0.4");
+    assert!(s.app.calib.is_none());
+}
+
 /// Smart setup as it stands once you've read for `reading` seconds and it saw `looks` of your voice.
 fn read_for(s: &mut Shot, reading: f32, looks: usize, word: usize) {
     s.app.start_smart();
