@@ -864,6 +864,7 @@ struct App {
     /// Smart setup's question is open: keep what it did as a preset?
     ask_save: bool,
     hearing: hear::Hearing,
+    by_hand: pages::output::ByHand,
     side: hear::Side,
     /// Windows' rate for the input and output, looked up on each restart.
     rates: [Option<u32>; 2],
@@ -1070,6 +1071,7 @@ impl App {
             smart_undo: None,
             ask_save: false,
             hearing: Default::default(),
+            by_hand: Default::default(),
             side: Default::default(),
             rates: [None; 2],
             in_channels: 1,

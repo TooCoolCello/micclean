@@ -8,7 +8,7 @@ mod easy;
 mod echo;
 mod learn;
 mod mic;
-mod output;
+pub mod output;
 mod overview;
 mod plugin;
 mod scope;

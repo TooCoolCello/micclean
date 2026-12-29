@@ -551,3 +551,171 @@ fn the_update_window_asks_once() {
     click(&mut s, "Later");
     assert!(s.app.saved.update_popup_off && !s.app.update_prompt && s.app.update_dismissed.as_deref() == Some("9.9.9"));
 }
+
+/// Scrolls the page down until this is on it.
+fn reach(s: &mut Shot, text: &str) {
+    let (x, y) = (s.page().left() + 80.0, s.page().bottom() - 40.0);
+    for _ in 0..30 {
+        if s.find(text).is_some() {
+            return;
+        }
+        s.act(&format!("scroll {x},{y} -1; wait 0.2"));
+    }
+    panic!("no {text}");
+}
+
+fn press(s: &mut Shot, text: &str) {
+    reach(s, text);
+    click(s, text);
+}
+
+fn hearing(state: &str, size: [usize; 2]) -> Shot {
+    let mut s = playing(Page::Output, size, dsp::tests::read_wav("tests/fixtures/pink.wav"));
+    s.hear(state);
+    s.run(0.2, vec![]);
+    s
+}
+
+/// What the faster way's button does in each state, on the Output page and in the bar's flyout.
+#[test]
+fn the_faster_way_takes_a_click() {
+    use hear::{Way, Went};
+    for (state, button) in [("offer", "Try the faster way"), ("offer_steps", "Try the faster way"), ("trying", "Stop"), ("failed", "Try again"), ("waits", "Try again")] {
+        for size in [[1320, 820], [720, 520]] {
+            for flyout in [false, true] {
+                let mut s = hearing(state, size);
+                let before = s.app.saved.hear.fast.clone();
+                if flyout {
+                    let opens = if size[0] == 720 { icon::MORE } else { icon::CHEVRON_DOWN };
+                    let at = s.texts().find(|t| t.0.ends_with(opens) && t.1.top() > size[1] as f32 - 64.0).expect("no arrow").1.center();
+                    s.act(&format!("click {},{}; wait 0.3", at.x, at.y));
+                    // In sight at once in a usual window; a low one scrolls.
+                    if size[0] == 720 {
+                        s.act(&format!("scroll {},300 -20; wait 0.4", at.x));
+                    }
+                    assert!(s.app.saved.hear.fast == before, "taken without a click");
+                    click(&mut s, button);
+                } else {
+                    press(&mut s, button);
+                }
+                let fast = s.app.fast_here().unwrap_or_else(|| panic!("{state}, {size:?}, flyout {flyout}: nothing came of it"));
+                assert!(if state == "trying" { matches!(fast.went, Went::Badly(_)) } else { fast.went == Went::Trying }, "{state}: {:?}", fast.went);
+                assert_eq!(fast.way == Way::Steps, state == "offer_steps");
+            }
+        }
+    }
+}
+
+/// Stop pressed twice in a hurry stops it: the second press isn't a try again.
+#[test]
+fn a_double_click_on_stop_stops() {
+    let mut s = hearing("trying", [1320, 1000]);
+    reach(&mut s, "Stop");
+    let at = s.find("Stop").unwrap().center();
+    s.act(&format!("dclick {},{}; wait 0.4", at.x, at.y));
+    assert!(matches!(s.app.fast_here().unwrap().went, hear::Went::Badly(_)));
+}
+
+/// By hand, Raw takes the way that was picked, only after Use this, and gives it up again.
+#[test]
+fn the_way_raw_goes_by_hand() {
+    use hear::{Way, Went};
+    const OPEN: &str = "Set it up by hand";
+    let mut s = hearing("hand", [1320, 820]);
+    reach(&mut s, OPEN);
+    assert!(s.find("Turn your speakers down first").is_none(), "it starts open");
+    press(&mut s, OPEN);
+    press(&mut s, "Use this");
+    assert_eq!(s.app.fast_here().unwrap().went, Went::Well { blip: false }, "it's what is used already");
+    for (now, then) in [("2: Analogue 2", "4: Analogue 4"), ("3: Output 3", "1: Output 1"), ("Automatic", "64 samples")] {
+        press(&mut s, now);
+        click(&mut s, then);
+    }
+    assert_eq!(s.app.fast_here().unwrap().went, Went::Well { blip: false }, "taken before Use this");
+    press(&mut s, "Use this");
+    let fast = s.app.fast_here().unwrap().clone();
+    assert_eq!(fast.went, Went::Trying);
+    assert_eq!(fast.way, Way::Driver { id: "{1}".into(), name: "Interface USB ASIO Driver".into(), picks: Some([3, 0, 3]), size: Some(64) });
+    // Windows stays until it's asked for again, Automatic looks anew.
+    for (now, then) in [("Interface USB ASIO Driver", "Windows"), ("Windows", "Automatic")] {
+        s.act(&format!("scroll {},400 40; wait 0.3", s.page().left() + 80.0));
+        reach(&mut s, "Way");
+        click(&mut s, now);
+        click(&mut s, then);
+        assert_eq!(s.app.fast_here().map(|f| matches!(f.went, Went::Badly(_))), (then == "Windows").then_some(true));
+    }
+
+    let mut s = hearing("refused", [1320, 820]);
+    press(&mut s, OPEN);
+    reach(&mut s, "The driver didn't start.");
+    press(&mut s, "Ask again");
+    assert!(s.app.hearing.channels.is_some() && s.find("The driver didn't start.").is_none(), "it wasn't asked again");
+
+    let mut s = hearing("clean", [1320, 820]);
+    press(&mut s, OPEN);
+    reach(&mut s, "Turn on Hear myself and pick Raw first.");
+}
+
+/// The box says how it goes now: not what was picked before it changed.
+#[test]
+fn by_hand_says_how_it_goes_now() {
+    use hear::Went;
+    const WINDOWS: &str = "Works with every device.";
+    const AUTO: &str = "Tacet looks for a faster way and asks before it takes one.";
+    let pick = |s: &mut Shot, now: &str, then: &str| {
+        // The other box called Automatic is further down.
+        reach(s, "Way");
+        let y = s.find("Way").unwrap().center().y;
+        let at = s.texts().find(|t| t.0 == now && (t.1.center().y - y).abs() < 4.0).unwrap_or_else(|| panic!("the way isn't {now}")).1.center();
+        s.act(&format!("click {},{}; wait 0.4", at.x, at.y));
+        click(s, then);
+    };
+    // Windows, then the faster way after all: the box follows, and Windows can be picked again.
+    let mut s = hearing("offer", [1320, 1000]);
+    press(&mut s, "Set it up by hand");
+    pick(&mut s, "Automatic", "Windows");
+    assert!(s.find(WINDOWS).is_some());
+    click(&mut s, "Try again");
+    assert_eq!(s.app.fast_here().unwrap().went, Went::Trying);
+    assert!(s.find(WINDOWS).is_none(), "it says Windows while the driver is tried");
+    pick(&mut s, "Automatic", "Windows");
+    assert!(matches!(s.app.fast_here().unwrap().went, Went::Badly(_)));
+
+    // Another mic: the driver and channels of the last one aren't how this one goes. Its way is
+    // kept for when it comes back.
+    let mut s = hearing("hand", [1320, 1000]);
+    press(&mut s, "Set it up by hand");
+    reach(&mut s, "2: Analogue 2");
+    let kept = s.app.saved.hear.fast.clone();
+    s.app.saved.devices.input = "Another".into();
+    s.run(0.3, vec![]);
+    reach(&mut s, AUTO);
+    pick(&mut s, "Automatic", "Windows");
+    pick(&mut s, "Windows", "Automatic");
+    assert!(s.app.saved.hear.fast == kept, "the other mic's way is gone");
+}
+
+/// What Hear myself has to say fits the page and the flyout in every state, down to the end.
+#[test]
+fn every_way_to_hear_yourself_fits() {
+    for size in [[1320, 820], [720, 520]] {
+        for state in ["clean", "raw", "offer", "offer_steps", "trying", "well", "blip", "failed", "waits", "steps", "apart", "hand", "refused"] {
+            let fits = |s: &Shot, area: Rect| {
+                let texts: Vec<_> = s.texts().filter(|(t, r)| !t.trim().is_empty() && area.contains_rect(*r)).collect();
+                for (i, (a, at)) in texts.iter().enumerate() {
+                    assert!(!a.ends_with('…'), "{state} at {size:?}: {a:?} is cut");
+                    let over = texts[i + 1..].iter().find(|(_, other)| other.shrink(1.0).intersects(at.shrink(1.0)));
+                    assert!(over.is_none(), "{state} at {size:?}: {a:?} lies on {over:?}");
+                }
+            };
+            let mut s = hearing(state, size);
+            press(&mut s, "Set it up by hand");
+            for _ in 0..12 {
+                fits(&s, s.page());
+                assert!(s.texts().all(|t| t.1.right() <= size[0] as f32), "{state} at {size:?}");
+                s.act(&format!("scroll {},{} -2; wait 0.2", s.page().left() + 80.0, s.page().bottom() - 40.0));
+            }
+            assert!(s.find("Test tone").is_some(), "{state} at {size:?} doesn't scroll to its end");
+        }
+    }
+}

@@ -207,6 +207,7 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
         ("Raw or cleaned", "direct instant processed hear myself sidetone latency delay"),
         ("Your volume", "hear myself sidetone headphones louder quieter"),
         ("Delay", "latency lag instant hear myself ms"),
+        ("Set it up by hand", "driver asio buffer size samples steps channel input output raw faster way windows"),
         ("Test tone", "beep check sound"),
         ("Keep my voice out of screen shares", "exclusive discord stream"),
         ("Set up Discord or OBS", "voice app microphone krisp steps help"),
@@ -354,6 +355,7 @@ impl App {
         match control {
             "Keep my voice out of screen shares" => crate::audio::can_be_exclusive(&self.saved.devices.output),
             "Input to use" => self.in_channels > 1,
+            "Set it up by hand" => cfg!(windows),
             "Plugin folders" => crate::plugins::SUPPORTED,
             "Install updates automatically" => crate::update::ONE_CLICK,
             _ => true,
