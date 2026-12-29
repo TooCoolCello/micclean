@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 /// How long it plays before it's trusted.
 const TRIAL: Duration = Duration::from_secs(30);
-/// From its start: a driver may interrupt the mic once while it starts.
-const START: Duration = Duration::from_secs(2);
+/// From its start: a driver may interrupt the mic once while it starts. Seen after about 1 s.
+const START: Duration = Duration::from_secs(5);
 /// Losses closer together than this are one gap.
 const ONE: Duration = Duration::from_millis(500);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -39,6 +39,8 @@ struct Way {
     usual: usize,
     /// The one while it started.
     blip: bool,
+    /// It took the mic to be opened again.
+    reopened: bool,
     /// Something came from the mic since then.
     heard: bool,
     /// The ones after that.
@@ -55,7 +57,7 @@ fn last_minute(gaps: &mut VecDeque<Instant>, now: Instant) -> usize {
 impl Watch {
     /// The faster way is about to be opened.
     pub fn start(&mut self, now: Instant, trial: bool) {
-        self.way = Some(Way { trial, plays: None, usual: last_minute(&mut self.gaps, now), blip: false, heard: false, gaps: VecDeque::new() });
+        self.way = Some(Way { trial, plays: None, usual: last_minute(&mut self.gaps, now), blip: false, reopened: false, heard: false, gaps: VecDeque::new() });
     }
 
     /// It plays: from here on the trial counts.
@@ -73,9 +75,22 @@ impl Watch {
         }
         self.wakes = Some(now + WAKES);
         if let Some(w) = &mut self.way {
-            (w.plays, w.blip, w.heard) = (w.plays.and(self.wakes), false, false);
+            (w.plays, w.blip, w.reopened, w.heard) = (w.plays.and(self.wakes), false, false, false);
             w.gaps.clear();
         }
+    }
+
+    /// The mic broke at `at` and was just opened again: whether that's the one interruption a driver
+    /// may cause while it starts. One that switches its buffer takes the mic away from Windows, and
+    /// a gap before that is part of it.
+    pub fn excuses(&mut self, at: Instant, now: Instant) -> bool {
+        if self.waking(now) {
+            return false;
+        }
+        let Some(w) = self.way.as_mut().filter(|w| !w.reopened && w.plays.is_none_or(|t| at.duration_since(t) < START)) else { return false };
+        // Nobody could watch meanwhile, so a trial starts over, with a mic that has to be heard again.
+        (w.blip, w.reopened, w.heard, w.plays) = (true, true, false, w.plays.and(Some(now)));
+        true
     }
 
     /// The mic had to be started again: whether that's the faster way's fault.
@@ -204,7 +219,7 @@ mod tests {
         assert_eq!(run(true, &[], &[2.5, 2.6, 2.7], 40.0), well(true), "one while it starts, in three pieces");
         assert_eq!(badly(&run(true, &[], &[0.4, 2.0], 40.0)), Some(2.0), "two while it starts");
         assert_eq!(badly(&run(true, &[], &[0.5, 0.6, 0.7, 0.8, 0.9, 1.25], 40.0)), Some(1.2), "a long one is no blip");
-        assert_eq!(badly(&run(true, &[], &[3.5], 40.0)), Some(3.5), "any later");
+        assert_eq!(badly(&run(true, &[], &[6.5], 40.0)), Some(6.5), "any later");
         assert_eq!(badly(&run(true, &[], &[30.5], 40.0)), Some(30.5), "to its end");
     }
 
@@ -221,8 +236,9 @@ mod tests {
         w.stop();
         w.start(at(11), true);
         w.plays(at(11));
-        w.gap(at(14));
-        assert!(matches!(w.look(at(14)), Some(Went::Badly(_))), "the second time as well");
+        assert_eq!(w.look(at(14)), None);
+        w.gap(at(17));
+        assert!(matches!(w.look(at(17)), Some(Went::Badly(_))), "the second time as well");
     }
 
     /// The PC slept, or Tacet's engine was off: that's no time without a gap, and what happens
@@ -257,7 +273,7 @@ mod tests {
 
     #[test]
     fn a_trial_needs_a_mic_that_isnt_silent() {
-        for (heard, kept) in [(1, false), (2, true), (29, true)] {
+        for (heard, kept) in [(4, false), (5, true), (29, true)] {
             let zero = Instant::now();
             let at = |s: u64| zero + Duration::from_secs(s);
             let mut w = Watch::default();
@@ -266,6 +282,53 @@ mod tests {
             w.hears(at(heard));
             assert_eq!(matches!(w.look(at(30)), Some(Went::Well { .. })), kept, "only at {heard} s");
         }
+    }
+
+    /// The mic broke `broke` s after it started to play and was open again after `open` s: that's
+    /// excused once, at its start, and a trial counts from there.
+    #[test]
+    fn the_mic_may_break_once_while_it_starts() {
+        let zero = Instant::now();
+        let at = |s: f64| zero + Duration::from_secs_f64(s);
+        let playing = |trial| {
+            let mut w = Watch::default();
+            w.start(at(0.0), trial);
+            w.plays(at(0.0));
+            w
+        };
+        for (broke, open, excused) in [(0.0, 0.2, true), (1.0, 2.0, true), (4.9, 9.0, true), (5.0, 5.1, false), (20.0, 21.0, false)] {
+            for trial in [true, false] {
+                let mut w = playing(trial);
+                (1..=open as u64).for_each(|s| assert_eq!(w.look(at(s as f64)), None));
+                assert_eq!(w.excuses(at(broke), at(open)), excused, "{broke} s, trial {trial}");
+                assert!(!w.excuses(at(open + 0.1), at(open + 1.0)), "a second one");
+                assert!(w.blames(at(open + 1.0)));
+            }
+        }
+        // Its half minute starts over, and only what comes from the mic after that counts.
+        for heard in [false, true] {
+            let mut w = playing(true);
+            w.gap(at(0.4));
+            assert!(w.excuses(at(1.0), at(2.0)), "a gap before it is part of it");
+            for s in 3..32 {
+                if heard {
+                    w.hears(at(s as f64));
+                }
+                assert_eq!(w.look(at(s as f64)), None, "{s}");
+            }
+            let went = w.look(at(32.0));
+            assert!(if heard { went == Some(Went::Well { blip: true }) } else { matches!(went, Some(Went::Badly(_))) }, "{went:?}");
+        }
+        // A gap after it is one more.
+        let mut w = playing(true);
+        assert!(w.excuses(at(1.0), at(2.0)));
+        w.gap(at(3.0));
+        assert!(matches!(w.look(at(3.0)), Some(Went::Badly(_))));
+        // No faster way, or it broke before that was open.
+        assert!(!Watch::default().excuses(at(1.0), at(2.0)));
+        let mut w = Watch::default();
+        w.start(at(0.0), true);
+        assert!(w.excuses(at(0.5), at(1.0)) && w.look(at(40.0)).is_none(), "the trial waits until it plays");
     }
 
     #[test]

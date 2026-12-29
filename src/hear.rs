@@ -380,7 +380,7 @@ impl App {
                 // Without the end of "Name USB ASIO Driver".
                 Way::Driver { name, .. } => format!("{}'s own driver skips Windows' mixer. ", name.split(" ASIO").next().unwrap_or(name)),
             };
-            let about = format!("{what}Tacet watches your mic while it tries it, and goes back if anything goes wrong.");
+            let about = format!("{what}Your mic may cut out for a moment when it starts. Tacet watches your mic meanwhile, and goes back if anything goes wrong.");
             return Some(Faster { title: "There may be a faster way", about, button: ("Try the faster way", Some(way)) });
         };
         let again = ("Try again", Some(fast.way.clone()));
@@ -431,7 +431,7 @@ impl App {
             lines.push(format!("This device's Windows driver works in {} ms steps.", (step * 10.0).round() / 10.0));
         }
         if self.saved.hear.raw && faster.is_none() && self.fast_here().is_some_and(|f| f.went == Went::Well { blip: true }) {
-            lines.push("The faster way interrupts your mic for a moment when it starts. The others hear that.".into());
+            lines.push("The faster way can interrupt your mic for a moment when it starts. The others hear that.".into());
         }
         lines
     }
