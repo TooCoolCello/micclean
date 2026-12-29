@@ -1,6 +1,9 @@
 //! Hear myself: your own voice in your headphones, cleaned as the others get it, or raw straight
 //! from the mic, as close to at once as the devices allow.
 
+#[cfg(windows)]
+pub mod asio;
+
 use crate::{App, listen_device, ui};
 use serde::{Deserialize, Serialize};
 

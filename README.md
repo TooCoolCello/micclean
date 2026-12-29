@@ -165,3 +165,5 @@ it builds and tests everything and keeps it as workflow artifacts, without publi
 Most of this project was written with AI assistance (Claude, by Anthropic), directed and tested by its
 author. The audio chain has unit tests; things that need real hardware (echo cancellation, device
 reconnects, the installer prompts) are tested by hand.
+
+ASIO is a trademark of Steinberg Media Technologies GmbH.
