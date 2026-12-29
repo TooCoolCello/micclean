@@ -1869,8 +1869,13 @@ pub fn dialog(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body
 
 /// The same with a first button that only works when the body says so.
 pub fn dialog_when(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body: impl FnOnce(&mut Ui) -> bool) -> Option<usize> {
+    dialog_sized(ctx, id, RichText::new(title).font(semibold(20.0)), buttons, 440.0, body)
+}
+
+/// The same as wide as `width`, where the window has room for that.
+pub fn dialog_sized(ctx: &egui::Context, id: &str, title: RichText, buttons: &[&str], width: f32, body: impl FnOnce(&mut Ui) -> bool) -> Option<usize> {
     let p = pal_ctx(ctx);
-    let width = 440.0_f32.min(ctx.content_rect().width() - 32.0);
+    let width = width.min(ctx.content_rect().width() - 32.0);
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(0).corner_radius(8);
     let modal = egui::Modal::new(egui::Id::unique(id)).backdrop_color(Color32::from_black_alpha(102)).frame(frame);
     let shown = modal.show(ctx, |ui| {
@@ -1878,7 +1883,7 @@ pub fn dialog_when(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str],
         ui.spacing_mut().item_spacing.y = 0.0;
         let ready = egui::Frame::new().inner_margin(24).show(ui, |ui| {
             ui.set_width(width - 48.0);
-            ui.label(RichText::new(title).font(semibold(20.0)));
+            ui.label(title);
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 6.0;
             body(ui)
@@ -1886,8 +1891,15 @@ pub fn dialog_when(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str],
         let foot = egui::Frame::new().fill(p.mica).inner_margin(24).corner_radius(CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 });
         foot.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let each = (width - 48.0 - 8.0 * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
-            ui.horizontal(|ui| {
+            let all = width - 48.0;
+            let mut each = (all - 8.0 * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
+            let mut layout = Layout::left_to_right(Align::Center);
+            // One under the other when a name is too long for its place in the row.
+            if buttons.iter().any(|b| one_line(ui, *b, FontId::proportional(14.0), p.text, f32::INFINITY).size().x + 24.0 > each) {
+                (each, layout) = (all, Layout::top_down(Align::Min));
+                ui.spacing_mut().item_spacing.y = 8.0;
+            }
+            ui.allocate_ui_with_layout(Vec2::new(all, 32.0), layout, |ui| {
                 let mut pressed = None;
                 for (i, text) in buttons.iter().enumerate() {
                     let btn = Btn::new(text).min_width(each).enabled(i > 0 || ready);

@@ -269,6 +269,12 @@ impl Shot {
             "clip" => a.clip = Some(vec![0.0; 100]),
             "playing" => (a.clip, a.plays_cleaned, a.rendering) = (Some(vec![0.0; 100]), true, Some(std::thread::spawn(Vec::new))),
             "tuning" => a.start_smart(),
+            "asks" => (a.smart_undo, a.ask_save) = (Some(Params::default()), true),
+            "default_saved" => frame::save_preset(&mut a.saved, MY_DEFAULT, true),
+            "default_left" => {
+                frame::save_preset(&mut a.saved, MY_DEFAULT, true);
+                a.saved.params.output_gain_db -= 3.0;
+            }
             "tuned" => (a.smart_report, a.smart_undo, a.saved.smart) = (vec!["Gate".into()], Some(Params::default()), Some(Params::default())),
             "tuned_before" => a.saved.smart = Some(Params::default()),
             "tuning_failed" => (a.smart_report, a.smart_undo) = (vec!["Too quiet".into()], None),
@@ -282,6 +288,14 @@ impl Shot {
                 self.clip.clear();
                 (self.chain.meters.in_db, self.chain.meters.out_db) = (-120.0, -120.0);
                 (a.raw_hold, a.heard) = (-120.0, Instant::now() - Duration::from_secs(60));
+            }
+            // Further into Smart setup: "read20" has read 20 words, "read0" nothing came in for 4 s.
+            _ if name.starts_with("read") => {
+                a.start_smart();
+                let (word, c) = (name[4..].parse().unwrap(), a.calib.as_mut().unwrap());
+                let past = Duration::from_secs_f32(CALIB_QUIET + 4.0);
+                (c.fake, c.start) = (Some(word), c.start - past);
+                (c.heard, c.moved) = if word == 0 { (c.heard - past, c.moved - past) } else { (Instant::now(), Instant::now()) };
             }
             _ => panic!("no such state: {name}"),
         }

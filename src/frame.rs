@@ -122,7 +122,8 @@ pub enum Move {
 /// The preset dialog that is open, over the name being typed.
 #[derive(Clone, Copy, PartialEq)]
 pub enum PresetEdit {
-    New,
+    /// Whole: every setting, what Smart setup measured included.
+    New { whole: bool },
     Rename(usize),
     Delete(usize),
 }
@@ -535,18 +536,13 @@ impl App {
             ui.close();
         }
         if ui::menu_item(ui, true, icon::SAVE_AS, "Save as a new preset", "").clicked() {
-            edit = Some((PresetEdit::New, String::new()));
+            edit = Some((PresetEdit::New { whole: false }, String::new()));
         }
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 8 }).show(ui, |ui| {
-            ui::caption(ui, "A preset is a style. What Smart setup measured for your mic and voice stays as it is.");
+            ui::caption(ui, "A preset is a style: what Smart setup measured stays. One you saved after Smart setup brings back everything.");
         });
         if let Some(i) = pick {
-            let new = with_preset(&self.saved.params, &self.saved.presets[i].params);
-            let old = std::mem::replace(&mut self.saved.params, new);
-            for page in [&mut self.page, &mut self.back] {
-                *page = same_page(*page, &old, &self.saved.params);
-            }
-            self.saved.last_preset = self.saved.presets[i].name.clone();
+            self.pick_preset(i);
             ui.close();
         }
         if edit.is_some() {
@@ -555,10 +551,19 @@ impl App {
         }
     }
 
-    fn preset_dialog(&mut self, ctx: &egui::Context) {
+    pub fn pick_preset(&mut self, i: usize) {
+        let new = with_preset(&self.saved.params, &self.saved.presets[i]);
+        let old = std::mem::replace(&mut self.saved.params, new);
+        for page in [&mut self.page, &mut self.back] {
+            *page = same_page(*page, &old, &self.saved.params);
+        }
+        self.saved.last_preset = self.saved.presets[i].name.clone();
+    }
+
+    pub fn preset_dialog(&mut self, ctx: &egui::Context) {
         let Some((what, mut name)) = self.preset_edit.take() else { return };
         let (title, ok) = match what {
-            PresetEdit::New => ("Save as a new preset", "Save"),
+            PresetEdit::New { .. } => ("Save as a new preset", "Save"),
             PresetEdit::Rename(_) => ("Rename the preset", "Rename"),
             PresetEdit::Delete(_) => ("Delete this preset?", "Delete"),
         };
@@ -575,11 +580,13 @@ impl App {
                 resp.request_focus();
             }
             let taken = self.saved.presets.iter().position(|p| p.name == name.trim());
-            let clash = what != PresetEdit::New && taken.is_some_and(|t| what != PresetEdit::Rename(t));
+            let clash = !matches!(what, PresetEdit::New { .. }) && taken.is_some_and(|t| what != PresetEdit::Rename(t));
             if clash {
                 ui::caption(ui, "Another preset has this name");
-            } else if what == PresetEdit::New && taken.is_some() {
+            } else if matches!(what, PresetEdit::New { .. }) && taken.is_some() {
                 ui::caption(ui, "Replaces the preset of the same name");
+            } else if what == (PresetEdit::New { whole: true }) {
+                ui::caption(ui, "Brings back every setting, whatever you change later");
             }
             !clash && !name.trim().is_empty()
         });
@@ -1142,7 +1149,7 @@ impl App {
         egui::Frame::new().inner_margin(12).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let Some(smart) = &self.saved.smart else {
-                ui.label("Smart setup listens to your room, then to you for 15 seconds, and picks this step's settings for your mic and voice.");
+                ui.label("Smart setup listens to your room, then to you reading a few lines, and picks this step's settings for your mic and voice.");
                 if ui::accent_button(ui, true, "Go to Smart setup").clicked() {
                     self.goto(Page::Overview);
                     ui.close();
@@ -1353,7 +1360,7 @@ pub fn short_device(name: &str) -> &str {
 /// The preset picked last, or without one the first that is what's set now; and whether the
 /// settings are something else by now.
 fn preset_state(s: &Saved) -> Option<(usize, bool)> {
-    let same = |p: &Preset| same_preset(&p.params, &s.params);
+    let same = |p: &Preset| same_preset(p, &s.params);
     let last = s.presets.iter().position(|p| p.name == s.last_preset).map(|i| (i, !same(&s.presets[i])));
     last.or_else(|| s.presets.iter().position(same).map(|i| (i, false)))
 }
@@ -1369,22 +1376,26 @@ fn same_page(page: Page, old: &Params, new: &Params) -> Page {
     there.get(nth).or(there.last()).map_or(Page::Overview, |&id| Page::Fx(id))
 }
 
+/// Keeps the settings under this name, in place of the preset that has it.
+pub fn save_preset(s: &mut Saved, name: &str, whole: bool) {
+    let preset = Preset { name: name.into(), params: Params { bypass: false, ..s.params.clone() }, whole };
+    let i = s.presets.iter().position(|p| p.name == name).unwrap_or(s.presets.len());
+    s.presets.splice(i..(i + 1).min(s.presets.len()), [preset]);
+    if name == MY_DEFAULT {
+        s.presets[..=i].rotate_right(1); // first in the list
+    }
+    s.last_preset = name.into();
+}
+
 /// Does what a preset dialog was opened for. False leaves it open: the name is no good.
 fn edit_preset(s: &mut Saved, what: PresetEdit, name: &str) -> bool {
     let taken = s.presets.iter().position(|p| p.name == name);
     match what {
         // The list changed under the dialog.
         PresetEdit::Rename(i) | PresetEdit::Delete(i) if i >= s.presets.len() => {}
-        PresetEdit::New | PresetEdit::Rename(_) if name.is_empty() => return false,
+        PresetEdit::New { .. } | PresetEdit::Rename(_) if name.is_empty() => return false,
         PresetEdit::Rename(i) if taken.is_some_and(|t| t != i) => return false,
-        PresetEdit::New => {
-            let preset = Preset { name: name.into(), params: Params { bypass: false, ..s.params.clone() } };
-            match taken {
-                Some(i) => s.presets[i] = preset,
-                None => s.presets.push(preset),
-            }
-            s.last_preset = name.into();
-        }
+        PresetEdit::New { whole } => save_preset(s, name, whole),
         PresetEdit::Rename(i) => {
             let old = std::mem::replace(&mut s.presets[i].name, name.into());
             if s.last_preset == old {
@@ -1458,7 +1469,7 @@ mod tests {
         let mut s = Saved { presets: starter_presets(&Params::default()), ..Default::default() };
         // Never picked one: the one that is set already.
         assert_eq!(preset_state(&s), Some((0, false)));
-        s.params = with_preset(&s.params, &s.presets[2].params);
+        s.params = with_preset(&s.params, &s.presets[2]);
         s.last_preset = "Gaming".into();
         assert_eq!(preset_state(&s), Some((2, false)));
         // What Smart setup measures is not part of a preset.
@@ -1467,11 +1478,11 @@ mod tests {
         s.params.gate_hold_ms += 100.0;
         assert_eq!(preset_state(&s), Some((2, true)));
 
-        assert!(!edit_preset(&mut s, PresetEdit::New, ""));
+        assert!(!edit_preset(&mut s, PresetEdit::New { whole: false }, ""));
         assert!(!edit_preset(&mut s, PresetEdit::Rename(2), "Talking"));
         assert!(edit_preset(&mut s, PresetEdit::Rename(2), "Games"));
         assert_eq!(preset_state(&s), Some((2, true)));
-        assert!(edit_preset(&mut s, PresetEdit::New, "Mine"));
+        assert!(edit_preset(&mut s, PresetEdit::New { whole: false }, "Mine"));
         assert_eq!((preset_state(&s), s.presets.len()), (Some((3, false)), 4));
         assert!(edit_preset(&mut s, PresetEdit::Delete(3), "Mine"));
         assert_eq!(s.last_preset, "");
@@ -1480,6 +1491,30 @@ mod tests {
         let before = s.presets.len();
         assert!(edit_preset(&mut s, PresetEdit::Rename(99), "Lost") && edit_preset(&mut s, PresetEdit::Delete(99), ""));
         assert!(s.presets.len() == before && s.presets.iter().all(|p| p.name != "Lost"));
+    }
+
+    /// One saved after Smart setup brings back everything but Bypass, also after a restart. One from
+    /// before there were any stays a style.
+    #[test]
+    fn a_whole_preset_brings_back_every_setting() {
+        let set = Params { input_gain_db: 7.0, gate_threshold_db: -61.0, output_gain_db: -2.0, ..crate::shot::full_rack() };
+        let mut s = Saved { params: Params { bypass: true, ..set.clone() }, presets: starter_presets(&Params::default()), presets_seeded: true, ..Default::default() };
+        save_preset(&mut s, "Mine", true);
+        let text = ron::to_string(&s).unwrap();
+        let mut s = crate::parse_saved(Some(&text)).unwrap();
+        let mine = s.presets.len() - 1;
+        for bypass in [false, true] {
+            let picked = with_preset(&Params { bypass, ..Params::default() }, &s.presets[mine]);
+            assert!(picked == Params { bypass, ..set.clone() });
+            s.params = picked;
+            assert_eq!(preset_state(&s), Some((mine, false)));
+        }
+        s.params.input_gain_db += 3.0;
+        assert_eq!(preset_state(&s), Some((mine, true)), "what Smart setup measures is a part of it");
+
+        let old = crate::parse_saved(Some(&text.replace(",whole:true", "").replace(",whole:false", ""))).unwrap();
+        assert!(old.presets.len() == s.presets.len() && old.presets.iter().all(|p| !p.whole));
+        assert_eq!(with_preset(&Params::default(), &old.presets[mine]).input_gain_db, Params::default().input_gain_db);
     }
 
     /// The window with both devices picked, so nothing asks to set it up. Time only passes with sound.

@@ -9,7 +9,7 @@ impl App {
             self.smart_notes(ui);
             rows(ui, |ui| {
                 self.tool_row(ui, Page::TestMic, "Record 10 seconds and hear them as they were and cleaned", "F6");
-                let about = "Listens to your room, then to you for 15 seconds, and sets every step for your voice";
+                let about = "Listens to your room, then to you reading a few lines, and sets every step for your voice";
                 ui::setting(ui, icon::SETUP, "Smart setup", about, |ui| self.smart_button(ui));
                 self.tool_row(ui, Page::Learn, "Teach it a noise to mute, or your voice, which it never cuts", "F7");
                 self.tool_row(ui, Page::Scope, "What comes in and what goes out, by pitch", "F8");

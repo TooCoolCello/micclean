@@ -10,7 +10,7 @@
 use crate::dsp::{Chain, FRAME, Learner, Meters, Params, Profiles, SR, db2lin};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
-use ringbuf::HeapRb;
+use ringbuf::{HeapCons, HeapRb};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use serde::{Deserialize, Serialize};
 use sonora::config::{EchoCanceller, MaxProcessingRate, Pipeline, TransparentModeType};
@@ -52,6 +52,11 @@ pub struct Shared {
     /// A recording a new `record` cut short (an empty one stops it), for the GUI to drop.
     pub discarded: Option<Vec<f32>>,
     pub record_progress: Option<f32>,
+    /// Set by the GUI: the recording has enough and comes back as long as it is by now.
+    pub record_done: bool,
+    /// A recording's sound while it runs (mono, SR), for Smart setup to follow you reading. When
+    /// nobody empties it, it only fills up.
+    pub tap: Option<HeapCons<f32>>,
     /// Silences the monitor output while a recording plays back on it.
     pub mute_monitor: bool,
     /// Silences what's sent (not Hear myself) while Smart setup listens to the room and to you
@@ -411,13 +416,15 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     let (mut ref_in, mut ref_out) = (vec![0.0f32; ref_n], vec![0.0f32; ref_n]);
     let (mut starved, mut behind) = (0, 0u32);
     let (mut rec, mut rec_pos) = (None::<Vec<f32>>, 0);
+    let (mut tap, tapped) = HeapRb::<f32>::new(SR as usize).split();
     // ponytail: dev-only (keep-clips), allocated on this thread when a recording starts.
     let taps_ok = crate::clips::keep() && rate == SR as u32 && echo.as_ref().is_some_and(|e| e.1 == SR as u32);
     let mut taps = None::<(Vec<f32>, Vec<f32>)>;
     let channel = dev.input_channel.map(usize::from);
     let (mut looks, mut mic_peak, mut gate_open) = (0, 0.0f32, false);
     let (gate_moved, mut mute_monitor, mut mute_sent) = {
-        let sh = shared.lock().map_err(es)?;
+        let mut sh = shared.lock().map_err(es)?;
+        sh.tap = Some(tapped);
         (sh.gate_moved.clone(), sh.mute_monitor, sh.mute_sent)
     };
     let sh = shared.clone();
@@ -466,6 +473,9 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         taps = (taps_ok && !buf.is_empty()).then(|| (Vec::with_capacity(buf.len()), Vec::with_capacity(buf.len() * 5 / 4)));
                         sh.discarded = rec.replace(buf);
                         rec_pos = 0;
+                    }
+                    if std::mem::take(&mut sh.record_done) && let Some(r) = &mut rec {
+                        r.truncate(rec_pos); // keeps its memory: nothing is freed here
                     }
                     // The GUI empties these when it reads them.
                     for (c, (a, p)) in sh.channel_peak.iter_mut().zip(mic_peaks.iter()).enumerate() {
@@ -549,6 +559,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     let k = (r.len() - rec_pos).min(FRAME);
                     r[rec_pos..rec_pos + k].copy_from_slice(&frame[..k]);
                     rec_pos += k;
+                    tap.push_slice(&frame); // never waits: what doesn't fit is left out
                 }
                 chain.process(&params, &profiles, &mut frame);
                 for (o, is_monitor) in &mut outs {
@@ -1377,6 +1388,38 @@ mod tests {
         assert_eq!(raw.len(), 2 * SR as usize);
         assert!(mic.len() >= raw.len() && mic.len() <= raw.len() + FRAME, "mic tap {}", mic.len());
         assert!(refs.len() > raw.len() * 9 / 10, "ref tap {}", refs.len());
+    }
+
+    /// A tone into CABLE-C is the mic, and only silence goes to CABLE-D: what follows you reading
+    /// gets sample for sample what is recorded, and `record_done` ends the recording there.
+    #[test]
+    #[ignore]
+    fn the_tap_is_the_recording_on_the_test_cables() {
+        let cable = |c: char, end: &str| format!("CABLE-{c} {end} (VB-Audio Cable {c})");
+        let dev = Devices { input: cable('C', "Output"), output: cable('D', "Input"), ..Devices::default() };
+        assert!(test_cables_only(&dev));
+        let shared = Arc::new(Mutex::new(Shared { mute_sent: true, ..Shared::default() }));
+        let (_tone, mut out) = open_output(&cable('C', "Input"), shared.clone(), None).expect("tone");
+        let mut tone = (0..).map(|n| 0.05 * (n as f32 * 0.05).sin());
+        let _engine = start(&dev, shared.clone()).expect("start");
+        shared.lock().unwrap().record = Some(vec![0.0; 30 * SR as usize]);
+        let (mut heard, mut asked) = (Vec::new(), None);
+        let raw = loop {
+            out.push_iter(tone.by_ref().take(SR as usize / 30));
+            std::thread::sleep(Duration::from_millis(33));
+            let mut sh = shared.lock().unwrap();
+            heard.extend(sh.tap.as_mut().unwrap().pop_iter());
+            if let Some(raw) = sh.recorded.take() {
+                break raw;
+            }
+            if heard.len() > SR as usize && asked.is_none() {
+                (sh.record_done, asked) = (true, Some(std::time::Instant::now()));
+            }
+            assert!(asked.is_none_or(|at| at.elapsed() < Duration::from_secs(1)), "the recording doesn't end");
+        };
+        let peak = raw.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        println!("{} recorded, {} tapped, peak {peak:.3}, back after {:?}", raw.len(), heard.len(), asked.unwrap().elapsed());
+        assert!(raw == heard && peak > 0.01, "not the same sound");
     }
 }
 

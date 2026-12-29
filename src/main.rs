@@ -31,6 +31,7 @@ use dsp::{Band, BandKind, Denoiser, Fx, FxKind, FxMeter, Kind, Listen, Meters, N
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Stroke, ViewportCommand};
 use frame::{Live, Page};
 use pages::tray;
+use ringbuf::traits::Consumer;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,7 +221,13 @@ struct Saved {
 struct Preset {
     name: String,
     params: Params,
+    /// Saved after Smart setup: brings back every setting. The others are a style.
+    #[serde(default)]
+    whole: bool,
 }
+
+/// The preset that Smart setup's "Save as my default" keeps, first in the list.
+const MY_DEFAULT: &str = "My default";
 
 /// The gate counts as muting you from here down; above, it only turns you down (a low Ratio or a
 /// high floor).
@@ -229,14 +236,17 @@ const SHUT_DB: f32 = -20.0;
 /// `current` with a preset picked: a preset is a style (its rack included), so what Smart
 /// setup measured for your mic and voice (input gain, gate level, the first Tone, the first
 /// compressor's level, loudness) stays, and so does Bypass (a listening aid, not part of
-/// a preset).
-fn with_preset(current: &Params, preset: &Params) -> Params {
+/// a preset). A whole preset sets everything but Bypass.
+fn with_preset(current: &Params, preset: &Preset) -> Params {
+    if preset.whole {
+        return Params { bypass: current.bypass, ..preset.params.clone() };
+    }
     let mut p = Params {
         bypass: current.bypass,
         input_gain_db: current.input_gain_db,
         gate_threshold_db: current.gate_threshold_db,
         output_gain_db: current.output_gain_db,
-        ..preset.clone()
+        ..preset.params.clone()
     };
     // The whole Tone: its output and auto gain are set for its bands.
     if let (Some(t), Some(dsp::Slot { fx: Fx::Eq(mine), .. })) = (p.tone_mut(), current.first(FxKind::Eq)) {
@@ -248,8 +258,8 @@ fn with_preset(current: &Params, preset: &Params) -> Params {
     p
 }
 
-/// The current settings are this preset's style.
-fn same_preset(preset: &Params, current: &Params) -> bool {
+/// The current settings are this preset's.
+fn same_preset(preset: &Preset, current: &Params) -> bool {
     with_preset(current, preset) == *current
 }
 
@@ -268,7 +278,7 @@ fn starter_presets(current: &Params) -> Vec<Preset> {
     let gaming = Params { denoise_strength: 1.0, gate_hold_ms: 250.0, vad_threshold: 0.6, ..talking.clone() };
     [("Talking", talking), ("Singing", singing), ("Gaming", gaming)]
         .into_iter()
-        .map(|(name, params)| Preset { name: name.into(), params })
+        .map(|(name, params)| Preset { name: name.into(), params, whole: false })
         .collect()
 }
 
@@ -656,14 +666,86 @@ struct Calib {
     frame: u64,
     quiet: Vec<smart::Quiet>,
     talk: Vec<smart::Take>,
-    /// Your mic before the chain, to try the chosen settings on. Arrives just before the end.
+    /// The mic since the last pass, for `follow`.
+    sound: Vec<f32>,
+    follow: follow::Follow,
+    /// A made-up reader's word, for tests and pictures.
+    #[cfg(test)]
+    fake: Option<usize>,
+    /// The word you're at, since when, and when the last one was read.
+    word: usize,
+    moved: Instant,
+    read: Option<Instant>,
+    /// Your voice was there.
+    heard: Instant,
+    /// It has enough and waits for its recording.
+    ending: Option<Instant>,
+    /// Your mic before the chain, to try the chosen settings on. Arrives at the end.
     audio: Option<Vec<f32>>,
     /// Keep-clips only (clips.rs): the mic before echo cancellation, and its reference.
     taps: Option<(Vec<f32>, Vec<f32>)>,
 }
 
+impl Calib {
+    fn new() -> Self {
+        let start = Instant::now();
+        let reading = start + Duration::from_secs_f32(CALIB_QUIET);
+        Self {
+            start,
+            frame: 0,
+            quiet: Vec::new(),
+            talk: Vec::new(),
+            sound: Vec::new(),
+            follow: follow::Follow::new(),
+            #[cfg(test)]
+            fake: None,
+            word: 0,
+            moved: reading,
+            read: None,
+            heard: reading,
+            ending: None,
+            audio: None,
+            taps: None,
+        }
+    }
+
+    /// Seconds into the reading, less than 0 while it listens to the room.
+    fn reading(&self) -> f32 {
+        self.start.elapsed().as_secs_f32() - CALIB_QUIET
+    }
+
+    /// How many words you've read, and whether that's all of them.
+    fn words(&self) -> (usize, bool) {
+        #[cfg(test)]
+        if let Some(n) = self.fake {
+            return (n, n >= PASSAGE.split_whitespace().count());
+        }
+        (self.follow.word(), self.follow.done())
+    }
+
+    /// There's enough of your voice to go by.
+    fn enough(&self) -> bool {
+        self.reading() >= READ_LEAST && self.talk.len() >= ENOUGH
+    }
+
+    /// Whether it can stop listening: with enough to go by, half a second after the last word, or
+    /// from READ_USUAL on when it can't follow you (any more).
+    fn heard_all(&self) -> bool {
+        let read = self.read.is_some_and(|at| at.elapsed() >= Duration::from_millis(500));
+        let lost = self.reading() >= READ_USUAL && self.moved.elapsed() >= Duration::from_secs(3);
+        self.enough() && (read || lost) || self.reading() >= READ_MOST
+    }
+}
+
+/// Seconds: the room first, then you reading.
 const CALIB_QUIET: f32 = 3.0;
-const CALIB_END: f32 = 18.0;
+const READ_LEAST: f32 = 10.0;
+const READ_USUAL: f32 = 15.0;
+const READ_MOST: f32 = 30.0;
+/// Looks at your voice (about 30 for each second of it) that Smart setup's choices rest on. Any 200
+/// in a row of a recorded voice chose the same as all of it to 0.5 dB (de-esser 2 dB), any 60, the
+/// least it takes, only to 3 dB (6 dB).
+const ENOUGH: usize = 200;
 /// Read aloud during Smart setup: plenty of S sounds for the de-esser, and a range of pitch.
 const PASSAGE: &str = "Some days start slowly. I sip my coffee, check the schedule, and see what's waiting for us. \
     Six messages, a missed call, and a song stuck in my head since Sunday. \
@@ -775,6 +857,8 @@ struct App {
     /// What the last Smart setup changed (or why it couldn't), and the settings from before it.
     smart_report: Vec<String>,
     smart_undo: Option<Params>,
+    /// Smart setup's question is open: keep what it did as a preset?
+    ask_save: bool,
     hearing: hear::Hearing,
     /// Windows' rate for the input, output and monitor devices, looked up on each restart.
     rates: [Option<u32>; 3],
@@ -977,6 +1061,7 @@ impl App {
             calib: None,
             smart_report: Vec::new(),
             smart_undo: None,
+            ask_save: false,
             hearing: Default::default(),
             rates: [None; 3],
             in_channels: 1,
@@ -1262,11 +1347,12 @@ impl App {
     }
 
     /// An update may install by itself: never before you're set up (who put the cable off hasn't
-    /// seen the switch for it yet), in the middle of a sentence, nor while Smart setup, a
-    /// recording, a learn or a playback is going.
+    /// seen the switch for it yet), in the middle of a sentence, nor while Smart setup or its
+    /// question, a recording, a learn or a playback is going.
     fn may_update(&self) -> bool {
         let set_up = self.saved.setup_done && !(self.saved.easy && self.saved.devices.output.is_empty());
-        self.installed && set_up && !self.occupied() && self.last_voice.elapsed() > Duration::from_secs(10)
+        let asking = self.ask_save || self.preset_edit.is_some();
+        self.installed && set_up && !self.occupied() && !asking && self.last_voice.elapsed() > Duration::from_secs(10)
     }
 
     /// The recording plays, or is being cleaned to play.
@@ -1404,6 +1490,9 @@ impl App {
                     self.clip = Some(clip);
                 }
             }
+        }
+        if let (Some(c), Some(tap)) = (&mut self.calib, &mut sh.tap) {
+            c.sound.extend(tap.pop_iter());
         }
         self.record_progress = sh.record_progress;
         let peaks = std::mem::take(&mut sh.channel_peak);
@@ -1629,7 +1718,8 @@ impl App {
 
     /// An empty buffer ends a recording at once.
     fn stop_recording(&self) {
-        self.shared.lock().unwrap().record = Some(Vec::new());
+        let mut sh = self.shared.lock().unwrap();
+        (sh.record, sh.record_done) = (Some(Vec::new()), false);
     }
 
     /// Samples the meters once per audio frame while Smart setup runs, then applies what it
@@ -1637,7 +1727,22 @@ impl App {
     fn smart_step(&mut self) {
         let Some(c) = &mut self.calib else { return };
         let t = c.start.elapsed().as_secs_f32();
-        if t >= CALIB_END {
+        if t >= CALIB_QUIET {
+            c.follow.feed(&c.sound);
+            let (word, read) = c.words();
+            if word > c.word {
+                (c.word, c.moved, c.heard) = (word, Instant::now(), Instant::now());
+            }
+            if read && c.read.is_none() {
+                c.read = Some(Instant::now());
+            }
+        }
+        c.sound.clear();
+        if c.ending.is_none() && c.heard_all() {
+            c.ending = Some(Instant::now());
+            self.shared.lock().unwrap().record_done = true;
+        }
+        if c.ending.is_some_and(|at| c.audio.is_some() || at.elapsed() >= Duration::from_secs(1)) {
             let c = self.calib.take().expect("checked above");
             if c.audio.is_none() {
                 // Not back in time (the audio restarted?): it mustn't turn up as a test clip.
@@ -1651,7 +1756,8 @@ impl App {
                     {
                         logfile::line(&format!("No backup before Smart setup: {e}"));
                     }
-                    logfile::line(&format!("Smart setup {}", o.measured));
+                    let words = PASSAGE.split_whitespace().count();
+                    logfile::line(&format!("Smart setup {}, followed you to word {} of {words} in {:.1} s", o.measured, c.word, c.reading()));
                     if let Some(audio) = &c.audio {
                         let before = o.params.output_gain_db;
                         o.params.output_gain_db = smart::output_gain(&o.params, &self.saved.profiles, audio);
@@ -1675,6 +1781,7 @@ impl App {
                     }
                     self.saved.smart = Some(chosen);
                     self.smart_undo = Some(old);
+                    self.ask_save = true;
                 }
                 Err(e) => self.smart_report = vec![e],
             }
@@ -1696,8 +1803,9 @@ impl App {
                 // Past the click of the button.
                 c.quiet.push(smart::Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db });
             }
-        } else if m.vad >= 0.5 {
+        } else if m.vad >= 0.5 && m.gate_level_db >= smart::room(&c.quiet) + smart::OVER_ROOM {
             // Talking, not the pauses between words.
+            c.heard = Instant::now();
             let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, fx_level(FxKind::Deess), fx_level(FxKind::Comp));
             c.talk.push(smart::Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
         }
@@ -1762,7 +1870,7 @@ impl App {
         loaded.setup_done = true;
         (loaded.easy, loaded.full_size, loaded.full_max) = (self.saved.easy, self.saved.full_size, self.saved.full_max);
         self.saved = loaded;
-        (self.smart_report, self.smart_undo, self.reset_undo, self.preset_edit) = (Vec::new(), None, None, None);
+        (self.smart_report, self.smart_undo, self.ask_save, self.reset_undo, self.preset_edit) = (Vec::new(), None, false, None, None);
         self.settings_toast(ui::Severity::Info, format!("Loaded {name}. Your settings from before are the newest backup."));
         logfile::line(&format!("Loaded settings from {}", path.display()));
     }
@@ -2142,12 +2250,12 @@ mod tests {
         (tuned.comp_mut().unwrap().makeup_db, tuned.comp_mut().unwrap().auto_gain) = (2.0, true);
         tuned.bands_mut().unwrap()[1] = Some(Band::new(BandKind::Bell, 300.0, 1.0, -3.0));
         tuned.tone_mut().unwrap().output_db = 1.5;
-        let singing = with_preset(&tuned, &presets[1].params);
+        let singing = with_preset(&tuned, &presets[1]);
         assert_eq!((singing.input_gain_db, singing.gate_threshold_db, singing.output_gain_db), (18.0, -38.0, -4.0));
         assert_eq!((singing.bands(), singing.comp().unwrap().makeup_db), (tuned.bands(), 2.0));
         assert_eq!((singing.first(FxKind::Eq).unwrap().fx, singing.comp().unwrap().auto_gain), (tuned.first(FxKind::Eq).unwrap().fx, true), "what goes with them too");
         assert_eq!((singing.gate_hold_ms, singing.comp().unwrap().ratio), (900.0, 2.0), "the Singing style itself");
-        assert!(same_preset(&presets[1].params, &singing) && !same_preset(&presets[2].params, &singing));
+        assert!(same_preset(&presets[1], &singing) && !same_preset(&presets[2], &singing));
     }
 
     #[test]
@@ -2166,7 +2274,7 @@ mod tests {
         // Starter presets are built from these settings, so the EQ carries into all of them.
         let names: Vec<&str> = s.presets.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Talking", "Singing", "Gaming"]);
-        assert!(same_preset(&s.presets[0].params, &s.params), "Talking should match the loaded settings");
+        assert!(same_preset(&s.presets[0], &s.params), "Talking should match the loaded settings");
         assert!(s.presets.iter().all(|p| p.params.bands() == s.params.bands()));
 
         // After one save the file has bands only, and editing them sticks.

@@ -35,7 +35,7 @@ The Mac version is new and untested so far; it has everything except plugins.
 - Live graphs, most of which you can drag. With Hear myself on, hold a button to hear only what an
   effect takes away, adds or listens to (others hear silence meanwhile). Controls that add delay
   show how much
-- Smart setup: 3 seconds of your room and 15 of you reading set the main controls for your voice, then
+- Smart setup: 3 seconds of your room and you reading a few lines set the main controls for your voice, then
   get tried on that recording so your loudest words stay clear of the limiter. Undo, and a
   Suggest button in each effect
 - Record 10 seconds, then compare the original with the processed version

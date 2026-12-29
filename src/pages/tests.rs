@@ -111,6 +111,159 @@ fn smart_setup_leads_through_and_cancels() {
     assert!(s.app.calib.is_none() && s.app.shared.lock().unwrap().record.as_ref().is_some_and(Vec::is_empty));
 }
 
+/// Smart setup as it stands once you've read for `reading` seconds and it saw `looks` of your voice.
+fn read_for(s: &mut Shot, reading: f32, looks: usize, word: usize) {
+    s.app.start_smart();
+    let c = s.app.calib.as_mut().unwrap();
+    for at in [&mut c.start, &mut c.moved, &mut c.heard] {
+        *at -= Duration::from_secs_f32(CALIB_QUIET + reading);
+    }
+    (c.quiet, c.talk) = (smart::tests::quiet(-70.0), vec![smart::tests::take(-26.0, -20.0, -40.0); looks]);
+    c.fake = Some(word);
+    s.app.smart_step();
+}
+
+/// Its recording comes back, and it says how it went.
+fn finish(s: &mut Shot) {
+    assert!(std::mem::take(&mut s.app.shared.lock().unwrap().record_done), "the recording isn't asked for");
+    s.app.shared.lock().unwrap().recorded = Some(vec![0.0; dsp::SR as usize]);
+    s.app.sync(1.0);
+    s.app.smart_step();
+    s.run(0.4, vec![]);
+}
+
+/// It ends half a second after the last word, without it once it can't follow you, never before
+/// there's enough to go by, and at the latest after 30 s.
+#[test]
+fn smart_setup_ends_when_you_have_read_it() {
+    let all = PASSAGE.split_whitespace().count();
+    // Seconds of reading, looks at your voice, words read: it ends now, or half a second on.
+    for (reading, looks, word, now, soon) in [
+        (12.0, 300, all, false, true),
+        (12.0, 300, all - 1, false, false),
+        (8.0, 300, all, false, false), // too short
+        (12.0, 150, all, false, false), // hardly any voice
+        (14.5, 300, 0, false, false),
+        (15.1, 300, 0, true, true), // can't follow you
+        (15.1, 300, 20, false, false), // still follows you
+        (15.1, 150, 0, false, false),
+        (29.0, 0, all, false, false),
+        (30.1, 0, 0, true, true),
+    ] {
+        let mut s = shot(Page::Overview, [720, 520]);
+        read_for(&mut s, reading, looks, word);
+        let case = format!("{reading} s, {looks} looks, word {word}");
+        assert_eq!(s.app.calib.as_ref().unwrap().ending.is_some(), now, "{case}");
+        let c = s.app.calib.as_mut().unwrap();
+        c.read = c.read.map(|at| at - Duration::from_millis(500));
+        s.app.smart_step();
+        assert_eq!(s.app.calib.as_ref().unwrap().ending.is_some(), soon, "{case}, half a second on");
+    }
+}
+
+/// The recording's sound gets to what follows you, from the start of Smart setup on.
+#[test]
+fn smart_setup_hears_the_mic() {
+    use ringbuf::traits::{Producer, Split};
+    let mut s = shot(Page::Overview, [720, 520]);
+    let (mut mic, tap) = ringbuf::HeapRb::<f32>::new(1000).split();
+    s.app.shared.lock().unwrap().tap = Some(tap);
+    mic.push_slice(&[0.5; 1000]); // a test recording from before
+    s.app.start_smart();
+    for part in [[0.1; 480], [0.2; 480]] {
+        mic.push_slice(&part);
+        s.app.sync(1.0);
+    }
+    assert_eq!(s.app.calib.as_ref().unwrap().sound, [[0.1; 480], [0.2; 480]].concat());
+    s.app.smart_step();
+    assert!(s.app.calib.as_ref().unwrap().sound.is_empty());
+}
+
+/// It asks whether to keep the setup after it worked, also when nothing had to change, and not
+/// after it failed or was cancelled. Esc is "Not now".
+#[test]
+fn smart_setup_asks_once_it_worked() {
+    let asks = "Save this setup?";
+    let mut s = shot(Page::Tools, [720, 520]);
+    for run in ["first", "again", "nothing left"] {
+        read_for(&mut s, 16.0, 300, 0);
+        finish(&mut s);
+        assert!(s.app.calib.is_none() && s.app.smart_undo.is_some() && s.find(asks).is_some(), "{run}");
+        assert!(!s.app.may_update(), "no update under the question");
+        assert_eq!(s.find("Your settings already suit your voice. Nothing changed.").is_some(), run == "nothing left", "{:?}", s.app.smart_report);
+        s.act("key Escape; wait 0.4");
+        assert!(s.find(asks).is_none() && s.app.saved.presets.iter().all(|p| !p.whole), "{run}");
+    }
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 30.1, 10, 0);
+    finish(&mut s);
+    assert!(s.app.calib.is_none() && s.app.smart_report.len() == 1 && s.app.smart_undo.is_none());
+    assert!(s.find(asks).is_none() && s.find("Save...").is_none(), "asks after it failed");
+    read_for(&mut s, 5.0, 100, 9);
+    s.run(0.2, vec![]);
+    s.act("key Escape; wait 0.4");
+    assert!(s.app.calib.is_none() && s.find(asks).is_none(), "asks after Cancel");
+}
+
+/// "My default" is one preset, first in the list. A new one gets a free name, and says so when it
+/// takes another's place.
+#[test]
+fn smart_setup_can_be_saved() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.saved.presets = starter_presets(&Params::default());
+    let others = s.app.saved.presets.len();
+    for gain in [3.0, 5.0] {
+        s.app.saved.params.input_gain_db = gain;
+        s.state("tuned");
+        s.run(0.2, vec![]);
+        click(&mut s, "Save...");
+        assert_eq!(s.find("Saving as your default").is_some(), gain == 5.0, "says what it replaces");
+        click(&mut s, "Save as my default");
+        let list = &s.app.saved.presets;
+        assert!(list.len() == others + 1 && list[0].name == MY_DEFAULT && list[0].whole);
+        assert!(list[0].params.input_gain_db == gain && s.app.saved.last_preset == MY_DEFAULT && !s.app.ask_save);
+    }
+    let replaces = "Replaces the preset of the same name";
+    for name in ["Smart setup", "Smart setup 2"] {
+        click(&mut s, "Save...");
+        click(&mut s, "Save as a new preset");
+        assert!(s.app.preset_edit.as_ref().is_some_and(|(_, n)| n == name) && s.find(replaces).is_none());
+        s.act("key Enter; wait 0.4");
+        assert!(s.app.saved.presets.last().is_some_and(|p| p.name == name && p.whole));
+    }
+    click(&mut s, "Save...");
+    click(&mut s, "Save as a new preset");
+    s.act("hold ctrl; key A; hold none; type Smart setup; wait 0.2");
+    assert!(s.find(replaces).is_some());
+    click(&mut s, "Cancel");
+    assert_eq!(s.app.saved.presets.len(), others + 3);
+}
+
+/// The text is there whole and big in every window, at every word, and nothing moves as you read.
+#[test]
+fn the_text_to_read_fits() {
+    for (size, easy, height) in [([1320, 820], false, 5.0 * 26.0), ([720, 520], false, 5.0 * 26.0), ([440, 620], true, 7.0 * 22.0), ([440, 480], true, 6.0 * 20.0)] {
+        let mut s = shot(Page::Overview, size);
+        s.app.saved.easy = easy;
+        s.app.start_smart();
+        s.run(0.4, vec![]);
+        let cancel = s.find("Cancel").unwrap();
+        s.app.calib = None;
+        let mut before = None;
+        for word in 0..=PASSAGE.split_whitespace().count() {
+            read_for(&mut s, 4.0, 0, word);
+            s.run(if word == 0 { 0.4 } else { 0.05 }, vec![]);
+            // Shot only lists text that nothing cuts off.
+            let text = s.find(PASSAGE).unwrap_or_else(|| panic!("cut off at {size:?}"));
+            assert!(s.ctx.content_rect().contains_rect(text) && text.height() > height, "{text:?} at {size:?}");
+            // The line under a word may stand out a little.
+            assert!(before.get_or_insert(text).expand(6.0).contains_rect(text), "moves at word {word}, {size:?}");
+            assert_eq!(s.find("Cancel").unwrap(), cancel, "word {word}, {size:?}");
+            assert_eq!(s.find("We can't hear you").is_some(), word == 0, "word {word}, {size:?}");
+        }
+    }
+}
+
 /// What Smart setup did stands on the pages it starts from, whole, and Undo puts every setting back.
 #[test]
 fn smart_setup_can_be_undone() {

@@ -127,7 +127,7 @@ impl App {
     pub fn smart_card(&mut self, ui: &mut egui::Ui) {
         let desc = match self.saved.smart {
             Some(_) => "Set for your voice. Run it again after a new mic or a new room",
-            None => "Listens to your room, then to you for 15 seconds, and sets every step for your voice",
+            None => "Listens to your room, then to you reading a few lines, and sets every step for your voice",
         };
         let chosen = self.saved.smart.as_ref().map(chosen_values);
         let control = |ui: &mut egui::Ui| self.smart_button(ui);
@@ -151,11 +151,12 @@ impl App {
         if !has_undo && self.smart_report.is_empty() {
             return;
         }
-        let (mut undo, mut dismiss) = (false, false);
+        let (mut undo, mut save, mut dismiss) = (false, false, false);
         let control = |ui: &mut egui::Ui| {
             dismiss = ui::Btn::new("Hide these notes").icon(icon::CLOSE).subtle().icon_only(true).show(ui).on_hover_text("Smart setup's settings stay").clicked();
             undo = has_undo
                 && ui::icon_button(ui, true, icon::UNDO, "Undo").on_hover_text("Puts every setting back to how it was before Smart setup").clicked();
+            save = has_undo && ui::icon_button(ui, true, icon::SAVE, "Save...").on_hover_text("Keep this as your default or as a new preset").clicked();
         };
         let title = if has_undo { "What Smart setup did" } else { "Smart setup" };
         let card = ui.scope(|ui| {
@@ -169,6 +170,7 @@ impl App {
         if self.calib.is_none() && ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(SMART_RAN))).is_some() {
             ui.scroll_to_rect(card.response.rect, None);
         }
+        self.ask_save |= save;
         if dismiss {
             (self.smart_report, self.smart_undo) = (Vec::new(), None);
         }
@@ -190,20 +192,61 @@ impl App {
     }
 
     pub fn start_smart(&mut self) {
-        self.calib = Some(Calib { start: Instant::now(), frame: 0, quiet: Vec::new(), talk: Vec::new(), audio: None, taps: None });
-        self.shared.lock().unwrap().record = Some(vec![0.0; (CALIB_END as usize - 1) * dsp::SR as usize]);
+        self.calib = Some(Calib::new());
+        let mut sh = self.shared.lock().unwrap();
+        sh.record = Some(vec![0.0; (CALIB_QUIET + READ_MOST) as usize * dsp::SR as usize]);
+        sh.record_done = false;
+        // What a test recording left in it.
+        sh.tap.iter_mut().for_each(|t| _ = t.clear());
     }
 
-    /// Over every page while Smart setup listens: what to do now and how far it is.
+    /// Over every page while Smart setup listens: what to do now, and the text with how far you are.
+    /// After it, whether to keep what it did.
     pub fn smart_dialog(&mut self, ctx: &egui::Context) {
-        let Some(t) = self.calib.as_ref().map(|c| c.start.elapsed().as_secs_f32()) else { return };
-        let title = if t < CALIB_QUIET { "Stay quiet for a moment" } else { "Read this out loud, like in a call" };
-        let pressed = ui::dialog(ctx, "smart setup", title, &["Cancel"], |ui| {
-            ui.label(if t < CALIB_QUIET { "Tacet listens to your room first. Then you read a few lines to it." } else { PASSAGE });
+        let Some(c) = &self.calib else { return self.save_question(ctx) };
+        let (reading, (word, read)) = (c.reading(), c.words());
+        let quiet = reading < 0.0;
+        // The whole text and still too little to go by.
+        let more = read && !c.enough();
+        let title = match () {
+            _ if c.ending.is_some() => "One moment",
+            _ if quiet => "Stay quiet for a moment",
+            _ if more => "Keep talking a little longer",
+            _ => "Read this out loud",
+        };
+        let silent = !quiet && !read && c.ending.is_none() && c.heard.elapsed() >= Duration::from_secs(3);
+        let part = if quiet { reading / CALIB_QUIET + 1.0 } else { (word as f32 / PASSAGE.split_whitespace().count() as f32).max(reading / READ_MOST) };
+        let title = RichText::new(title).font(ui::title_font(28.0));
+        let pressed = ui::dialog_sized(ctx, "smart setup", title, &["Cancel"], 680.0, |ui| {
+            let text = passage(ui, if quiet { 0 } else { word });
+            // The text's place is there from the start, so nothing moves when it comes.
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), text.size().y), Sense::hover());
+            let p = ui::pal(ui);
+            if quiet {
+                let line = "Tacet listens to your room first. Then you read a few lines to it.";
+                let line = ui.painter().layout(line.into(), FontId::proportional(20.0), p.text, rect.width());
+                let below = rect.with_min_y(rect.top() + line.size().y);
+                ui.painter().galley(rect.min, line, p.text);
+                let left = (-reading).ceil().max(1.0);
+                ui.painter().text(below.center(), Align2::CENTER_CENTER, left, ui::title_font(68.0), p.accent);
+            } else {
+                ui.painter().galley(rect.min, text, p.text);
+                ui::spot(ui, PASSAGE, rect);
+            }
             ui.add_space(8.0);
-            progress(ui, t / CALIB_END);
-            ui.add_space(2.0);
-            ui::caption(ui, "Others hear silence while it listens.");
+            progress(ui, part);
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                if silent {
+                    let title = if c.talk.is_empty() { "We can't hear you yet" } else { "We can't hear you any more" };
+                    let mic = frame::short_device(&self.saved.devices.input);
+                    ui::info_bar(ui, Severity::Warning, title, &format!("Is {mic} on, and is it the right mic?"), false, |_| {});
+                } else {
+                    ui::caption(ui, if more { "Say anything you like. It ends by itself." } else { "Others hear silence while it listens. It ends by itself." });
+                }
+            });
+            true
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SMART_RAN), true));
         if pressed.is_some() {
@@ -211,6 +254,60 @@ impl App {
             self.stop_recording();
         }
     }
+
+    /// Whether to keep what Smart setup did as a preset. It is on already, and Undo stays.
+    fn save_question(&mut self, ctx: &egui::Context) {
+        if !self.ask_save {
+            return;
+        }
+        let steps = self.smart_undo.as_ref().map_or(0, |old| smart::changes(old, &self.saved.params).len());
+        let done = match steps {
+            0 => "Your settings already suit your voice. Nothing changed.".into(),
+            1 => "1 step is set for your voice now.".into(),
+            n => format!("{n} steps are set for your voice now."),
+        };
+        let had = self.saved.presets.iter().any(|p| p.name == MY_DEFAULT);
+        let pressed = ui::dialog(ctx, "smart setup save", "Save this setup?", &["Save as my default", "Save as a new preset", "Not now"], |ui| {
+            ui.label(done);
+            let back = if self.saved.easy { "You get it back under Presets, in Detailed view." } else { "You get it back under Presets, whatever you change later." };
+            ui.label(back);
+            if had {
+                ui::caption(ui, "Saving as your default replaces the one from before.");
+            }
+        });
+        match pressed {
+            None => return,
+            Some(0) => frame::save_preset(&mut self.saved, MY_DEFAULT, true),
+            Some(1) => {
+                let free = |name: &String| self.saved.presets.iter().all(|p| p.name != *name);
+                let names = std::iter::once("Smart setup".into()).chain((2..).map(|n| format!("Smart setup {n}")));
+                self.preset_edit = names.into_iter().find(free).map(|name| (frame::PresetEdit::New { whole: true }, name));
+            }
+            Some(_) => {}
+        }
+        self.ask_save = false;
+    }
+}
+
+/// The text to read, as big as there is room for: the words you've read are dimmed and the one
+/// you're at is marked. Only colours change, so nothing moves.
+fn passage(ui: &egui::Ui, word: usize) -> Arc<egui::Galley> {
+    let p = ui::pal(ui);
+    let start = word.checked_sub(1).map_or(0, |n| PASSAGE.match_indices(' ').nth(n).map_or(PASSAGE.len(), |(i, _)| i + 1));
+    let end = PASSAGE[start..].find(' ').map_or(PASSAGE.len(), |i| start + i);
+    // What the dialog has around it.
+    let (width, room) = (ui.available_width(), ui.ctx().content_rect().height() - 278.0);
+    let sizes: &[f32] = if width > 560.0 { &[26.0, 22.0, 20.0, 18.0, 16.0] } else { &[22.0, 20.0, 18.0, 16.0] };
+    let layout = |size: f32| {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = width;
+        let mut add = |text, color, underline| job.append(text, 0.0, egui::TextFormat { underline, ..egui::TextFormat::simple(FontId::proportional(size), color) });
+        add(&PASSAGE[..start], p.text4, egui::Stroke::NONE);
+        add(&PASSAGE[start..end], p.accent, egui::Stroke::new(2.0, p.accent));
+        add(&PASSAGE[end..], p.text, egui::Stroke::NONE);
+        ui.painter().layout_job(job)
+    };
+    sizes.iter().map(|&s| layout(s)).find(|g| g.size().y <= room).unwrap_or_else(|| layout(sizes[sizes.len() - 1]))
 }
 
 /// What your average level going out means: the headline, what to do about it, how good it is, and
@@ -246,4 +343,29 @@ fn chosen_values(p: &Params) -> Vec<(&'static str, String)> {
     }
     rows.push(("Loudness", db(p.output_gain_db)));
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What you've read is dimmed, the word you're at stands out, and every letter keeps its place.
+    #[test]
+    fn the_text_follows_you_word_by_word() {
+        egui::__run_test_ui(|ui| {
+            ui.set_width(632.0);
+            let p = ui::pal(ui);
+            let words: Vec<_> = PASSAGE.split(' ').collect();
+            let places = |g: &egui::Galley| -> Vec<_> { g.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.chr, r.pos + g.pos.to_vec2()))).collect() };
+            let start = places(&passage(ui, 0));
+            for n in 0..=words.len() {
+                let g = passage(ui, n);
+                let part = |color| g.job.sections.iter().filter(|s| s.format.color == color).map(|s| &g.job.text[s.byte_range.start.0..s.byte_range.end.0]).collect::<String>();
+                assert_eq!(part(p.text4).split_whitespace().collect::<Vec<_>>(), words[..n]);
+                assert_eq!(part(p.accent), words.get(n).copied().unwrap_or_default());
+                assert_eq!(part(p.text).split_whitespace().collect::<Vec<_>>(), words[(n + 1).min(words.len())..]);
+                assert!(places(&g) == start, "word {n} moves the text");
+            }
+        });
+    }
 }
