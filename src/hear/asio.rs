@@ -407,12 +407,47 @@ impl Drop for Stream {
 /// the two; channel is which channel of the mic, None its first. process gets each mono block in
 /// place, on the driver's thread, and what it leaves there plays on both sides of out, at the
 /// volume out has in Windows. An error is one plain sentence.
-pub fn open(mic: &str, channel: Option<u16>, out: &str, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
+// Stand-ins for the rest of what hear/ asks of this file, until the part that writes it is in.
+pub enum Refused {
+    #[allow(dead_code)]
+    Busy(String),
+    Never(String),
+}
+
+pub fn drivers() -> Vec<(String, String)> {
+    installed().into_iter().map(|(name, id)| (id, name)).collect()
+}
+
+pub fn find(mic: &str, channel: Option<u16>, out: &str) -> Result<(String, String), String> {
+    let names = |flow| endpoints(flow).map(|all| all.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+    let id = route(mic, channel, out, &names(eCapture)?, &names(eRender)?, &installed())?.0;
+    drivers().into_iter().find(|d| d.0 == id).ok_or("It's gone.".into())
+}
+
+pub fn channels(_id: &str) -> Result<super::Channels, String> {
+    Err("Not built yet.".into())
+}
+
+pub fn open<P: FnMut(&mut [f32]) + Send + 'static>(mic: &str, channel: Option<u16>, out: &str, _id: &str, _picks: Option<[u16; 3]>, _size: Option<u16>, process: impl FnOnce(u32) -> P + Send + 'static) -> Result<Stream, Refused> {
+    open_it(mic, channel, out, process(SR as u32)).map_err(Refused::Never)
+}
+
+impl Stream {
+    pub fn size(&self) -> u16 {
+        0
+    }
+
+    pub fn rate(&self) -> u32 {
+        SR as u32
+    }
+}
+
+fn open_it(mic: &str, channel: Option<u16>, out: &str, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
     let (mic, out) = (mic.to_string(), out.to_string());
     let plan = move || {
         let (ins, outs) = (endpoints(eCapture)?, endpoints(eRender)?);
         let names = |all: &[(String, IMMDevice)]| all.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-        let (id, mic, spot) = route(&mic, channel, &out, &names(&ins), &names(&outs), &drivers())?;
+        let (id, mic, spot) = route(&mic, channel, &out, &names(&ins), &names(&outs), &installed())?;
         let device = outs.into_iter().find(|(n, _)| *n == out).map(|(_, d)| d);
         let volume = windows_volume(&device.ok_or("The headphones aren't connected.")?)?;
         Ok(Plan { driver: Driver::load(&id)?, mic, out: spot, volume })
@@ -775,7 +810,7 @@ fn numbered(name: &str) -> (String, usize, usize) {
 }
 
 /// The ASIO drivers installed here: name and class id.
-fn drivers() -> Vec<(String, String)> {
+fn installed() -> Vec<(String, String)> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW};
     let text = |w: &[u16]| String::from_utf16_lossy(w.split(|&c| c == 0).next().unwrap_or_default());
     let (mut all, mut key) = (vec![], null_mut());
