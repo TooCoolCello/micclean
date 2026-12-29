@@ -316,7 +316,7 @@ impl Shot {
                     "read" if word == 0 => c.voice -= past,
                     "read" => {}
                     "stuck" => (c.talk, c.moved) = (vec![smart::tests::take(-26.0, -20.0, -40.0); ENOUGH], c.moved - past),
-                    _ => (c.vain, c.moved) = (10 * SEC, c.moved - past),
+                    _ => (c.talk, c.vain, c.moved) = (vec![smart::tests::take(-26.0, -20.0, -40.0); LEAST], 10 * SEC, c.moved - past),
                 }
             }
             _ => panic!("no such state: {name}"),

@@ -168,6 +168,10 @@ impl App {
         if let Some(note) = self.hear_note() {
             ui::caption(ui, note);
         }
+        // Said before it happens: once Raw is on, it would only cover the page.
+        if self.raw_blips() {
+            ui::caption(ui, "Your mic may cut out for a moment when Raw starts.");
+        }
         if self.hears() {
             pair(ui, "Your volume", |ui| {
                 ui::reading(ui, 64.0, self.hear_volume().text());
@@ -429,6 +433,10 @@ impl App {
         };
         let (mut hide, mut undo, mut save, mut again) = (false, false, false, false);
         block(ui, icon, |ui, rect| {
+            // It may have stopped by itself, with this out of view.
+            if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(super::overview::SMART_RAN))).is_some() {
+                ui.scroll_to_rect(rect.expand(8.0), None);
+            }
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
             right.spacing_mut().item_spacing.x = 8.0;
             if done {
@@ -727,6 +735,17 @@ mod tests {
         assert!(at.left() > 0.0 && at.right() < 440.0 && at.height() > 30.0, "{at:?}");
         click(&mut s, &names[1]);
         assert_eq!(s.app.saved.devices.input, names[1]);
+    }
+
+    /// Smart setup that stopped by itself says so in view, on a low window too.
+    #[test]
+    fn why_it_stopped_is_in_view() {
+        let mut s = easy([440, 480], true, "good tuning");
+        assert!(!shows(&s, "Tune to my voice"));
+        s.app.calib.as_mut().unwrap().voice -= Duration::from_secs(180);
+        s.app.smart_step();
+        s.run(1.0, vec![]);
+        assert!(s.app.calib.is_none() && s.find("Smart setup stopped").is_some());
     }
 
     #[test]
@@ -1079,7 +1098,7 @@ mod tests {
     #[test]
     fn a_choice_stays_under_the_pointer() {
         for size in [[440, 620], [440, 480]] {
-            for state in ["raw", "offer", "failed", "apart", "clean"] {
+            for state in ["raw", "offer", "failed", "apart", "blip", "clean"] {
                 for from in ["Off", "Raw", "Cleaned"] {
                     for to in ["Off", "Raw", "Cleaned"] {
                         let mut s = easy(size, true, "good");
@@ -1121,6 +1140,19 @@ mod tests {
             s.hear("offer");
             click(&mut s, "Cleaned");
             assert!(!shows(&s, "There may be a faster way"));
+        }
+    }
+
+    /// Raw that takes the mic away for a moment says so before you turn it on, and that costs no
+    /// scrolling.
+    #[test]
+    fn raw_warns_before_it_interrupts() {
+        for (state, on, warns) in [("blip", "Raw", false), ("blip", "Off", true), ("blip", "Cleaned", true), ("well", "Off", false)] {
+            let mut s = easy([440, 668], true, "good");
+            s.hear(state);
+            click(&mut s, on);
+            assert_eq!(shows(&s, "Your mic may cut out for a moment when Raw starts."), warns, "{state}, {on}");
+            assert!(on == "Cleaned" || shows(&s, "Do this once. You read a few lines. Others hear silence."), "{state}, {on}");
         }
     }
 

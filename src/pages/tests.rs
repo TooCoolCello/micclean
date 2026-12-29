@@ -157,11 +157,14 @@ fn the_room_part_counts_the_sound_it_got() {
     let part = calib(&s).part;
     passes(&mut s, 100);
     assert!(part > 0.2 && calib(&s).part == part, "goes on without sound");
-    s.app.meters.frames = 0;
+    s.app.meters = Meters::default(); // 0 dB, until its first sound is through
+    s.app.calib.as_mut().unwrap().sound = vec![0.01; SEC / 30];
+    s.app.smart_step();
     hears(&mut s, 1.8, false);
     assert!(!calib(&s).reading);
     hears(&mut s, 0.2, false);
     assert!(calib(&s).reading && (74..=76).contains(&calib(&s).quiet.len()), "{} looks", calib(&s).quiet.len());
+    assert!(calib(&s).quiet.iter().all(|q| q.level == -70.0), "no meters are no room");
     // Hidden in the tray it looks seldom and gets more at once: still enough looks for smart.rs.
     s.app.start_smart();
     for _ in 0..40 {
@@ -232,10 +235,142 @@ fn a_dead_mic_is_no_room() {
     assert!(calib(&s).part == 0.0 && !calib(&s).reading);
     s.app.calib.as_mut().unwrap().alive -= Duration::from_secs(3);
     s.run(0.1, vec![]);
-    assert!(s.find("We can't hear your mic").is_some());
+    assert!(s.find("We can't hear your mic").is_some() && s.find("Is Microphone on").is_some() && s.find("Stay quiet").is_none());
     hears(&mut s, 3.5, false);
     s.run(0.1, vec![]);
     assert!(calib(&s).reading && s.find("We can't hear").is_none());
+}
+
+/// Some mics give nothing at all while you're quiet. If you say so, the reading doesn't complain
+/// about that: not as it starts, and not when you take a breath. It still does with no word heard.
+#[test]
+fn a_mic_may_be_silent_while_you_are() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.start_smart();
+    s.app.meters.frames = 1;
+    for _ in 0..30 {
+        s.app.calib.as_mut().unwrap().sound = vec![0.0; SEC / 30];
+        s.app.smart_step();
+    }
+    passes(&mut s, 8);
+    s.run(0.1, vec![]);
+    assert!(s.find("Some mics are silent").is_some());
+    click(&mut s, "Go on anyway");
+    assert!(calib(&s).reading && s.find("Read this out loud").is_some() && s.find("We can't hear").is_none());
+    passes(&mut s, 8);
+    s.run(0.1, vec![]);
+    assert!(s.find("We can't hear you yet").is_some());
+    hears(&mut s, 1.0, true);
+    passes(&mut s, 4);
+    s.run(0.1, vec![]);
+    assert!(s.find("We can't hear").is_none(), "a breath");
+}
+
+/// With its window closed or minimized nobody follows it any more, and the others hear nothing of
+/// what you tell them. A window that's away for a moment is fine.
+#[test]
+fn smart_setup_ends_with_its_window() {
+    for reading in [false, true] {
+        for (closed, away, ends) in [(true, 0, true), (false, 19, false), (false, 20, true)] {
+            let mut s = shot(Page::Overview, [720, 520]);
+            if reading { read_for(&mut s, 300, 20) } else { s.app.start_smart() }
+            // One pass, with the window like this.
+            let logic = |s: &mut Shot, minimized| {
+                let mut input = egui::RawInput::default();
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+                let ctx = s.ctx.clone();
+                _ = ctx.clone().run_ui(input, |_| eframe::App::logic(&mut s.app, &ctx, &mut eframe::Frame::_new_kittest()));
+            };
+            s.app.hidden = closed;
+            logic(&mut s, !closed);
+            if let Some(c) = &mut s.app.calib {
+                c.unseen = c.unseen.map(|at| at - Duration::from_secs(away));
+            }
+            hears(&mut s, 0.1, true); // somebody talks all the time
+            assert_eq!(s.app.calib.is_none(), ends, "closed {closed}, {away} s, reading {reading}");
+            if ends {
+                assert_eq!(s.app.smart_report, ["Smart setup stopped: its window was closed or minimized. Nothing changed."]);
+                assert!(s.app.smart_undo.is_none() && s.app.held_back().is_none());
+            } else {
+                logic(&mut s, false);
+                assert!(calib(&s).unseen.is_none(), "back again");
+            }
+        }
+    }
+}
+
+/// While a recording plays, or is being cleaned to play, the two would get in each other's way.
+#[test]
+fn smart_setup_waits_for_the_playback() {
+    let mut s = shot(Page::Tools, [720, 520]);
+    s.app.rendering = Some(std::thread::spawn(|| { std::thread::park(); Vec::new() }));
+    click(&mut s, "Start");
+    assert!(s.app.calib.is_none());
+    s.app.rendering = None;
+    click(&mut s, "Start");
+    assert!(s.app.calib.is_some());
+}
+
+/// What a screen reader gets in the next frame, and whether it says it without being asked.
+fn spoken(s: &mut Shot) -> Vec<(String, bool)> {
+    s.ctx.enable_accesskit();
+    let out = s.ctx.clone().run_ui(egui::RawInput::default(), |ui| eframe::App::ui(&mut s.app, ui, &mut eframe::Frame::_new_kittest()));
+    let nodes = out.platform_output.accesskit_update.expect("nothing for it").nodes;
+    nodes.iter().filter_map(|(_, n)| Some((n.value()?.into(), n.live() == Some(egui::accesskit::Live::Polite)))).collect()
+}
+
+/// Most of the dialog is painted by hand, and what to do changes while your eyes may be elsewhere.
+#[test]
+fn a_screen_reader_can_follow_smart_setup() {
+    let mut s = shot(Page::Overview, [1320, 820]);
+    for (state, title, text, under) in [
+        ("tuning", "Stay quiet for a moment", "Tacet listens to your room first.", ""),
+        ("voice", "Stop talking for a moment", "We hear a voice.", ""),
+        ("deaf", "We can't hear your mic", "Is Microphone on, and is it the right mic?", "Some mics are silent"),
+        ("read0", "Read this out loud", PASSAGE, "We can't hear you yet. Is Microphone on"),
+    ] {
+        s.state(state);
+        s.run(0.2, vec![]);
+        let said = spoken(&mut s);
+        assert!(said.contains(&(title.into(), true)), "{state}: {said:?}");
+        assert!(said.iter().any(|t| t.0.starts_with(text)), "{state}: {said:?}");
+        assert!(said.iter().any(|t| t.0.starts_with(under)), "{state}: {said:?}");
+    }
+}
+
+/// Opened with the keyboard, a dialog has it, and afterwards it's back at the button that opened
+/// it. The mouse moves it nowhere.
+#[test]
+fn a_dialog_gives_the_keyboard_back() {
+    let mut s = shot(Page::Tools, [720, 520]);
+    let has = |s: &Shot| s.ctx.memory(|m| m.focused()).map(|id| s.ctx.read_response(id).expect("it's gone").rect);
+    let on = |s: &Shot, name: &str| has(s).is_some_and(|r| r.contains(s.find(name).unwrap().center()));
+    click(&mut s, "Start");
+    assert_eq!(has(&s), None);
+    click(&mut s, "Cancel");
+    s.run(0.2, vec![]);
+    assert_eq!(has(&s), None);
+
+    for _ in 0..60 {
+        if on(&s, "Start") {
+            break;
+        }
+        s.act("key Tab");
+    }
+    assert!(on(&s, "Start"));
+    for close in ["Enter", "Escape", "Space"] {
+        s.act("key Enter; wait 0.4");
+        assert!(s.app.calib.is_some() && on(&s, "Cancel"), "before {close}");
+        s.act(&format!("key {close}; wait 0.4"));
+        assert!(s.app.calib.is_none() && on(&s, "Start"), "after {close}");
+    }
+    // One with something to type in is ready for that.
+    s.app.preset_edit = Some((frame::PresetEdit::New { whole: false }, "Mine".into()));
+    s.run(0.3, vec![]);
+    s.act("type 2");
+    assert_eq!(s.app.preset_edit.as_ref().unwrap().1, "Mine2");
+    s.act("key Escape; wait 0.4");
+    assert!(s.app.preset_edit.is_none() && on(&s, "Start"));
 }
 
 /// A click beside its window isn't Cancel: not the second one of a double-click on Start, and not
@@ -325,6 +460,33 @@ fn you_can_say_you_have_read_it_all() {
     s.app.smart_step();
     s.run(0.3, vec![]);
     assert!(s.app.smart_undo.is_some() && s.find("Save this setup?").is_some());
+}
+
+/// A voice that's mostly too faint may never be enough. With the least Smart setup takes you can end
+/// it all the same.
+#[test]
+fn a_faint_voice_can_end_it_too() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    for looks in [LEAST - 1, LEAST] {
+        read_for(&mut s, looks, ALL);
+        s.app.calib.as_mut().unwrap().vain = 10 * SEC;
+        finish(&mut s);
+        assert!(s.find("Your voice is hardly louder").is_some());
+        assert_eq!(s.find("I've read it all").is_some(), looks == LEAST);
+    }
+    click(&mut s, "I've read it all");
+    s.app.smart_step();
+    assert!(s.app.calib.is_none() && s.app.smart_undo.is_some(), "{:?}", s.app.smart_report);
+}
+
+/// Read to the end, there's nothing more to do.
+#[test]
+fn the_last_moment_asks_for_nothing() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, ENOUGH, ALL);
+    s.run(0.1, vec![]);
+    assert!(s.app.calib.is_some() && s.find("One moment").is_some());
+    assert!(s.find("Read this out loud").is_none() && s.find("Say anything you like").is_none());
 }
 
 /// A voice too faint to go by is told so, and one that is fine never is.
@@ -619,7 +781,7 @@ fn the_text_to_read_fits() {
         for (state, says) in [
             ("voice", "Others hear silence until it's done."),
             ("tv", "A TV or other people?"),
-            ("deaf", "We can't hear your mic"),
+            ("deaf", "Some mics are silent"),
             ("read0", "We can't hear you yet"),
             ("read20", "Take your time. It waits"),
             ("stuck20", "Take your time"),

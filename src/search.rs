@@ -19,7 +19,7 @@ pub enum Where {
 /// Everything to find: per page the names its controls carry (see [ui::spot]) and other words
 /// people look for them with. A page itself is the entry without a name.
 const TABLE: &[(Where, &[(&str, &str)])] = &[
-    (Where::At(Page::Overview), &[("", "home status start sounds good problem level peak delay latency processor cpu"), ("Smart setup", "automatic wizard tune calibrate set up my voice read aloud text room"), ("Set up Discord or OBS", "steps help voice app stream krisp")]),
+    (Where::At(Page::Overview), &[("", "home status start sounds good problem level peak delay latency processor cpu"), ("Smart setup", "automatic wizard tune calibrate set up my voice read aloud text room noise quiet words"), ("Set up Discord or OBS", "steps help voice app stream krisp")]),
     (Where::At(Page::Mic), &[
         ("", "microphone input device mic audio interface"),
         ("Your microphone", "input device choose interface usb"),
@@ -467,6 +467,7 @@ mod tests {
         assert_eq!(find("gate threshold")[0], "Gate: Threshold");
         assert_eq!(find("equalizer")[0], "EQ");
         assert_eq!(find("discord")[0], "Overview: Set up Discord or OBS");
+        assert!(find("room noise").contains(&"Overview: Smart setup".into()));
         assert!(find("xylophone").is_empty() && find(" ").is_empty());
         assert!(find("gain").len() <= MOST);
     }

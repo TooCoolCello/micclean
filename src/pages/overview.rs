@@ -182,9 +182,9 @@ impl App {
 
     /// "Start", here and on the Tools page.
     pub fn smart_button(&mut self, ui: &mut egui::Ui) {
-        let can_start = self.running() && !self.saved.params.bypass && self.record_progress.is_none() && self.calib.is_none();
+        let can_start = self.running() && !self.saved.params.bypass && !self.occupied();
         let text = if self.saved.smart.is_some() { "Run again" } else { "Start" };
-        let why = if self.saved.params.bypass { "Turn Bypass off first" } else { "Needs audio running, and no test recording running" };
+        let why = if self.saved.params.bypass { "Turn Bypass off first" } else { "Needs audio running, and no recording running or playing" };
         let resp = ui::button(ui, can_start, text).on_hover_text("Others hear silence while it listens").on_disabled_hover_text(why);
         if resp.clicked() {
             self.start_smart();
@@ -203,11 +203,14 @@ impl App {
     pub fn smart_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.calib else { return self.save_question(ctx) };
         let (word, read) = c.words();
-        let warn = c.held_up();
+        let (voice, deaf) = (c.held_up(), !c.reading && c.deaf());
+        let warn = voice || deaf;
         let title = match () {
-            _ if warn => "Stop talking for a moment",
+            _ if voice => "Stop talking for a moment",
+            _ if deaf => "We can't hear your mic",
             _ if !c.reading => "Stay quiet for a moment",
             _ if read && !c.enough() => "Keep talking a little longer",
+            _ if read => "One moment",
             _ => "Read this out loud",
         };
         let part = if c.reading { word as f32 / PASSAGE.split_whitespace().count() as f32 } else { c.part };
@@ -222,17 +225,24 @@ impl App {
         let pressed = ui::dialog_sized(ctx, "smart setup", title, &["Cancel"], 680.0, |ui| {
             let text = passage(ui, if c.reading { word } else { 0 });
             // The text's place is there from the start, so nothing moves when it comes.
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), text.size().y), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), text.size().y), Sense::hover());
             let p = ui::pal(ui);
+            let usual = "Tacet listens to your room first. Then you read a few lines to it, as slowly as you like.";
+            let says = match () {
+                _ if c.reading => PASSAGE,
+                _ if voice => "We hear a voice.\nIt goes on by itself once it's quiet.",
+                _ if deaf => &format!("{check}\nIt goes on by itself once we hear it."),
+                _ => usual,
+            };
+            // Painted by hand, so a screen reader has to be told.
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, says));
             if c.reading {
                 ui.painter().galley(rect.min, text, p.text);
                 ui::spot(ui, PASSAGE, rect);
             } else {
                 let line = |text: &str| ui.painter().layout(text.into(), FontId::proportional(20.0), p.text, rect.width());
-                let usual = line("Tacet listens to your room first. Then you read a few lines to it, as slowly as you like.");
-                let below = rect.with_min_y(rect.top() + usual.size().y);
-                let line = if warn { line("We hear a voice.\nIt goes on by itself once it's quiet.") } else { usual };
-                ui.painter().galley(rect.min, line, p.text);
+                let below = rect.with_min_y(rect.top() + line(usual).size().y);
+                ui.painter().galley(rect.min, line(says), p.text);
                 ui.painter().text(below.center(), Align2::CENTER_CENTER, icon::MIC, ui::icon_font(56.0), if warn { p.warn } else { p.accent });
             }
             ui.add_space(8.0);
@@ -249,12 +259,12 @@ impl App {
                     });
                 };
                 match () {
-                    _ if !c.reading && c.deaf() => bar(Severity::Warning, "We can't hear your mic", &check, c.may_go_on().then_some(("Go on anyway", &mut go_on))),
+                    _ if deaf && c.may_go_on() => bar(Severity::Info, "", "Some mics are silent while you don't talk. That's fine.", Some(("Go on anyway", &mut go_on))),
                     _ if !c.reading && c.may_go_on() => bar(Severity::Info, "", "A TV or other people? They then count as part of your room.", Some(("Go on anyway", &mut go_on))),
-                    _ if !c.reading => _ = ui::caption(ui, "Others hear silence until it's done."),
+                    _ if !c.reading || read && c.enough() => _ = ui::caption(ui, "Others hear silence until it's done."),
                     _ if word == 0 && c.talk.is_empty() && c.voice.elapsed() >= Duration::from_secs(8) => bar(Severity::Warning, "We can't hear you yet", &check, None),
-                    _ if c.deaf() => bar(Severity::Warning, "We can't hear you any more", &check, None),
-                    _ if !c.enough() && c.stands() && c.vain >= 10 * SEC => bar(Severity::Warning, "Your voice is hardly louder than the room", "Come closer to the mic, or turn up its gain.", None),
+                    _ if c.deaf() && !c.gates => bar(Severity::Warning, "We can't hear you any more", &check, None),
+                    _ if !c.enough() && c.stands() && c.vain >= 10 * SEC => bar(Severity::Warning, "Your voice is hardly louder than the room", "Come closer to the mic.", (c.talk.len() >= LEAST).then_some(("I've read it all", &mut done))),
                     _ if c.enough() && !read && c.stands() => bar(Severity::Info, "Take your time", "Read on from the marked word.", Some(("I've read it all", &mut done))),
                     _ if read => _ = ui::caption(ui, "Say anything you like. It ends by itself."),
                     _ => _ = ui::caption(ui, "Take your time. It waits for you at the marked word. Others hear silence until it's done."),

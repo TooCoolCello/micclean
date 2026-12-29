@@ -545,13 +545,16 @@ pub fn title_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("title".into()))
 }
 
+/// The last control with the keyboard focus, and whether it got it from the mouse.
+const RING: &str = "focus ring";
+
 /// Draws a 2 px high-contrast ring around the control with the keyboard focus, and brings one the
 /// keyboard just reached into view. One that got it from the mouse has no ring until a key is pressed.
 pub fn focus_ring(ui: &Ui, resp: &Response, radius: f32) {
     if !resp.has_focus() {
         return;
     }
-    let last = egui::Id::unique("focus ring");
+    let last = egui::Id::unique(RING);
     let (was, mut mouse) = ui.data(|d| d.get_temp(last)).unwrap_or((egui::Id::NULL, false));
     if resp.is_pointer_button_down_on() {
         mouse = true;
@@ -1903,12 +1906,21 @@ pub fn dialog_sized(ctx: &egui::Context, id: &str, title: RichText, buttons: &[&
     let width = width.min(ctx.content_rect().width() - 32.0);
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(0).corner_radius(8);
     let modal = egui::Modal::new(egui::Id::unique(id)).backdrop_color(Color32::from_black_alpha(102)).frame(frame);
+    // Opened with the keyboard, the dialog takes it over, and [after_dialogs] gives it back.
+    let opens = !ctx.memory(|m| m.areas().visible_last_frame(&modal.area.layer()));
+    let from = ctx.memory(|m| m.focused()).filter(|&id| opens && ctx.data(|d| d.get_temp(egui::Id::unique(RING))) == Some((id, false)));
+    if let Some(from) = from {
+        ctx.data_mut(|d| _ = d.get_temp_mut_or(egui::Id::unique(BEFORE), from));
+        ctx.memory_mut(|m| m.surrender_focus(from));
+    }
     let shown = modal.show(ctx, |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 0.0;
         let ready = egui::Frame::new().inner_margin(24).show(ui, |ui| {
             ui.set_width(width - 48.0);
-            ui.label(title);
+            // A screen reader says it, also when it changes.
+            let title = ui.label(title);
+            ctx.accesskit_node_builder(title.id, |n| n.set_live(egui::accesskit::Live::Polite));
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 6.0;
             body(ui)
@@ -1928,8 +1940,13 @@ pub fn dialog_sized(ctx: &egui::Context, id: &str, title: RichText, buttons: &[&
                 let mut pressed = None;
                 for (i, text) in buttons.iter().enumerate() {
                     let btn = Btn::new(text).min_width(each).enabled(i > 0 || ready);
-                    if if i == 0 && buttons.len() > 1 { btn.accent() } else { btn }.show(ui).clicked() {
+                    let resp = if i == 0 && buttons.len() > 1 { btn.accent() } else { btn }.show(ui);
+                    if resp.clicked() {
                         pressed = Some(i);
+                    }
+                    // The last one changes nothing, unless the body has something to type in.
+                    if from.is_some() && i + 1 == buttons.len() && ui.memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
                     }
                 }
                 pressed
@@ -1939,6 +1956,23 @@ pub fn dialog_sized(ctx: &egui::Context, id: &str, title: RichText, buttons: &[&
     let missed = buttons.len() == 1 && shown.backdrop_response.clicked();
     let left = (!missed && shown.should_close()).then(|| buttons.len() - 1);
     shown.inner.or(left)
+}
+
+/// The control that had the keyboard before a dialog.
+const BEFORE: &str = "before the dialog";
+
+/// Once no dialog is open any more, the keyboard is back where it was.
+pub fn after_dialogs(ctx: &egui::Context) {
+    if ctx.memory(|m| m.top_modal_layer()).is_none()
+        && let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(BEFORE)))
+    {
+        ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::unique(BEFORE)));
+        if ctx.memory(|m| m.focused()).is_none() {
+            ctx.memory_mut(|m| m.request_focus(id));
+            // Not scrolled to: what the dialog left behind may have to come into view now.
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(RING), (id, false)));
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1975,7 +2009,10 @@ pub fn info_bar(ui: &mut Ui, severity: Severity, title: &str, desc: &str, can_di
                 let mut job = egui::text::LayoutJob::default();
                 job.append(title, 0.0, egui::TextFormat::simple(semibold(14.0), p.text));
                 job.append(desc, if title.is_empty() { 0.0 } else { 8.0 }, egui::TextFormat::simple(FontId::proportional(14.0), p.text));
-                ui.add(egui::Label::new(job).wrap());
+                let says = if title.is_empty() { desc.into() } else { format!("{title}. {desc}") };
+                let resp = ui.add(egui::Label::new(job).wrap());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &says));
+                ui.accesskit_node_builder(resp.id, |n| n.set_live(egui::accesskit::Live::Polite));
             });
         });
     });
