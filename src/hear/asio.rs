@@ -1538,7 +1538,10 @@ mod tests {
     /// There's one stream in a process, so these tests take turns.
     fn turn() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // On a busy PC the last one's thread can outlast the wait in Stream's drop.
+        soon("the last stream never closed", || STATE.load(Relaxed) == FREE);
+        turn
     }
 
     fn soon(what: &str, f: impl Fn() -> bool) {
