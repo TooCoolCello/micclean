@@ -80,13 +80,32 @@ pub type Procs = Vec<(u32, Arc<Mutex<Proc>>)>;
 /// Why the window of a plugin without one can't open.
 pub const NO_WINDOW: &str = "This plugin has no window";
 
-/// A search in progress: files done of all, found count, current folder, then the effects found.
+/// A plugin file as it was when a search opened it. One that is still just so isn't opened again:
+/// what it holds is in the saved list, or it holds nothing.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct File {
+    pub size: u64,
+    /// When it was last changed, in ms.
+    pub time: u64,
+    /// The way it was read (win::READER).
+    pub reader: u32,
+    /// Open it again next time all the same: it failed, or its list can change while it doesn't.
+    pub again: bool,
+    pub format: Format,
+    pub path: PathBuf,
+}
+
+/// A search in progress: files opened of those to open, the folder it is in, and the list and the
+/// files as they are by now.
 #[derive(Default)]
 pub struct Search {
     pub progress: (usize, usize),
-    pub found_count: usize,
     pub current_dir: String,
-    pub found: Option<Vec<Info>>,
+    pub list: Vec<Info>,
+    pub files: Vec<File>,
+    /// The list or the files changed since this was last cleared.
+    pub news: bool,
+    pub done: bool,
 }
 
 /// No plugin host: nothing is found and nothing loads.
@@ -149,12 +168,8 @@ mod none {
         Vec::new()
     }
 
-    pub fn search(_: Vec<PathBuf>) -> Arc<Mutex<Search>> {
-        Arc::new(Mutex::new(Search { progress: (0, 0), found_count: 0, current_dir: String::new(), found: Some(Vec::new()) }))
-    }
-
-    pub fn search_with_skip(_: Vec<PathBuf>, _: Vec<PathBuf>) -> Arc<Mutex<Search>> {
-        Arc::new(Mutex::new(Search { progress: (0, 0), found_count: 0, current_dir: String::new(), found: Some(Vec::new()) }))
+    pub fn search(_: Vec<PathBuf>, _: Vec<PathBuf>, list: Vec<Info>, files: Vec<File>) -> Arc<Mutex<Search>> {
+        Arc::new(Mutex::new(Search { list, files, done: true, ..Default::default() }))
     }
 
     pub fn pick_folder(_: Option<isize>) -> Option<PathBuf> {

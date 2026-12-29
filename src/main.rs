@@ -192,8 +192,9 @@ struct Saved {
     setup_done: bool,
     /// Plugins in the rack and in presets, by key, with their settings.
     plugins: Vec<plugins::Entry>,
-    /// What the last plugin search found.
+    /// What the plugin searches found, and the files it came from.
     plugin_list: Vec<plugins::Info>,
+    plugin_files: Vec<plugins::File>,
     /// Folders you added for the plugin search, on top of the usual ones.
     plugin_dirs: Vec<std::path::PathBuf>,
     /// Closing the window quits the app instead of hiding to the tray.
@@ -1184,9 +1185,10 @@ impl App {
     }
 
     /// Looks through the plugin folders once by itself (a bar over the page shows it). Easy view
-    /// has no plugins: it waits until you leave that.
+    /// has no plugins: it waits until you leave that. One that was cut short goes on.
     fn first_search(&mut self) {
-        if plugins::SUPPORTED && !self.saved.easy && !self.saved.plugins_scanned && self.saved.plugin_list.is_empty() && os::TEST_FEED.is_none() && !cfg!(test) {
+        let s = &self.saved;
+        if plugins::SUPPORTED && !s.easy && !s.plugins_scanned && (s.plugin_list.is_empty() || !s.plugin_files.is_empty()) && os::TEST_FEED.is_none() && !cfg!(test) {
             self.first_scan = true;
             self.start_search();
         }
@@ -1380,7 +1382,7 @@ impl App {
     }
 
     /// Loads and unloads plugins as the rack changes, hands the list to the audio thread and
-    /// runs their GUI-thread chores. A finished plugin search comes in here too.
+    /// runs their GUI-thread chores. What a plugin search found comes in here too.
     fn plugin_tick(&mut self) {
         let wanted: Vec<u32> = self.saved.params.plugins().collect();
         if let Some(list) = self.plugins.sync(&wanted, &mut self.saved.plugins) {
@@ -1397,12 +1399,17 @@ impl App {
                 s.on = false;
             }
         }
-        if let Some(found) = self.search.as_ref().and_then(|s| s.lock().unwrap().found.take()) {
-            logfile::line(&format!("Plugin search found {} effects", found.len()));
-            self.search_done = Some((Instant::now(), found.len()));
-            self.saved.plugin_list = found;
-            self.saved.plugins_scanned = true;
-            self.search = None;
+        if let Some(search) = self.search.clone() {
+            let mut s = search.lock().unwrap();
+            if std::mem::take(&mut s.news) {
+                (self.saved.plugin_list, self.saved.plugin_files) = (s.list.clone(), s.files.clone());
+            }
+            if s.done {
+                logfile::line(&format!("Plugin search opened {} files, {} effects in all", s.progress.0, s.list.len()));
+                self.search_done = Some((Instant::now(), s.list.len()));
+                self.saved.plugins_scanned = true;
+                self.search = None;
+            }
         }
     }
 
@@ -1849,10 +1856,8 @@ impl App {
 
     fn start_search(&mut self) {
         if self.search.is_none() {
-            self.search = Some(plugins::search_with_skip(
-                self.saved.plugin_dirs.clone(),
-                self.saved.hidden_plugin_dirs.clone(),
-            ));
+            let s = &self.saved;
+            self.search = Some(plugins::search(s.plugin_dirs.clone(), s.hidden_plugin_dirs.clone(), s.plugin_list.clone(), s.plugin_files.clone()));
         }
     }
 

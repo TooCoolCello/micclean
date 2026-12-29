@@ -675,7 +675,9 @@ impl App {
         }
         let head = section(ui, "Effects", "3", rail);
         if !rail {
-            inside(ui, Rect::from_center_size(Pos2::new(head.right() - 32.0, head.center().y + 4.0), Vec2::splat(28.0)), |ui| {
+            // In line with the heading and the switches, "+" ends lower than the heading does.
+            ui.add_space(6.0);
+            inside(ui, Rect::from_center_size(Pos2::new(head.right() - 32.0, head.top() + 21.0), vec2(36.0, 32.0)), |ui| {
                 let plus = Btn::new("Add an effect").icon(icon::ADD).subtle().icon_only(true).show(ui);
                 ui::spot(ui, "Add an effect", plus.rect);
                 if plus.clicked() {
@@ -843,7 +845,7 @@ impl App {
                     for (i, x) in self.saved.plugin_list.iter().enumerate() {
                         if x.name.to_lowercase().contains(&q) || x.vendor.to_lowercase().contains(&q) {
                             none = false;
-                            let resp = ui.push_id(i, |ui| ui::menu_item(ui, !full, icon::PLUGIN, &x.name, x.format.name())).inner;
+                            let resp = ui.push_id((x.format.name(), &x.path, &x.uid), |ui| ui::menu_item(ui, !full, icon::PLUGIN, &x.name, x.format.name())).inner;
                             if resp.clicked() {
                                 plugin = Some(i);
                             }
@@ -1064,7 +1066,7 @@ impl App {
             let s = s.lock().unwrap();
             let done = if s.progress.1 == 0 { 0.0 } else { (s.progress.0 as f32 / s.progress.1 as f32).clamp(0.0, 1.0) };
             let title = if self.first_scan { "First start: looking for your plugins" } else { "Looking for plugins" };
-            let found = format!("{} found{}{}", s.found_count, if s.current_dir.is_empty() { "" } else { " · " }, s.current_dir);
+            let found = format!("{} found{}{}", s.list.len(), if s.current_dir.is_empty() { "" } else { " · " }, s.current_dir);
             ui::info_bar(ui, ui::Severity::Info, title, &found, false, |ui| {
                 ui.add_space(8.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(160.0, 4.0), Sense::hover());
@@ -1644,6 +1646,33 @@ mod tests {
             let icon = |page| s.texts().find(|t| t.0 == s.app.page_icon(page) && t.1.right() < RAIL_W).map(|t| t.1);
             let (last, tools) = (icon(Page::Output).expect("the output is out of view"), icon(Page::Tools).unwrap());
             assert!(last.bottom() < tools.top() - 8.0, "{size:?}: {last} over {tools}");
+        }
+    }
+
+    /// The "+" lies clear of the rows over and under it, in line with its heading and the switches.
+    #[test]
+    fn the_plus_has_room() {
+        for size in [[1320, 820], [1008, 700], [720, 520]] {
+            let mut s = shot(crate::shot::full_rack(), true, size);
+            let first = s.app.saved.params.rack.iter().flatten().next().unwrap().id;
+            s.app.goto(Page::Fx(first));
+            if size[0] == 720 {
+                s.act("click 24,24; wait 0.4"); // the list opens over the page
+            }
+            let text = |text: &str| s.texts().filter(|t| t.0 == text && t.1.right() < LIST_W).last().unwrap_or_else(|| panic!("no {text} at {size:?}")).1;
+            // The button or row a text is on.
+            let of = |name: &str| {
+                let at = text(name).center();
+                let layer = s.ctx.layer_id_at(at).unwrap();
+                s.ctx.viewport(|v| {
+                    let on = v.prev_pass.widgets.get_layer(layer).filter(|w| w.sense.senses_click() && w.rect.contains(at));
+                    on.map(|w| w.rect).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap()
+                })
+            };
+            let (plus, over, under) = (of(icon::ADD), of(&s.app.page_name(Page::Level)), of(&s.app.page_name(Page::Fx(first))));
+            assert!(over.bottom() + 1.0 <= plus.top() && plus.bottom() + 1.0 <= under.top(), "{size:?}: {plus} between {over} and {under}");
+            let head = text("Effects");
+            assert!(head.right() < plus.left() && (head.center().y - plus.center().y).abs() <= 1.0, "{size:?}: {plus} beside {head}");
         }
     }
 
