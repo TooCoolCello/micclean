@@ -51,6 +51,8 @@ struct Level {
 pub enum Say {
     /// It plays, and which way.
     Ready { goes: Goes, bluetooth: bool },
+    /// What the driver it plays through has to pick from.
+    Has(Channels),
     /// Mic (or Tacet's last step) to headphones, in ms.
     Delay(f32),
     /// The howl guard shut it up.
@@ -249,7 +251,7 @@ impl Fast {
 
 /// The faster way.
 impl App {
-    /// The one saved for the mic and the headphones that are picked now.
+    /// [Self::fast_here], to change it.
     fn hear_fast(&mut self) -> Option<&mut Fast> {
         self.saved.hear.fast.as_mut().filter(|f| f.is_for(&self.saved.devices))
     }
@@ -281,10 +283,9 @@ impl App {
         Vec::new()
     }
 
-    /// Looks the driver's channels up, in the helper; they come in hearing.channels.
+    /// Looks the driver's channels up; they come in hearing.channels.
     pub fn ask_channels(&mut self, id: &str) {
-        self.hearing.channels = None;
-        self.side.ask_channels(id);
+        self.hearing.channels = self.side.ask_channels(id).map(|has| (id.into(), Ok(has)));
     }
 }
 
@@ -360,8 +361,7 @@ impl App {
 
     /// The faster way kept for the mic and headphones picked now.
     pub fn fast_here(&self) -> Option<&Fast> {
-        let d = &self.saved.devices;
-        self.saved.hear.fast.as_ref().filter(|f| f.mic == d.input && f.channel == d.input_channel && Some(&f.out) == d.monitor.as_ref())
+        self.saved.hear.fast.as_ref().filter(|f| f.is_for(&self.saved.devices))
     }
 
     /// What there is to say or do about a faster way for raw. Short leaves out what it is.

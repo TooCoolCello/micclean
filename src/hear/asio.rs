@@ -412,11 +412,12 @@ struct Shared {
 }
 
 /// What it came to once it plays.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Going {
     size: u16,
     rate: u32,
     delay: f32,
+    has: Channels,
 }
 
 impl Stream {
@@ -433,6 +434,11 @@ impl Stream {
     /// Mic to headphones by the driver's own count: its buffers and what it says the interface adds.
     pub fn delay_ms(&self) -> f32 {
         self.going.delay
+    }
+
+    /// What its driver has to pick from.
+    pub fn has(&self) -> &Channels {
+        &self.going.has
     }
 
     /// False once the driver stopped or asked to be opened anew; everything is closed by then.
@@ -474,8 +480,12 @@ fn list(driver: &Driver, room: &Room) -> Result<Channels, Refused> {
         return Err(Busy(NO_START.into()));
     }
     let ([ins, outs], sizes) = driver.channels().zip(driver.sizes()).ok_or(Busy(NO_LIST.into()))?;
-    let names = |all: Vec<(String, i32)>| all.into_iter().map(|(name, _)| name).collect();
-    Ok(Channels { ins: names(ins), outs: names(outs), sizes: [16, 32, 64, 128, 256].into_iter().filter(|&n| allows(sizes, n as i32)).collect() })
+    Ok(offered(&ins, &outs, sizes))
+}
+
+fn offered(ins: &[(String, i32)], outs: &[(String, i32)], sizes: [i32; 4]) -> Channels {
+    let names = |all: &[(String, i32)]| all.iter().map(|(name, _)| name.clone()).collect();
+    Channels { ins: names(ins), outs: names(outs), sizes: [16, 32, 64, 128, 256].into_iter().filter(|&n| allows(sizes, n as i32)).collect() }
 }
 
 const NO_START: &str = "The interface's ASIO driver didn't start. It may be unplugged, or in use by another program.";
@@ -582,7 +592,7 @@ fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &S
     let ([ins, outs], allowed) = driver.channels().zip(driver.sizes()).ok_or(Busy(NO_LIST.into()))?;
     let at = to.find(&ins, &outs)?;
     let kinds = [Kind::of(ins[at[0]].1)?, Kind::of(outs[at[1]].1)?, Kind::of(outs[at[2]].1)?];
-    let sizes = sizes(allowed, size, rate)?;
+    let (sizes, has) = (sizes(allowed, size, rate)?, offered(&ins, &outs, allowed));
     let loud = volume().ok_or(Busy(NO_VOLUME.into()))?;
     // It took so long that nobody waits any more.
     if shared.stop.load(Relaxed) {
@@ -623,7 +633,7 @@ fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &S
     // One that gives no number has at least a buffer each way.
     let samples = latency.filter(|&n| n > 0).unwrap_or(2 * size);
     shared.running.store(true, Release);
-    let _ = ready.send(Ok(Going { size: size as u16, rate, delay: samples as f32 * 1000.0 / rate as f32 }));
+    let _ = ready.send(Ok(Going { size: size as u16, rate, delay: samples as f32 * 1000.0 / rate as f32, has }));
 
     // An interface that's unplugged often just stops calling.
     let (mut calls, mut since) = (0, Instant::now());

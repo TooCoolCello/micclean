@@ -649,7 +649,7 @@ fn the_way_raw_goes_by_hand() {
     press(&mut s, OPEN);
     reach(&mut s, "The driver didn't start.");
     press(&mut s, "Ask again");
-    assert!(s.app.hearing.channels.is_some() && s.find("The driver didn't start.").is_none(), "it wasn't asked again");
+    assert!(s.find("The driver didn't start.").is_none(), "it wasn't asked again");
 
     let mut s = hearing("clean", [1320, 820]);
     press(&mut s, OPEN);

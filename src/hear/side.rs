@@ -55,6 +55,8 @@ pub struct Side {
     found: Option<Receiver<Found>>,
     offer: Option<Found>,
     channels: Option<(String, Receiver<Result<Channels, String>>)>,
+    /// What the driver that plays now has. It isn't loaded twice to ask it.
+    has: Option<Channels>,
 }
 
 /// The listening side at work. It ended when it says why, or `says` does.
@@ -243,7 +245,7 @@ impl Side {
             Some(How::Helper(child, _)) => self.ending = Some((child, Instant::now())),
             None => {}
         }
-        self.delay = None;
+        (self.delay, self.has) = (None, None);
         self.watch.stop();
     }
 
@@ -276,7 +278,12 @@ impl Side {
         self.tries() || self.ending.is_some()
     }
 
-    pub fn ask_channels(&mut self, id: &str) {
+    /// Has the helper ask that driver, unless it's the one that plays: what that has is known.
+    pub fn ask_channels(&mut self, id: &str) -> Option<Channels> {
+        self.channels = None; // an answer on its way is about the one before
+        if matches!(&self.job, Some(Job { fast: Some(Way::Driver { id: plays, .. }), .. }) if plays == id) && self.has.is_some() {
+            return self.has.clone();
+        }
         let (tx, answer) = channel();
         let ask = spawn(&["--hear-channels", id]);
         self.channels = Some((id.into(), answer));
@@ -293,6 +300,7 @@ impl Side {
             let _ = tx.send(answer);
             crate::wake();
         });
+        None
     }
 
     /// Whether the helper before is gone. A driver of a headphone maker may only let one in.
@@ -354,6 +362,7 @@ impl App {
 
         let level = self.hear_level();
         // Why, if it said so, and whether it can't work at all.
+        let faster = raw && self.fast_here().is_some();
         let (mut howled, mut ended) = (false, None::<(Option<String>, bool)>);
         if let Some(run) = &mut self.side.run {
             run.turn(level);
@@ -362,11 +371,12 @@ impl App {
                     Ok(Say::Ready { goes, bluetooth }) => {
                         run.ready = true;
                         self.side.watch.plays(now);
-                        let waits = self.side.waits.as_ref().filter(|_| raw && self.saved.hear.fast.as_ref().is_some_and(|f| f.is_for(&self.saved.devices)));
+                        let waits = self.side.waits.as_ref().filter(|_| faster);
                         self.hearing.note = if bluetooth { Some(BLUETOOTH.into()) } else { waits.map(|w| w.0.clone()) };
                         logfile::line(&format!("Hear myself plays {} on {} ({goes:?})", if raw { "the mic" } else { "the cleaned voice" }, job.out));
                         self.hearing.goes = Some(goes);
                     }
+                    Ok(Say::Has(all)) => self.side.has = Some(all),
                     Ok(Say::Delay(ms)) => self.side.delay = Some(ms),
                     Ok(Say::Howl) => howled = true,
                     Ok(Say::Log(what)) => logfile::line(&format!("Hear myself: {what}")),
@@ -395,6 +405,9 @@ impl App {
         }
         if let (Some((why, never)), Some(run)) = (ended, &self.side.run) {
             let (ready, held) = (run.ready, run.ready && run.start.elapsed() > Duration::from_secs(60));
+            if run.start.elapsed() > Duration::from_secs(600) {
+                self.side.restarts = 0; // the last one was long ago
+            }
             let why = why.map(|w| format!("{}.", w.trim_end_matches('.')));
             self.stop_hearing();
             self.refresh_devices(); // is it still there?
@@ -455,8 +468,7 @@ impl App {
             self.side.glitches = self.glitches.0;
             self.side.watch.gap(now);
         }
-        let restarted = std::mem::take(&mut self.side.restarted);
-        if restarted && self.side.watch.on() {
+        if std::mem::take(&mut self.side.restarted) && self.side.watch.blames(now) {
             return self.fast_failed("The sound stopped, and Tacet had to start it again.".into());
         }
         if !self.running() {
@@ -919,6 +931,46 @@ mod tests {
             assert_eq!(went(&s), if well { Went::Well { blip: false } } else { Went::Badly("It stopped by itself twice.".into()) });
             windows_with(&mut s, if well { "It stopped by itself twice. So it goes through Windows until Tacet starts again." } else { "" });
         }
+    }
+
+    /// Awake again, the mic is started anew: not the driver's doing.
+    #[test]
+    fn sleep_isnt_the_drivers_fault() {
+        let mut s = tries(driver());
+        let _on = plays(&mut s);
+        s.app.side.watch.sleep();
+        s.app.side.restarted = true;
+        logic(&mut s);
+        gap(&mut s);
+        assert!(fast(&mut s) && went(&s) == Went::Trying);
+        s.app.side.watch.age(LONG);
+        s.app.side.restarted = true;
+        logic(&mut s);
+        assert!(matches!(went(&s), Went::Badly(_)), "later on it is");
+    }
+
+    /// Two in a row are too many, not two in an evening.
+    #[test]
+    fn a_new_start_long_ago_is_forgotten() {
+        let mut s = tries(driver());
+        for n in 0..3 {
+            says(&mut s, vec![Say::Ready { goes: USUAL, bluetooth: false }, Say::Failed("A new start.".into())], true);
+            s.app.side.run.as_mut().unwrap().start -= Duration::from_secs(601);
+            logic(&mut s);
+            assert!(fast(&mut s), "start {n}");
+        }
+    }
+
+    /// The driver that plays isn't loaded a second time to ask what it has.
+    #[test]
+    fn what_plays_isnt_asked_again() {
+        let mut s = tries(driver());
+        let Way::Driver { id, .. } = driver() else { unreachable!() };
+        let has = Channels { ins: vec!["In 1".into()], outs: vec!["Out 1".into(), "Out 2".into()], sizes: vec![64] };
+        let _on = says(&mut s, vec![Say::Has(has.clone())], false);
+        logic(&mut s);
+        assert_eq!(s.app.side.ask_channels(&id), Some(has));
+        assert!(s.app.side.channels.is_none());
     }
 
     /// One that went well before stays saved, but rests until the next start or until it's asked for.

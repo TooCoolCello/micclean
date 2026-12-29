@@ -12,8 +12,10 @@ const START: Duration = Duration::from_secs(2);
 /// Losses closer together than this are one gap.
 const ONE: Duration = Duration::from_millis(500);
 const MINUTE: Duration = Duration::from_secs(60);
-/// Longer between two looks than Tacet ever takes, hidden or not.
+/// Longer between two looks than Tacet ever takes, hidden or not: the PC slept.
 const AWAY: Duration = Duration::from_secs(5);
+/// How long its devices take to come back after that.
+const WAKES: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Watch {
@@ -21,6 +23,10 @@ pub struct Watch {
     gaps: VecDeque<Instant>,
     /// The last one, whatever played.
     last: Option<Instant>,
+    /// When it was last looked at.
+    seen: Option<Instant>,
+    /// Nothing that happens before then counts.
+    wakes: Option<Instant>,
     way: Option<Way>,
 }
 
@@ -29,8 +35,6 @@ struct Way {
     trial: bool,
     /// Since when it plays.
     plays: Option<Instant>,
-    /// When it was last looked at.
-    seen: Instant,
     /// Gaps in the minute before it: this PC has those without it.
     usual: usize,
     /// The one while it started.
@@ -49,21 +53,40 @@ fn last_minute(gaps: &mut VecDeque<Instant>, now: Instant) -> usize {
 impl Watch {
     /// The faster way is about to be opened.
     pub fn start(&mut self, now: Instant, trial: bool) {
-        self.way = Some(Way { trial, plays: None, seen: now, usual: last_minute(&mut self.gaps, now), blip: false, gaps: VecDeque::new() });
+        self.way = Some(Way { trial, plays: None, usual: last_minute(&mut self.gaps, now), blip: false, gaps: VecDeque::new() });
     }
 
     /// It plays: from here on the trial counts.
     pub fn plays(&mut self, now: Instant) {
         if let Some(w) = &mut self.way {
-            w.plays = Some(now);
+            w.plays = Some(self.wakes.map_or(now, |t| t.max(now)));
         }
+    }
+
+    /// The PC slept, or Tacet's engine was off: nobody watched, so a trial starts over, once the
+    /// devices are back.
+    fn slept(&mut self, now: Instant) {
+        if self.seen.replace(now).is_none_or(|t| now.duration_since(t) <= AWAY) {
+            return;
+        }
+        self.wakes = Some(now + WAKES);
+        if let Some(w) = &mut self.way {
+            (w.plays, w.blip) = (w.plays.and(self.wakes), false);
+            w.gaps.clear();
+        }
+    }
+
+    /// The mic had to be started again: whether that's the faster way's fault.
+    pub fn blames(&mut self, now: Instant) -> bool {
+        self.slept(now);
+        self.on() && self.wakes.is_none_or(|t| now >= t)
     }
 
     pub fn stop(&mut self) {
         self.way = None;
     }
 
-    pub fn on(&self) -> bool {
+    fn on(&self) -> bool {
         self.way.is_some()
     }
 
@@ -73,7 +96,7 @@ impl Watch {
 
     /// Something of the sound was lost.
     pub fn gap(&mut self, now: Instant) {
-        if self.last.is_some_and(|t| now.duration_since(t) < ONE) {
+        if self.last.is_some_and(|t| now.duration_since(t) < ONE) || self.wakes.is_some_and(|t| now < t) {
             return;
         }
         self.last = Some(now);
@@ -89,12 +112,9 @@ impl Watch {
 
     /// What it came to: Well after a clean trial, once; Badly as soon as it disturbs the mic.
     pub fn look(&mut self, now: Instant) -> Option<Went> {
+        self.slept(now);
         let w = self.way.as_mut()?;
         let gaps = last_minute(&mut w.gaps, now);
-        // The PC slept, or Tacet's engine was off: nobody watched, so the trial starts over.
-        if now.duration_since(std::mem::replace(&mut w.seen, now)) > AWAY {
-            w.plays = w.plays.map(|_| now);
-        }
         if w.trial {
             // A trial is half a minute.
             if gaps > w.usual.div_ceil(2) {
@@ -116,7 +136,12 @@ impl Watch {
     /// As if `by` had passed since all of it.
     pub fn age(&mut self, by: Duration) {
         let way = self.way.iter_mut().flat_map(|w| w.gaps.iter_mut().chain(&mut w.plays));
-        self.gaps.iter_mut().chain(&mut self.last).chain(way).for_each(|t| *t -= by);
+        self.gaps.iter_mut().chain(&mut self.last).chain(&mut self.wakes).chain(way).for_each(|t| *t -= by);
+    }
+
+    /// As if the PC had slept since the last look.
+    pub fn sleep(&mut self) {
+        self.seen.iter_mut().for_each(|t| *t -= MINUTE);
     }
 }
 
@@ -178,13 +203,14 @@ mod tests {
         w.gap(at(10));
         assert!(matches!(w.look(at(10)), Some(Went::Badly(_))));
         w.stop();
-        w.start(at(20), true);
-        w.plays(at(20));
-        w.gap(at(30));
-        assert!(matches!(w.look(at(30)), Some(Went::Badly(_))), "the second time as well");
+        w.start(at(11), true);
+        w.plays(at(11));
+        w.gap(at(14));
+        assert!(matches!(w.look(at(14)), Some(Went::Badly(_))), "the second time as well");
     }
 
-    /// The PC slept, or Tacet's engine was off: that's no time without a gap.
+    /// The PC slept, or Tacet's engine was off: that's no time without a gap, and what happens
+    /// while the devices come back is nobody's fault.
     #[test]
     fn only_a_minute_that_was_watched_counts() {
         let zero = Instant::now();
@@ -192,11 +218,24 @@ mod tests {
         let mut w = Watch::default();
         w.start(at(0), true);
         w.plays(at(0));
-        assert_eq!((w.look(at(1)), w.look(at(100))), (None, None));
-        for s in 101..130 {
+        assert!(w.look(at(1)).is_none() && w.blames(at(1)));
+        w.gap(at(100));
+        assert!(w.look(at(100)).is_none() && !w.blames(at(103)));
+        w.gap(at(104));
+        w.gap(at(110));
+        for s in 101..145 {
             assert_eq!(w.look(at(s)), None, "{s}");
         }
-        assert_eq!(w.look(at(130)), Some(Went::Well { blip: false }));
+        assert!(w.blames(at(145)));
+        assert_eq!(w.look(at(145)), Some(Went::Well { blip: false }));
+        // It counts from there on, and one that was opened meanwhile does too.
+        assert!(w.look(at(200)).is_none());
+        w.start(at(201), true);
+        w.plays(at(202));
+        assert!(!w.blames(at(204)));
+        (205..230).for_each(|s| assert!(w.look(at(s)).is_none(), "{s}"));
+        w.gap(at(230));
+        assert!(matches!(w.look(at(230)), Some(Went::Badly(_))));
     }
 
     #[test]

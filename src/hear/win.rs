@@ -56,7 +56,7 @@ pub(super) struct Dev {
     pub fixed: bool,
 }
 
-/// Its usual period, or the shortest from `least` frames on.
+/// Its usual period, or the shortest from `least` frames (at 48 kHz) on.
 pub(super) fn open(dir: Direction, name: &str, least: Option<u32>) -> Result<Dev, String> {
     open_at(dir, name, least).map_err(wasapi_err)
 }
@@ -76,7 +76,7 @@ fn open_at(dir: Direction, name: &str, least: Option<u32>) -> Result<Dev, wasapi
     let (mut client, fmt, shorter) = look(dir, name)?;
     let rate = fmt.get_samplespersec();
     let period = if let Some((least, p)) = least.zip(shorter.as_ref()) {
-        let period = least.max(p.min).next_multiple_of(p.fundamental.max(1)).min(p.default);
+        let period = (least * rate / 48_000).max(p.min).next_multiple_of(p.fundamental.max(1)).min(p.default);
         client.initialize_shared_audio_stream(&fmt, TimingMode::Events, period)?;
         period as usize
     } else {
@@ -149,9 +149,9 @@ impl Mic {
 /// buffer, and each block goes there the moment it comes.
 pub fn listen(from: Source, out: &str, knobs: &Knobs, say: &mut dyn FnMut(Say)) -> Result<(), String> {
     let _ = wasapi::initialize_mta();
-    // Fewer than 128 frames would be faster still, but are missed more easily. The usual way when
-    // another program holds the period where it is.
-    let ears = open(Direction::Render, out, Some(128)).or_else(|_| open(Direction::Render, out, None))?;
+    // Fewer than 2 ms would be missed more easily, and win little beside the mic's 10 ms. The usual
+    // way when another program holds the period where it is.
+    let ears = open(Direction::Render, out, Some(96)).or_else(|_| open(Direction::Render, out, None))?;
     let render = ears.client.get_audiorenderclient().map_err(wasapi_err)?;
     let clock = ears.client.get_audioclock().map_err(wasapi_err)?;
     let hz = clock.get_frequency().map_err(wasapi_err)?.max(1) as f64;
@@ -264,6 +264,7 @@ pub fn driver(from: Source, out: &str, way: Way, knobs: &Arc<Knobs>, say: &mut d
             return Ok(());
         }
     };
+    say(Say::Has(stream.has().clone()));
     say(Say::Ready { goes: Goes::Driver { name, size: stream.size(), rate: stream.rate() }, bluetooth: false });
     let mut told = f32::NEG_INFINITY;
     while !knobs.stop.load(Relaxed) {
