@@ -47,9 +47,10 @@ pub struct Side {
     restarts: u32,
     /// The settings on the disk say it's being tried.
     pub on_disk: bool,
-    /// The glitches Tacet counted so far, and whether it had to start the mic again.
+    /// The glitches Tacet counted so far, when the mic broke, and whether it can't be opened again.
     glitches: u32,
-    pub restarted: bool,
+    pub broke: Option<Instant>,
+    pub down: bool,
     /// Something came from the mic since the last look.
     pub heard: bool,
     /// What the last look for a faster way was about, and what it found, or has to say.
@@ -470,11 +471,29 @@ impl App {
 
     /// Puts what the engine counts anyway together with the faster way, and acts on it.
     fn watch_fast(&mut self, now: Instant) {
-        if self.glitches.0 != self.side.glitches {
-            self.side.glitches = self.glitches.0;
+        let lost = std::mem::replace(&mut self.side.glitches, self.glitches.0) != self.glitches.0;
+        if self.needs_restart {
+            // What's lost until the mic is open again is part of that. This is no sleep either.
+            self.side.watch.waking(now);
+            return;
+        }
+        let mut fault = std::mem::take(&mut self.side.down);
+        if let Some(at) = self.side.broke.take() {
+            if self.side.watch.excuses(at, now) {
+                logfile::line("The faster way for Hear myself interrupted the mic as it started");
+                // One that passed its trial without that may do it at the next start of the PC: the
+                // driver is back at its usual buffer then.
+                if let Some(Fast { went: Went::Well { blip }, .. }) = self.hear_fast() {
+                    *blip = true;
+                }
+            } else {
+                // Pulled out, that's nobody's fault.
+                fault |= self.inputs.contains(&self.saved.devices.input);
+            }
+        } else if lost {
             self.side.watch.gap(now);
         }
-        if std::mem::take(&mut self.side.restarted) && self.side.watch.blames(now) {
+        if fault && self.side.watch.blames(now) {
             return self.fast_failed("The sound stopped, and Tacet had to start it again.".into());
         }
         if std::mem::take(&mut self.side.heard) {
@@ -830,6 +849,21 @@ mod tests {
         logic(s);
     }
 
+    /// Windows takes the mic away, and the watchdog opens it again.
+    fn breaks(s: &mut Shot) {
+        let gone = |s: &Shot| s.app.shared.lock().unwrap().error = Some("OS Error -2004287484".into());
+        gone(s);
+        logic(s);
+        assert!(s.app.needs_restart);
+        gone(s); // the echo reference says so too, a moment later
+        s.app.shared.lock().unwrap().glitches += 1;
+        s.app.next_check = Instant::now();
+        s.app.watchdog();
+        (s.app.next_check, s.app.side.down) = (Instant::now() + Duration::from_secs(3600), false); // it opened
+        logic(s);
+        assert!(!s.app.needs_restart);
+    }
+
     /// Which way the listening side is to go now, after what just happened.
     fn fast(s: &mut Shot) -> bool {
         logic(s);
@@ -875,7 +909,10 @@ mod tests {
                 s.app.side.watch.age(Duration::from_secs(5));
                 gap(s);
             }),
-            ("stopped", |s| s.app.side.restarted = true),
+            ("stopped", |s| {
+                s.app.side.watch.age(Duration::from_secs(5));
+                breaks(s);
+            }),
             ("crashed", |s| drop(says(s, Vec::new(), true))),
         ];
         for (why, what) in ways {
@@ -889,6 +926,68 @@ mod tests {
             s.app.try_fast(driver());
             assert!(fast(&mut s) && went(&s) == Went::Trying);
         }
+    }
+
+    /// The log of a real one (2026-12-29): asked for another buffer size, the driver switched, and
+    /// Windows took the mic away 1 s after it started to play. 1 s later it was open again, and all
+    /// went well from there on. The same comes again after a start of the PC, for one that's trusted.
+    #[test]
+    fn a_driver_may_take_the_mic_away_once_as_it_starts() {
+        let started = |trusted: bool| {
+            let mut s = tries(driver());
+            if trusted {
+                s.app.hear_fast().unwrap().went = Went::Well { blip: false };
+                s.app.saved.hear.raw = false;
+                logic(&mut s);
+                s.app.saved.hear.raw = true;
+                assert!(fast(&mut s));
+            }
+            let on = plays(&mut s);
+            assert_eq!(s.app.side.tries(), !trusted);
+            s.app.side.watch.age(Duration::from_secs(1));
+            breaks(&mut s);
+            assert_eq!(went(&s), if trusted { Went::Well { blip: true } } else { Went::Trying });
+            assert!(fast(&mut s) && s.app.side.run.is_some() && s.app.hearing.note.is_none(), "it plays on");
+            (s, on)
+        };
+        for trusted in [false, true] {
+            // Its half minute starts over.
+            let (mut s, _on) = started(trusted);
+            s.app.side.watch.age(Duration::from_secs(29));
+            assert!(fast(&mut s) && s.app.side.tries() != trusted);
+            s.app.side.watch.age(Duration::from_secs(2));
+            assert!(fast(&mut s) && !s.app.side.tries());
+            assert_eq!(went(&s), Went::Well { blip: true });
+            assert!(s.app.hear_lines().iter().any(|l| l.contains("can interrupt your mic")));
+
+            let ends: [(&str, fn(&mut Shot)); 3] = [
+                ("a second one", |s| {
+                    s.app.side.watch.age(Duration::from_secs(1));
+                    breaks(s);
+                }),
+                ("one later on", |s| {
+                    s.app.side.watch.age(Duration::from_secs(20));
+                    breaks(s);
+                }),
+                // The next pass, 3 s later, can't open the mic either.
+                ("it stays gone", |s| {
+                    s.app.side.watch.age(Duration::from_secs(3));
+                    s.app.next_check = Instant::now();
+                }),
+            ];
+            for (what, end) in ends {
+                let (mut s, _on) = started(trusted);
+                end(&mut s);
+                assert!(!fast(&mut s), "{what}, trusted {trusted}");
+                assert_eq!(matches!(went(&s), Went::Badly(w) if w.starts_with("The sound stopped")), !trusted, "{what}");
+            }
+        }
+        // Open again, but silent.
+        let (mut s, _on) = started(false);
+        s.app.shared.lock().unwrap().meters.in_db = f32::NEG_INFINITY;
+        logic(&mut s);
+        s.app.side.watch.age(LONG);
+        assert!(!fast(&mut s) && matches!(went(&s), Went::Badly(w) if w.starts_with("Nothing came")));
     }
 
     /// A driver that keeps the mic for itself, so Tacet's own sound can't start again: excused while
@@ -1005,13 +1104,11 @@ mod tests {
         let mut s = tries(driver());
         let _on = plays(&mut s);
         s.app.side.watch.sleep();
-        s.app.side.restarted = true;
-        logic(&mut s);
+        breaks(&mut s);
         gap(&mut s);
         assert!(fast(&mut s) && went(&s) == Went::Trying);
         s.app.side.watch.age(LONG);
-        s.app.side.restarted = true;
-        logic(&mut s);
+        breaks(&mut s);
         assert!(matches!(went(&s), Went::Badly(_)), "later on it is");
     }
 

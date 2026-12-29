@@ -1411,7 +1411,10 @@ impl App {
         self.engine = None; // stop old streams before opening the devices again
         self.plugins.resend = true; // the new chain starts without them
         self.engine_devices = self.saved.devices.engine();
-        self.shared.lock().unwrap().stats = Stats::default();
+        let mut sh = self.shared.lock().unwrap();
+        // The echo reference can break along with the mic: that's over with the old streams.
+        (sh.stats, sh.error) = (Stats::default(), None);
+        drop(sh);
         (self.last_beat, self.heard) = (Instant::now(), Instant::now());
         self.needs_restart = false;
         if cfg!(test) {
@@ -1478,6 +1481,7 @@ impl App {
                 .is_some_and(|e| e.missing.iter().any(|m| self.outputs.contains(m)));
         if stalled {
             logfile::line("No sound from the input for 2 s, restarting audio");
+            self.side.broke.get_or_insert(self.last_beat);
         }
         if came_back {
             logfile::line("A missing device is back, restarting audio");
@@ -1485,10 +1489,9 @@ impl App {
         if self.engine.is_none() || stalled || came_back || self.needs_restart {
             self.refresh_devices();
             let down = self.engine.is_none();
-            self.side.restarted = (stalled || self.needs_restart) && self.inputs.contains(&self.saved.devices.input);
             self.restart();
             // Down for longer than one pass: a driver that plays may be what keeps it down.
-            self.side.restarted |= down && self.engine.is_none();
+            self.side.down = down && self.engine.is_none();
         }
     }
 
@@ -1651,6 +1654,7 @@ impl App {
         if let Some(e) = sh.error.take() {
             self.status = format!("Audio error: {e} (reconnecting)");
             self.needs_restart = true;
+            self.side.broke.get_or_insert_with(Instant::now);
         }
         if sh.glitches != self.glitches.0 {
             self.glitches = (sh.glitches, sh.glitch_dev.clone());
