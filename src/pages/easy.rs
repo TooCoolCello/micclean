@@ -377,7 +377,7 @@ impl App {
     /// Records you, then plays it back as it was and cleaned.
     fn hear(&mut self, ui: &mut egui::Ui, can_start: bool) {
         const ABOUT: &str = "Plays in your headphones. Others hear silence meanwhile.";
-        if let Some(part) = self.record_progress.filter(|_| self.calib.is_none()) {
+        if let Some(part) = self.record_progress {
             block(ui, icon::RECORD, |ui, text| {
                 ui::line_at(ui, text.with_max_y(text.center().y + 4.0), Align2::LEFT_CENTER, "Recording", FontId::proportional(14.0), ui::pal(ui).text);
                 frame::inside(ui, text.with_min_y(text.center().y + 4.0).with_max_y(text.center().y + 16.0), |ui| progress(ui, part));
@@ -414,7 +414,7 @@ impl App {
     fn tune(&mut self, ui: &mut egui::Ui, can_start: bool, may_stand_out: bool) {
         if self.smart_report.is_empty() || self.calib.is_some() {
             let first = self.saved.smart.is_none();
-            let about = if first { "Do this once. About 20 seconds. Others hear silence." } else { "About 20 seconds. Others hear silence." };
+            let about = if first { "Do this once. You read a few lines. Others hear silence." } else { "You read a few lines. Others hear silence." };
             if action(ui, can_start, first && may_stand_out, icon::SETUP, "Tune to my voice", about) {
                 self.start_smart();
             }
@@ -423,7 +423,7 @@ impl App {
         let done = self.smart_undo.is_some();
         let saved = self.saved.presets.iter().find(|p| p.whole && same_preset(p, &self.saved.params)).map(|p| format!("Saved as {}.", p.name));
         let (icon, text) = match &saved {
-            _ if !done => (icon::WARNING, "That didn't work. Read the lines out loud."),
+            _ if !done => (icon::WARNING, self.smart_report[0].as_str()),
             Some(saved) => (icon::CHECK, saved.as_str()),
             None => (icon::CHECK, "Tuned to your voice."),
         };

@@ -663,93 +663,232 @@ impl Node {
         }
     }
 }
-/// Smart setup in progress: room noise first, then you reading, one sample per audio frame.
+
+/// Smart setup in progress: your room first, then you reading. Both go by the sound that came in and
+/// not by the clock, so neither hurries you.
 struct Calib {
+    /// The mic since the last pass, before the chain.
+    sound: Vec<f32>,
+    hears: follow::Talk,
+    follow: follow::Follow,
+    /// Made up for tests and pictures: the word you're at, and whether someone talks.
+    #[cfg(test)]
+    fake: (Option<usize>, Option<bool>),
+    /// When this part began, and when the mic last gave anything at all.
     start: Instant,
-    /// Last meters frame sampled, so a frame isn't counted twice.
+    alive: Instant,
+    /// Samples since there was a voice.
+    hush: usize,
+    /// Samples with a voice that were no use: in the room part while it held it up, in the reading
+    /// too faint.
+    vain: usize,
+    /// The room so far: each look, how much sound it stands for, and whether it counts.
+    room: Vec<(smart::Quiet, usize, bool)>,
+    /// How full that part's bar is. It never goes back.
+    part: f32,
+
+    reading: bool,
+    /// The last meters frame taken, so none counts twice.
     frame: u64,
     quiet: Vec<smart::Quiet>,
     talk: Vec<smart::Take>,
-    /// The mic since the last pass, for `follow`.
-    sound: Vec<f32>,
-    follow: follow::Follow,
-    /// A made-up reader's word, for tests and pictures.
-    #[cfg(test)]
-    fake: Option<usize>,
+    /// You reading, with long pauses closed up, to try the chosen settings on.
+    audio: Vec<f32>,
     /// The word you're at, since when, and when the last one was read.
     word: usize,
     moved: Instant,
     read: Option<Instant>,
-    /// Your voice was there.
-    heard: Instant,
-    /// It has enough and waits for its recording.
-    ending: Option<Instant>,
-    /// Your mic before the chain, to try the chosen settings on. Arrives at the end.
-    audio: Option<Vec<f32>>,
-    /// Keep-clips only (clips.rs): the mic before echo cancellation, and its reference.
-    taps: Option<(Vec<f32>, Vec<f32>)>,
+    /// When there last was a voice or a new word; in the room part, when that began.
+    voice: Instant,
+    /// You said that was all of it.
+    done: bool,
 }
 
 impl Calib {
     fn new() -> Self {
-        let start = Instant::now();
-        let reading = start + Duration::from_secs_f32(CALIB_QUIET);
+        let now = Instant::now();
         Self {
-            start,
+            sound: Vec::new(),
+            hears: follow::Talk::new(),
+            follow: follow::Follow::new(),
+            #[cfg(test)]
+            fake: (None, None),
+            start: now,
+            alive: now,
+            hush: 0,
+            vain: 0,
+            room: Vec::new(),
+            part: 0.0,
+            reading: false,
             frame: 0,
             quiet: Vec::new(),
             talk: Vec::new(),
-            sound: Vec::new(),
-            follow: follow::Follow::new(),
-            #[cfg(test)]
-            fake: None,
+            audio: Vec::new(),
             word: 0,
-            moved: reading,
+            moved: now,
             read: None,
-            heard: reading,
-            ending: None,
-            audio: None,
-            taps: None,
+            voice: now,
+            done: false,
         }
     }
 
-    /// Seconds into the reading, less than 0 while it listens to the room.
-    fn reading(&self) -> f32 {
-        self.start.elapsed().as_secs_f32() - CALIB_QUIET
+    /// What came from the mic since the last pass, and the meters now.
+    fn step(&mut self, m: &Meters, p: &Params) {
+        let sound = std::mem::take(&mut self.sound);
+        if sound.is_empty() {
+            return; // what the meters and Talk say is old then
+        }
+        let alive = sound.iter().any(|&x| x != 0.0);
+        if alive {
+            self.alive = Instant::now();
+        }
+        self.hears.feed(&sound);
+        let voice = self.hears.now();
+        #[cfg(test)]
+        let voice = self.fake.1.unwrap_or(voice);
+        if self.reading {
+            self.listen_to_you(&sound, voice, m, p);
+        } else {
+            self.listen_to_the_room(sound.len(), voice, alive, m);
+        }
+    }
+
+    fn listen_to_the_room(&mut self, samples: usize, voice: bool, alive: bool, m: &Meters) {
+        // A look never stands for more than that, so there are always enough of them.
+        let samples = samples.min(SEC / 10);
+        self.hush = if voice { 0 } else { self.hush + samples };
+        // It starts with this wait too, for the click of the button.
+        let waits = self.hush < SEC / 2;
+        if voice || waits && self.vain > 0 {
+            self.vain += samples;
+        }
+        self.room.push((smart::Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db }, samples, alive && !waits));
+        if voice {
+            self.drop_late();
+        }
+        let have: usize = self.room.iter().filter(|r| r.2).map(|r| r.1).sum();
+        self.part = self.part.max(have as f32 / (ROOM + LATE) as f32);
+        if have >= ROOM + LATE {
+            self.drop_late();
+            self.start_reading(false);
+        }
+    }
+
+    /// A voice is noticed a moment after it starts: what came just before doesn't count.
+    fn drop_late(&mut self) {
+        let mut late = 0;
+        for (_, samples, counts) in self.room.iter_mut().rev() {
+            if late >= LATE {
+                break;
+            }
+            late += *samples;
+            *counts = false;
+        }
+    }
+
+    /// `anyway`: with all the room part heard, voices too.
+    fn start_reading(&mut self, anyway: bool) {
+        self.quiet = self.room.drain(..).filter(|r| r.2 || anyway).map(|r| r.0).collect();
+        self.reading = true;
+        (self.hush, self.vain) = (0, 0);
+        let now = Instant::now();
+        (self.start, self.moved, self.voice) = (now, now, now);
+    }
+
+    fn listen_to_you(&mut self, sound: &[f32], voice: bool, m: &Meters, p: &Params) {
+        self.follow.feed(sound);
+        let (word, read) = self.words();
+        let moved = word > self.word;
+        if moved {
+            (self.word, self.moved) = (word, Instant::now());
+        }
+        if read && self.read.is_none() {
+            self.read = Some(Instant::now());
+        }
+        // Talking, not the pauses between words.
+        let clear = m.vad >= 0.5 && m.gate_level_db >= smart::room(&self.quiet) + smart::OVER_ROOM;
+        // Every 30 ms, however often the window draws. A restart of the audio counts from 0 again.
+        if m.frames >= self.frame + 3 || m.frames < self.frame {
+            self.frame = m.frames;
+            if clear && self.talk.len() < MOST {
+                // What the first effect of a kind measures (-120: there's none).
+                let fx = |k| p.rack.iter().position(|s| s.is_some_and(|s| s.fx.kind() == k)).map_or(-120.0, |i| m.fx[i].level_db);
+                let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, fx(FxKind::Deess), fx(FxKind::Comp));
+                self.talk.push(smart::Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
+            }
+        }
+        if voice && !clear {
+            self.vain += sound.len();
+        }
+        if voice || clear || moved {
+            (self.voice, self.hush) = (Instant::now(), 0);
+        } else {
+            self.hush += sound.len();
+        }
+        if self.audio.len() < 30 * SEC {
+            self.audio.extend(sound);
+            // Of a pause its last second stays, with the start of the word after it.
+            let over = self.hush.saturating_sub(SEC).min(sound.len());
+            let end = self.audio.len() - if over > 0 { SEC } else { 0 };
+            self.audio.drain(end - over..end);
+        }
     }
 
     /// How many words you've read, and whether that's all of them.
     fn words(&self) -> (usize, bool) {
         #[cfg(test)]
-        if let Some(n) = self.fake {
+        if let Some(n) = self.fake.0 {
             return (n, n >= PASSAGE.split_whitespace().count());
         }
         (self.follow.word(), self.follow.done())
     }
 
-    /// There's enough of your voice to go by.
-    fn enough(&self) -> bool {
-        self.reading() >= READ_LEAST && self.talk.len() >= ENOUGH
+    /// The mic has given nothing at all for a while: it's unplugged, or muted by a switch.
+    fn deaf(&self) -> bool {
+        self.alive.elapsed() >= Duration::from_secs(3)
     }
 
-    /// Whether it can stop listening: with enough to go by, half a second after the last word, or
-    /// from READ_USUAL on when it can't follow you (any more).
-    fn heard_all(&self) -> bool {
-        let read = self.read.is_some_and(|at| at.elapsed() >= Duration::from_millis(500));
-        let lost = self.reading() >= READ_USUAL && self.moved.elapsed() >= Duration::from_secs(3);
-        self.enough() && (read || lost) || self.reading() >= READ_MOST
+    /// A voice holds the room part up.
+    fn held_up(&self) -> bool {
+        !self.reading && self.vain > 0 && self.hush < SEC / 2 && !self.deaf()
+    }
+
+    /// It can go on with the room as it is: a TV that never stops, or a mic that gives nothing at all
+    /// in a quiet room.
+    fn may_go_on(&self) -> bool {
+        self.room.len() >= 20 && (self.vain >= 8 * SEC || self.alive.elapsed() >= Duration::from_secs(8))
+    }
+
+    /// You've read it all, or no new word has come for a while: you're through, or can't be followed.
+    fn stands(&self) -> bool {
+        self.words().1 || self.moved.elapsed() >= Duration::from_secs(5)
+    }
+
+    /// There's enough of your voice to go by.
+    fn enough(&self) -> bool {
+        self.talk.len() >= ENOUGH
+    }
+
+    /// Half a second after the last word with enough of your voice, or when you say so.
+    fn over(&self) -> bool {
+        self.done || self.enough() && self.read.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
     }
 }
 
-/// Seconds: the room first, then you reading.
-const CALIB_QUIET: f32 = 3.0;
-const READ_LEAST: f32 = 10.0;
-const READ_USUAL: f32 = 15.0;
-const READ_MOST: f32 = 30.0;
+/// A second of sound.
+const SEC: usize = dsp::SR as usize;
+/// The sound of your room it needs, and how much it drops before a voice it noticed.
+const ROOM: usize = SEC * 5 / 2;
+const LATE: usize = SEC * 2 / 5;
+/// With no voice and no new word for that long nobody is there: it stops by itself, or the others
+/// would hear silence for hours. With a voice, a TV's for one, it takes five times that.
+const LEFT_ALONE: Duration = Duration::from_secs(180);
 /// Looks at your voice (about 30 for each second of it) that Smart setup's choices rest on. Any 200
 /// in a row of a recorded voice chose the same as all of it to 0.5 dB (de-esser 2 dB), any 60, the
 /// least it takes, only to 3 dB (6 dB).
 const ENOUGH: usize = 200;
+/// More than five minutes of talking change nothing any more.
+const MOST: usize = 10_000;
 /// Read aloud during Smart setup: plenty of S sounds for the de-esser, and a range of pitch.
 const PASSAGE: &str = "Some days start slowly. I sip my coffee, check the schedule, and see what's waiting for us. \
     Six messages, a missed call, and a song stuck in my head since Sunday. \
@@ -1491,20 +1630,14 @@ impl App {
             sh.profiles = self.saved.profiles.clone();
             sh.new_profiles = Some(self.saved.profiles.clone());
         }
-        // Smart setup's own recording while it runs, otherwise the test page's. Empty ones
-        // were stopped.
-        if let Some(clip) = sh.recorded.take().filter(|c| !c.is_empty()) {
+        if let Some(clip) = sh.recorded.take() {
             let taps = sh.recorded_taps.take();
-            match &mut self.calib {
-                Some(c) => (c.audio, c.taps) = (Some(clip), taps),
-                None => {
-                    if clips::keep() {
-                        clips::save("test", clip.clone(), taps, self.saved.params.clone(), self.saved.profiles.clone());
-                    }
-                    self.clip = Some(clip);
-                }
+            if clips::keep() {
+                clips::save("test", clip.clone(), taps, self.saved.params.clone(), self.saved.profiles.clone());
             }
+            self.clip = Some(clip);
         }
+        sh.tapping = self.calib.is_some();
         if let (Some(c), Some(tap)) = (&mut self.calib, &mut sh.tap) {
             c.sound.extend(tap.pop_iter());
         }
@@ -1729,39 +1862,21 @@ impl App {
         all
     }
 
-    /// An empty buffer ends a recording at once.
-    fn stop_recording(&self) {
-        let mut sh = self.shared.lock().unwrap();
-        (sh.record, sh.record_done) = (Some(Vec::new()), false);
-    }
-
-    /// Samples the meters once per audio frame while Smart setup runs, then applies what it
-    /// chose and keeps the old settings for Undo.
+    /// Smart setup hears what came in since the last pass. Once it's over, what it chose is applied
+    /// and the old settings are kept for Undo.
     fn smart_step(&mut self) {
         let Some(c) = &mut self.calib else { return };
-        let t = c.start.elapsed().as_secs_f32();
-        if t >= CALIB_QUIET {
-            c.follow.feed(&c.sound);
-            let (word, read) = c.words();
-            if word > c.word {
-                (c.word, c.moved, c.heard) = (word, Instant::now(), Instant::now());
-            }
-            if read && c.read.is_none() {
-                c.read = Some(Instant::now());
-            }
-        }
-        c.sound.clear();
-        if c.ending.is_none() && c.heard_all() {
-            c.ending = Some(Instant::now());
-            self.shared.lock().unwrap().record_done = true;
-        }
-        if c.ending.is_some_and(|at| c.audio.is_some() || at.elapsed() >= Duration::from_secs(1)) {
+        c.step(&self.meters, &self.saved.params);
+        let left = c.voice.elapsed() >= LEFT_ALONE || c.moved.elapsed() >= LEFT_ALONE * 5;
+        if left || c.over() {
             let c = self.calib.take().expect("checked above");
-            if c.audio.is_none() {
-                // Not back in time (the audio restarted?): it mustn't turn up as a test clip.
-                self.stop_recording();
-            }
-            match smart::analyse(&self.saved.params, &c.quiet, &c.talk) {
+            let chosen = match c.reading {
+                _ if !left => smart::analyse(&self.saved.params, &c.quiet, &c.talk),
+                _ if c.deaf() => Err("Smart setup stopped: nothing came from your mic. Nothing changed.".into()),
+                true => Err("Smart setup stopped: nobody was reading. Nothing changed.".into()),
+                false => Err("Smart setup stopped: there was a voice all the time. Nothing changed.".into()),
+            };
+            match chosen {
                 Ok(mut o) => {
                     // Easy view shows no presets and no backups: the way back is there all the same.
                     if self.saved.easy && !std::mem::replace(&mut self.backed_up, true)
@@ -1770,13 +1885,11 @@ impl App {
                         logfile::line(&format!("No backup before Smart setup: {e}"));
                     }
                     let words = PASSAGE.split_whitespace().count();
-                    logfile::line(&format!("Smart setup {}, followed you to word {} of {words} in {:.1} s", o.measured, c.word, c.reading()));
-                    if let Some(audio) = &c.audio {
-                        let before = o.params.output_gain_db;
-                        o.params.output_gain_db = smart::output_gain(&o.params, &self.saved.profiles, audio);
-                        if o.params.output_gain_db < before {
-                            o.notes.push("Loudness turned down so your loudest words stay clear of the limiter. Working on every word, it squashes them and sounds like clipping.".into());
-                        }
+                    logfile::line(&format!("Smart setup {}, followed you to word {} of {words} in {:.1} s", o.measured, c.word, c.start.elapsed().as_secs_f32()));
+                    let before = o.params.output_gain_db;
+                    o.params.output_gain_db = smart::output_gain(&o.params, &self.saved.profiles, &c.audio);
+                    if o.params.output_gain_db < before {
+                        o.notes.push("Loudness turned down so your loudest words stay clear of the limiter. Working on every word, it squashes them and sounds like clipping.".into());
                     }
                     let old = self.saved.params.clone();
                     for n in Node::smart_nodes(&self.saved.params) {
@@ -1800,28 +1913,9 @@ impl App {
                 Err(e) => (self.smart_report, self.smart_undo) = (vec![e], None),
             }
             logfile::line(&format!("Smart setup: {}", self.smart_report.join(" / ")));
-            if let Some(audio) = c.audio.filter(|_| clips::keep()) {
-                clips::save("smart", audio, c.taps, self.saved.params.clone(), self.saved.profiles.clone());
+            if clips::keep() && !c.audio.is_empty() {
+                clips::save("smart", c.audio, None, self.saved.params.clone(), self.saved.profiles.clone());
             }
-            return;
-        }
-        let (m, p) = (&self.meters, &self.saved.params);
-        if m.frames == c.frame {
-            return;
-        }
-        // What the first effect of a kind measures (-120: there's none).
-        let fx_level = |k| p.rack.iter().position(|s| s.is_some_and(|s| s.fx.kind() == k)).map_or(-120.0, |i| m.fx[i].level_db);
-        c.frame = m.frames;
-        if t < CALIB_QUIET {
-            if t > 0.5 {
-                // Past the click of the button.
-                c.quiet.push(smart::Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db });
-            }
-        } else if m.vad >= 0.5 && m.gate_level_db >= smart::room(&c.quiet) + smart::OVER_ROOM {
-            // Talking, not the pauses between words.
-            c.heard = Instant::now();
-            let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, fx_level(FxKind::Deess), fx_level(FxKind::Comp));
-            c.talk.push(smart::Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
         }
     }
 

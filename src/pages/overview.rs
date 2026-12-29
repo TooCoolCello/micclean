@@ -194,9 +194,7 @@ impl App {
     pub fn start_smart(&mut self) {
         self.calib = Some(Calib::new());
         let mut sh = self.shared.lock().unwrap();
-        sh.record = Some(vec![0.0; (CALIB_QUIET + READ_MOST) as usize * dsp::SR as usize]);
-        sh.record_done = false;
-        // What a test recording left in it.
+        // What the last run left in it.
         sh.tap.iter_mut().for_each(|t| _ = t.clear());
     }
 
@@ -204,55 +202,75 @@ impl App {
     /// After it, whether to keep what it did.
     pub fn smart_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.calib else { return self.save_question(ctx) };
-        let (reading, (word, read)) = (c.reading(), c.words());
-        let quiet = reading < 0.0;
-        // The whole text and still too little to go by.
-        let more = read && !c.enough();
+        let (word, read) = c.words();
+        let warn = c.held_up();
         let title = match () {
-            _ if c.ending.is_some() => "One moment",
-            _ if quiet => "Stay quiet for a moment",
-            _ if more => "Keep talking a little longer",
+            _ if warn => "Stop talking for a moment",
+            _ if !c.reading => "Stay quiet for a moment",
+            _ if read && !c.enough() => "Keep talking a little longer",
             _ => "Read this out loud",
         };
-        let silent = !quiet && !read && c.ending.is_none() && c.heard.elapsed() >= Duration::from_secs(3);
-        let part = if quiet { reading / CALIB_QUIET + 1.0 } else { (word as f32 / PASSAGE.split_whitespace().count() as f32).max(reading / READ_MOST) };
-        let title = RichText::new(title).font(ui::title_font(28.0));
+        let part = if c.reading { word as f32 / PASSAGE.split_whitespace().count() as f32 } else { c.part };
+        let mut title = RichText::new(title).font(ui::title_font(28.0));
+        if warn {
+            title = title.color(ui::pal_ctx(ctx).warn);
+        }
+        // A longer name takes a line more than there's place for.
+        let mic = Some(frame::short_device(&self.saved.devices.input)).filter(|m| m.chars().count() <= 20).unwrap_or("your mic");
+        let check = format!("Is {mic} on, and is it the right mic?");
+        let (mut go_on, mut done) = (false, false);
         let pressed = ui::dialog_sized(ctx, "smart setup", title, &["Cancel"], 680.0, |ui| {
-            let text = passage(ui, if quiet { 0 } else { word });
+            let text = passage(ui, if c.reading { word } else { 0 });
             // The text's place is there from the start, so nothing moves when it comes.
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), text.size().y), Sense::hover());
             let p = ui::pal(ui);
-            if quiet {
-                let line = "Tacet listens to your room first. Then you read a few lines to it.";
-                let line = ui.painter().layout(line.into(), FontId::proportional(20.0), p.text, rect.width());
-                let below = rect.with_min_y(rect.top() + line.size().y);
-                ui.painter().galley(rect.min, line, p.text);
-                let left = (-reading).ceil().max(1.0);
-                ui.painter().text(below.center(), Align2::CENTER_CENTER, left, ui::title_font(68.0), p.accent);
-            } else {
+            if c.reading {
                 ui.painter().galley(rect.min, text, p.text);
                 ui::spot(ui, PASSAGE, rect);
+            } else {
+                let line = |text: &str| ui.painter().layout(text.into(), FontId::proportional(20.0), p.text, rect.width());
+                let usual = line("Tacet listens to your room first. Then you read a few lines to it, as slowly as you like.");
+                let below = rect.with_min_y(rect.top() + usual.size().y);
+                let line = if warn { line("We hear a voice.\nIt goes on by itself once it's quiet.") } else { usual };
+                ui.painter().galley(rect.min, line, p.text);
+                ui.painter().text(below.center(), Align2::CENTER_CENTER, icon::MIC, ui::icon_font(56.0), if warn { p.warn } else { p.accent });
             }
             ui.add_space(8.0);
             progress(ui, part);
             ui.add_space(4.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+            // As high as the tallest of these, for the same reason.
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), UNDER_TEXT), Sense::hover());
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                if silent {
-                    let title = if c.talk.is_empty() { "We can't hear you yet" } else { "We can't hear you any more" };
-                    // A longer name takes a third line, and then the dialog moves.
-                    let mic = Some(frame::short_device(&self.saved.devices.input)).filter(|m| m.chars().count() <= 20).unwrap_or("your mic");
-                    ui::info_bar(ui, Severity::Warning, title, &format!("Is {mic} on, and is it the right mic?"), false, |_| {});
-                } else {
-                    ui::caption(ui, if more { "Say anything you like. It ends by itself." } else { "Others hear silence while it listens. It ends by itself." });
+                let mut bar = |severity, title, desc: &str, button: Option<(&str, &mut bool)>| {
+                    ui::info_bar(ui, severity, title, desc, false, |ui| {
+                        if let Some((name, pressed)) = button {
+                            *pressed = ui::Btn::new(name).show(ui).clicked();
+                        }
+                    });
+                };
+                match () {
+                    _ if !c.reading && c.deaf() => bar(Severity::Warning, "We can't hear your mic", &check, c.may_go_on().then_some(("Go on anyway", &mut go_on))),
+                    _ if !c.reading && c.may_go_on() => bar(Severity::Info, "", "A TV or other people? They then count as part of your room.", Some(("Go on anyway", &mut go_on))),
+                    _ if !c.reading => _ = ui::caption(ui, "Others hear silence until it's done."),
+                    _ if word == 0 && c.talk.is_empty() && c.voice.elapsed() >= Duration::from_secs(8) => bar(Severity::Warning, "We can't hear you yet", &check, None),
+                    _ if c.deaf() => bar(Severity::Warning, "We can't hear you any more", &check, None),
+                    _ if !c.enough() && c.stands() && c.vain >= 10 * SEC => bar(Severity::Warning, "Your voice is hardly louder than the room", "Come closer to the mic, or turn up its gain.", None),
+                    _ if c.enough() && !read && c.stands() => bar(Severity::Info, "Take your time", "Read on from the marked word.", Some(("I've read it all", &mut done))),
+                    _ if read => _ = ui::caption(ui, "Say anything you like. It ends by itself."),
+                    _ => _ = ui::caption(ui, "Take your time. It waits for you at the marked word. Others hear silence until it's done."),
                 }
             });
             true
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SMART_RAN), true));
+        if let Some(c) = &mut self.calib {
+            c.done |= done;
+            if go_on {
+                c.start_reading(true);
+            }
+        }
         if pressed.is_some() {
             self.calib = None;
-            self.stop_recording();
         }
     }
 
@@ -291,6 +309,9 @@ impl App {
     }
 }
 
+/// The place for what Smart setup says under the text.
+const UNDER_TEXT: f32 = 76.0;
+
 /// The text to read, as big as there is room for: the words you've read are dimmed and the one
 /// you're at is marked. Only colours change, so nothing moves.
 fn passage(ui: &egui::Ui, word: usize) -> Arc<egui::Galley> {
@@ -298,7 +319,7 @@ fn passage(ui: &egui::Ui, word: usize) -> Arc<egui::Galley> {
     let start = word.checked_sub(1).map_or(0, |n| PASSAGE.match_indices(' ').nth(n).map_or(PASSAGE.len(), |(i, _)| i + 1));
     let end = PASSAGE[start..].find(' ').map_or(PASSAGE.len(), |i| start + i);
     // What the dialog has around it.
-    let (width, room) = (ui.available_width(), ui.ctx().content_rect().height() - 278.0);
+    let (width, room) = (ui.available_width(), ui.ctx().content_rect().height() - 220.0 - UNDER_TEXT);
     let sizes: &[f32] = if width > 560.0 { &[26.0, 22.0, 20.0, 18.0, 16.0] } else { &[22.0, 20.0, 18.0, 16.0] };
     let layout = |size: f32| {
         let mut job = egui::text::LayoutJob::default();
