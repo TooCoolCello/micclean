@@ -1391,8 +1391,10 @@ fn same_page(page: Page, old: &Params, new: &Params) -> Page {
 
 /// Keeps the settings under this name, in place of the preset that has it.
 pub fn save_preset(s: &mut Saved, name: &str, whole: bool) {
-    let preset = Preset { name: name.into(), params: Params { bypass: false, ..s.params.clone() }, whole };
     let i = s.presets.iter().position(|p| p.name == name).unwrap_or(s.presets.len());
+    // One that brings everything back keeps doing so.
+    let whole = whole || s.presets.get(i).is_some_and(|p| p.whole);
+    let preset = Preset { name: name.into(), params: Params { bypass: false, ..s.params.clone() }, whole };
     s.presets.splice(i..(i + 1).min(s.presets.len()), [preset]);
     if name == MY_DEFAULT {
         s.presets[..=i].rotate_right(1); // first in the list
@@ -1528,6 +1530,12 @@ mod tests {
         let old = crate::parse_saved(Some(&text.replace(",whole:true", "").replace(",whole:false", ""))).unwrap();
         assert!(old.presets.len() == s.presets.len() && old.presets.iter().all(|p| !p.whole));
         assert_eq!(with_preset(&Params::default(), &old.presets[mine]).input_gain_db, Params::default().input_gain_db);
+
+        // Saved again from the Presets menu, it still brings back everything. A new one is a style.
+        edit_preset(&mut s, PresetEdit::New { whole: false }, "Mine");
+        assert!(s.presets[mine].whole && with_preset(&Params::default(), &s.presets[mine]).input_gain_db == 10.0);
+        edit_preset(&mut s, PresetEdit::New { whole: false }, "Another");
+        assert!(!s.presets.last().unwrap().whole);
     }
 
     /// The window with both devices picked, so nothing asks to set it up. Time only passes with sound.
