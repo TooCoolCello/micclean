@@ -57,8 +57,9 @@ pub struct Shared {
     /// A recording's sound while it runs (mono, SR), for Smart setup to follow you reading. When
     /// nobody empties it, it only fills up.
     pub tap: Option<HeapCons<f32>>,
-    /// Silences the monitor output while a recording plays back on it.
-    pub mute_monitor: bool,
+    /// Where the cleaned blocks go for Hear myself, while it wants them (hear.rs). In a lock of its
+    /// own, so an engine restart leaves it as it is.
+    pub ear: Arc<Mutex<Option<crate::hear::Feed>>>,
     /// Silences what's sent (not Hear myself) while Smart setup listens to the room and to you
     /// reading, which friends shouldn't have to hear.
     pub mute_sent: bool,
@@ -167,6 +168,13 @@ impl Default for Devices {
     }
 }
 
+impl Devices {
+    /// What the engine runs on: all but Hear myself's device, which hear.rs looks after.
+    pub fn engine(&self) -> Self {
+        Self { monitor: None, ..self.clone() }
+    }
+}
+
 /// The echo source that hears every app except Tacet itself (Windows' per-app loopback,
 /// Windows 10 2004 and later), so your own voice from Hear myself never lands in it.
 /// The old name stays: people's settings hold this text. echo_label shows it with the new one.
@@ -225,7 +233,7 @@ pub fn device_format(input: bool, name: &str) -> Option<(u32, u16)> {
     cfg.ok().map(|c| (c.sample_rate(), c.channels()))
 }
 
-fn find(input: bool, name: &str) -> Result<cpal::Device, String> {
+pub(crate) fn find(input: bool, name: &str) -> Result<cpal::Device, String> {
     let host = cpal::default_host();
     let mut devs = if input { host.input_devices() } else { host.output_devices() }.map_err(es)?;
     devs.find(|d| d.description().is_ok_and(|x| x.name() == name))
@@ -270,8 +278,8 @@ pub struct Engine {
     /// Why the output couldn't be taken in exclusive mode (and so plays through Windows'
     /// mixer, where a screen share can pick it up), when it was meant to be.
     pub shared_output: Option<String>,
-    /// Optional devices (monitor, echo reference) that weren't plugged in at start. The GUI
-    /// restarts audio when one comes back.
+    /// Optional devices (the echo reference) that weren't plugged in at start. The GUI restarts
+    /// audio when one comes back.
     pub missing: Vec<String>,
     /// Optional devices that are plugged in but wouldn't open (held in exclusive mode by
     /// another app, an odd rate), and why. Not retried on their own: they'd fail the same way
@@ -304,7 +312,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     let (mut missing, mut failed) = (Vec::new(), Vec::new());
     #[cfg_attr(not(windows), allow(unused_mut))] // only Windows' exclusive output sets it
     let (mut workers, mut shared_output) = (Vec::new(), None);
-    let mut outs = Vec::new(); // (ring, is_monitor)
+    let mut out = None;
     let latency = shared.lock().map_err(es)?.latency.clone();
     // No output yet (Setup, before VB-Cable is in): the mic still runs, for the meters.
     if dev.output.is_empty() {
@@ -325,22 +333,12 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                 prod
             }
             None => {
-                let (stream, prod) = open_output(&dev.output, shared.clone(), Some(latency.clone()))?;
+                let (stream, prod) = open_output(&dev.output, shared.clone(), latency.clone())?;
                 streams.push(stream);
                 prod
             }
         };
-        outs.push((prod, false));
-    }
-    // Headphones unplugged shouldn't take the Discord feed down with them.
-    if let Some(name) = &dev.monitor {
-        match open_output(name, shared.clone(), None) {
-            Ok((stream, prod)) => {
-                streams.push(stream);
-                outs.push((prod, true));
-            }
-            Err(e) => skipped(name, e, &mut missing, &mut failed),
-        }
+        out = Some(prod);
     }
 
     let mut echo = None;
@@ -422,10 +420,10 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
     let mut taps = None::<(Vec<f32>, Vec<f32>)>;
     let channel = dev.input_channel.map(usize::from);
     let (mut looks, mut mic_peak, mut gate_open) = (0, 0.0f32, false);
-    let (gate_moved, mut mute_monitor, mut mute_sent) = {
+    let (gate_moved, ear, mut mute_sent) = {
         let mut sh = shared.lock().map_err(es)?;
         sh.tap = Some(tapped);
-        (sh.gate_moved.clone(), sh.mute_monitor, sh.mute_sent)
+        (sh.gate_moved.clone(), sh.ear.clone(), sh.mute_sent)
     };
     let sh = shared.clone();
     let mic_peaks = peaks.clone();
@@ -500,7 +498,7 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                         sh.recorded = rec.take();
                         sh.recorded_taps = taps.take();
                     }
-                    (mute_monitor, mute_sent) = (sh.mute_monitor, sh.mute_sent);
+                    mute_sent = sh.mute_sent;
                     (chain.viz, chain.listen, chain.watch) = (sh.viz, sh.listen, sh.watch);
                     sh.meters = chain.meters.clone();
                 }
@@ -562,16 +560,14 @@ pub fn start(dev: &Devices, shared: Arc<Mutex<Shared>>) -> Result<Engine, String
                     tap.push_slice(&frame); // never waits: what doesn't fit is left out
                 }
                 chain.process(&params, &profiles, &mut frame);
-                for (o, is_monitor) in &mut outs {
-                    match (*is_monitor, mute_monitor, mute_sent) {
-                        (true, true, _) => {}
-                        (false, _, true) => {
-                            o.push_slice(&[0.0; FRAME]);
-                        }
-                        _ => {
-                            o.push_slice(&frame);
-                        }
-                    }
+                if let Some(o) = &mut out {
+                    o.push_slice(if mute_sent { &[0.0; FRAME] } else { &frame });
+                }
+                // Hear myself after what's sent. The GUI only holds this lock to swap the feed.
+                if let Ok(mut e) = ear.try_lock()
+                    && let Some(e) = &mut *e
+                {
+                    e.push(&frame);
                 }
                 if chain.meters.gate_open != gate_open {
                     gate_open = chain.meters.gate_open;
@@ -697,7 +693,7 @@ pub fn play(name: Option<&str>, clip: Vec<f32>) -> Result<cpal::Stream, String> 
 
 /// Interleaved `ch`-channel samples to mono f32 (one `channel`, or all of them mixed); returns
 /// each channel's peak.
-fn mix_down<T: SizedSample>(d: &[T], ch: usize, channel: Option<usize>, mono: &mut Vec<f32>) -> [f32; MAX_CH]
+pub(crate) fn mix_down<T: SizedSample>(d: &[T], ch: usize, channel: Option<usize>, mono: &mut Vec<f32>) -> [f32; MAX_CH]
 where
     f32: FromSample<T>,
 {
@@ -755,7 +751,11 @@ fn open_input(
             move |d: &[T], info: &cpal::InputCallbackInfo| {
                 let peaks = mix_down(d, ch, channel, &mut mono);
                 let ts = info.timestamp();
-                f(&mono, &peaks, ts.callback.duration_since(ts.capture));
+                #[cfg(windows)]
+                let lag = Duration::from_secs_f64((clock() - ts.capture.as_nanos() as f64 / 1e9).max(0.0));
+                #[cfg(not(windows))]
+                let lag = ts.callback.duration_since(ts.capture);
+                f(&mono, &peaks, lag);
             },
             err,
             None,
@@ -1424,11 +1424,11 @@ mod tests {
 }
 
 /// Opens a 48 kHz f32 output (WASAPI converts to the device format) fed by a mono ring.
-/// `latency`: report this output's delay there (the Discord feed only, not the monitor).
+/// `latency`: where to report its delay.
 fn open_output(
     name: &str,
     shared: Arc<Mutex<Shared>>,
-    latency: Option<Arc<Latency>>,
+    latency: Arc<Latency>,
 ) -> Result<(cpal::Stream, ringbuf::HeapProd<f32>), String> {
     let dev = find(false, name)?;
     let cfg = dev.default_output_config().map_err(es)?;
@@ -1447,11 +1447,9 @@ fn open_output(
             move |d: &mut [f32], info: &cpal::OutputCallbackInfo| {
                 mono.resize(d.len() / ch as usize, 0.0);
                 reader.read(&mut cons, &mut mono);
-                if let Some(l) = &latency {
-                    let ts = info.timestamp();
-                    let ring = Duration::from_secs_f64(reader.fill / SR as f64);
-                    l.output_us.store((ts.playback.duration_since(ts.callback) + ring).as_micros() as u32, Relaxed);
-                }
+                let ts = info.timestamp();
+                let ring = Duration::from_secs_f64(reader.fill / SR as f64);
+                latency.output_us.store((ts.playback.duration_since(ts.callback) + ring).as_micros() as u32, Relaxed);
                 for (fr, s) in d.chunks_mut(ch as usize).zip(&mono) {
                     fr.fill(*s);
                 }
@@ -1586,9 +1584,23 @@ fn spawn_worker(
     }
 }
 
+/// Now, in seconds, on the clock that Windows stamps sound with. The time that comes with a stream's
+/// position may be when that last moved, a block ago.
+#[cfg(windows)]
+pub(crate) fn clock() -> f64 {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut now, mut hz) = (0, 1);
+    // SAFETY: both only write the number they're given. They can't fail since Windows XP.
+    unsafe {
+        QueryPerformanceCounter(&mut now);
+        QueryPerformanceFrequency(&mut hz);
+    }
+    now as f64 / hz as f64
+}
+
 /// wasapi errors, with the ones people can fix in words.
 #[cfg(windows)]
-fn wasapi_err(e: wasapi::WasapiError) -> String {
+pub(crate) fn wasapi_err(e: wasapi::WasapiError) -> String {
     let code = match &e {
         wasapi::WasapiError::Windows(w) => w.code().0 as u32,
         _ => 0,
@@ -1623,7 +1635,7 @@ pub(crate) fn pro_audio_priority() {
 /// Mono f32 out as `ch` interleaved channels of `width`-byte samples: float, or integers
 /// left-justified, so 24 valid bits in a 32-bit slot come out right too.
 #[cfg(windows)]
-fn encode(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
+pub(crate) fn encode(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
     #[inline(always)]
     fn any(mono: &[f32], ch: usize, width: usize, float: bool, out: &mut [u8]) {
         for (s, frame) in mono.iter().zip(out.chunks_exact_mut(ch * width)) {

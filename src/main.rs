@@ -84,6 +84,12 @@ fn main() -> eframe::Result {
         plugins::host_main(&args[2..]);
         return Ok(());
     }
+    // Hear myself straight from the mic, in a copy of this exe too.
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|a| a == "--hear") {
+        hear::win::host_main(&args[2..]);
+        return Ok(());
+    }
     // Settings -> Apps -> Uninstall runs this, before the single-instance check below.
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--uninstall") {
@@ -860,7 +866,9 @@ struct App {
     /// Smart setup's question is open: keep what it did as a preset?
     ask_save: bool,
     hearing: hear::Hearing,
-    /// Windows' rate for the input, output and monitor devices, looked up on each restart.
+    side: hear::Side,
+    /// Windows' rate for the input and output, looked up on each restart. The third was Hear
+    /// myself's: its own rate costs it nothing now.
     rates: [Option<u32>; 3],
     /// How many channels the input device has, for its channel picker.
     in_channels: u16,
@@ -1063,6 +1071,7 @@ impl App {
             smart_undo: None,
             ask_save: false,
             hearing: Default::default(),
+            side: Default::default(),
             rates: [None; 3],
             in_channels: 1,
             chan_hold: [-120.0; audio::MAX_CH],
@@ -1261,14 +1270,14 @@ impl App {
     fn restart(&mut self) {
         self.engine = None; // stop old streams before opening the devices again
         self.plugins.resend = true; // the new chain starts without them
-        self.engine_devices = self.saved.devices.clone();
+        self.engine_devices = self.saved.devices.engine();
         self.shared.lock().unwrap().stats = Stats::default();
         (self.last_beat, self.heard) = (Instant::now(), Instant::now());
         self.needs_restart = false;
         if cfg!(test) {
             return; // tests never open a device
         }
-        if os::TEST_FEED.is_some() && !audio::test_cables_only(&self.saved.devices) {
+        if os::TEST_FEED.is_some() && !audio::test_cables_only(&self.engine_devices) {
             // Beside the real Tacet, a test build would take the mic and the cable from it.
             self.status = "Test build: no audio (it plays only into the test cables CABLE-A to CABLE-D).".into();
             return;
@@ -1278,12 +1287,12 @@ impl App {
         let mic = format(true, &d.input);
         self.in_channels = mic.map_or(1, |f| f.1);
         let rate = |name: &str| format(false, name).map(|f| f.0);
-        self.rates = [mic.map(|f| f.0), rate(&d.output), d.monitor.as_deref().and_then(rate)];
+        self.rates = [mic.map(|f| f.0), rate(&d.output), None];
         if self.saved.devices.input.is_empty() {
             self.status = "Pick your mic in Setup.".into();
             return;
         }
-        match audio::start(&self.saved.devices, self.shared.clone()) {
+        match audio::start(&self.engine_devices, self.shared.clone()) {
             Ok(e) => {
                 self.status = format!("{} → {} · {}", self.saved.devices.input, self.saved.devices.output, e.info);
                 self.engine = Some(e);
@@ -1318,7 +1327,7 @@ impl App {
         }
         let stalled = self.engine.is_some() && now - self.last_beat > Duration::from_secs(2);
         let waiting_for_device = self.engine.as_ref().is_none_or(|e| !e.missing.is_empty());
-        if waiting_for_device {
+        if waiting_for_device || self.side.missing.is_some() {
             self.refresh_devices();
         }
         // Like a device change, it waits for Smart setup, a recording or a learn to finish.
@@ -1535,7 +1544,6 @@ impl App {
         self.shared.lock().unwrap().mute_sent |= self.saved.easy; // sync() holds it from here on
         match audio::play(monitor.as_deref(), clip) {
             Ok(s) => {
-                self.shared.lock().unwrap().mute_monitor = true;
                 self.playback = Some((s, end));
             }
             Err(e) => self.status = format!("Playback failed: {e}"),
@@ -1545,7 +1553,6 @@ impl App {
     fn stop_playback(&mut self) {
         self.playback = None;
         self.rendering = None;
-        self.shared.lock().unwrap().mute_monitor = false;
     }
 
     /// Plays a brief 1 kHz sine test tone (-18 dBFS, smooth fade) on the monitor or default output.
@@ -1673,10 +1680,10 @@ impl App {
             let desc = format!("{name} is plugged in but wouldn't start: {why}. Close other apps using it, then Restart.");
             all.push(("failed", "A device couldn't start".into(), desc, Some(Fix::Restart)));
         }
-        if let Some(name) = self.engine.as_ref().and_then(|e| e.missing.first())
+        let paused = self.side.missing.as_ref().map(|name| (name, "Hear myself"));
+        if let Some((name, what)) = paused.or(self.engine.as_ref().and_then(|e| e.missing.first()).map(|name| (name, "Echo cancellation")))
             && open("missing")
         {
-            let what = if d.monitor.as_ref() == Some(name) { "Hear myself" } else { "Echo cancellation" };
             let desc = format!("{name} isn't connected, so {what} is paused. It starts again when the device is back.");
             all.push(("missing", format!("{what} is paused"), desc, None));
         }
@@ -1932,9 +1939,10 @@ impl eframe::App for App {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        if self.saved.devices != self.engine_devices && !self.busy() {
+        if self.saved.devices.engine() != self.engine_devices && !self.busy() {
             self.restart();
         }
+        self.hear_tick();
 
         let dark = ctx.theme() == egui::Theme::Dark;
         if self.title_dark != Some(dark) {
