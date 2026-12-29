@@ -50,6 +50,8 @@ pub struct Side {
     /// The glitches Tacet counted so far, and whether it had to start the mic again.
     glitches: u32,
     pub restarted: bool,
+    /// Something came from the mic since the last look.
+    pub heard: bool,
     /// What the last look for a faster way was about, and what it found, or has to say.
     looked: Option<(Job, Vec<String>, Vec<String>)>,
     found: Option<Receiver<Found>>,
@@ -414,8 +416,12 @@ impl App {
             logfile::line(&format!("Hear myself ended: {}", why.as_deref().unwrap_or("it stopped by itself.")));
             if job.fast.is_some() {
                 if self.hear_gone(&job).is_none() {
-                    self.fast_ended(why, never, ready);
-                    self.side.next = Some(now);
+                    // While the PC wakes it gets another start, whatever it says.
+                    let waking = self.side.watch.waking(now);
+                    if !waking {
+                        self.fast_ended(why, never, ready);
+                    }
+                    self.side.next = Some(now + Duration::from_secs(waking as u64));
                 }
                 return; // the next look takes it from here
             }
@@ -470,6 +476,9 @@ impl App {
         }
         if std::mem::take(&mut self.side.restarted) && self.side.watch.blames(now) {
             return self.fast_failed("The sound stopped, and Tacet had to start it again.".into());
+        }
+        if std::mem::take(&mut self.side.heard) {
+            self.side.watch.hears(now);
         }
         if !self.running() {
             return; // nobody counts gaps now
@@ -580,11 +589,16 @@ mod tests {
         let hear = Hear { device: Some("Headphones".into()), ..Default::default() };
         let mut s = Shot::new(Saved { devices, hear, ..Default::default() }, Vec::new(), [720, 520], true);
         logic(&mut s);
+        // Here every start of the engine fails. Only a test that asks for it lets the watchdog see that.
+        s.app.next_check = Instant::now() + Duration::from_secs(3600);
         s
     }
 
     fn logic(s: &mut Shot) {
         s.app.next_update_check = Instant::now() + Duration::from_secs(3600); // never asks GitHub
+        let mut sh = s.app.shared.lock().unwrap();
+        sh.channel_peak[0] = 10f32.powf(sh.meters.in_db / 20.0);
+        drop(sh);
         let ctx = s.ctx.clone();
         eframe::App::logic(&mut s.app, &ctx, &mut eframe::Frame::_new_kittest());
     }
@@ -874,6 +888,58 @@ mod tests {
             // Only when asked.
             s.app.try_fast(driver());
             assert!(fast(&mut s) && went(&s) == Went::Trying);
+        }
+    }
+
+    /// A driver that keeps the mic for itself, so Tacet's own sound can't start again: excused while
+    /// the PC wakes, but not for longer.
+    #[test]
+    fn an_engine_that_stays_down_is_its_fault() {
+        let mut s = tries(driver());
+        let _on = plays(&mut s);
+        s.app.side.watch.sleep();
+        for pass in 0..=5 {
+            s.app.next_check = Instant::now();
+            assert_eq!(fast(&mut s), pass < 5, "pass {pass}: {:?}", went(&s));
+            s.app.side.watch.age(Duration::from_secs(3));
+        }
+    }
+
+    /// A driver that leaves Windows' mic open but silent. A very quiet one isn't that.
+    #[test]
+    fn a_trial_without_a_sound_fails() {
+        for (db, kept) in [(f32::NEG_INFINITY, false), (-110.0, true)] {
+            let mut s = tries(driver());
+            s.app.shared.lock().unwrap().meters.in_db = db;
+            let _on = plays(&mut s);
+            s.app.side.watch.age(LONG);
+            assert_eq!(fast(&mut s), kept, "{db} dB: {:?}", went(&s));
+            assert_eq!(matches!(went(&s), Went::Well { .. }), kept);
+        }
+    }
+
+    /// Its interface comes back bit by bit after a sleep: only what it says later counts.
+    #[test]
+    fn a_driver_may_stop_while_the_pc_wakes() {
+        let stop = || Say::Failed("The driver stopped.".into());
+        let ready = || Say::Ready { goes: USUAL, bluetooth: false };
+        for ends in [|r, s| vec![r, s], |_, s| vec![s], |_, _| vec![Say::Never("It has no outputs.".into())]] {
+            for was in [Went::Trying, Went::Well { blip: false }] {
+                let mut s = tries(driver());
+                s.app.hear_fast().unwrap().went = was.clone();
+                let _on = plays(&mut s);
+                s.app.side.watch.sleep();
+                for n in 0..3 {
+                    says(&mut s, ends(ready(), stop()), true);
+                    assert!(fast(&mut s) && went(&s) == was, "stop {n}: {:?}, {:?}", went(&s), s.app.side.waits);
+                }
+                s.app.side.watch.age(Duration::from_secs(16));
+                for _ in 0..2 {
+                    says(&mut s, ends(ready(), stop()), true);
+                    logic(&mut s);
+                }
+                assert!(!fast(&mut s), "awake");
+            }
         }
     }
 

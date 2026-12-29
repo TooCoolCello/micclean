@@ -39,6 +39,8 @@ struct Way {
     usual: usize,
     /// The one while it started.
     blip: bool,
+    /// Something came from the mic since then.
+    heard: bool,
     /// The ones after that.
     gaps: VecDeque<Instant>,
 }
@@ -53,7 +55,7 @@ fn last_minute(gaps: &mut VecDeque<Instant>, now: Instant) -> usize {
 impl Watch {
     /// The faster way is about to be opened.
     pub fn start(&mut self, now: Instant, trial: bool) {
-        self.way = Some(Way { trial, plays: None, usual: last_minute(&mut self.gaps, now), blip: false, gaps: VecDeque::new() });
+        self.way = Some(Way { trial, plays: None, usual: last_minute(&mut self.gaps, now), blip: false, heard: false, gaps: VecDeque::new() });
     }
 
     /// It plays: from here on the trial counts.
@@ -71,15 +73,20 @@ impl Watch {
         }
         self.wakes = Some(now + WAKES);
         if let Some(w) = &mut self.way {
-            (w.plays, w.blip) = (w.plays.and(self.wakes), false);
+            (w.plays, w.blip, w.heard) = (w.plays.and(self.wakes), false, false);
             w.gaps.clear();
         }
     }
 
     /// The mic had to be started again: whether that's the faster way's fault.
     pub fn blames(&mut self, now: Instant) -> bool {
+        !self.waking(now) && self.on()
+    }
+
+    /// The PC slept, and its devices may still be coming back.
+    pub fn waking(&mut self, now: Instant) -> bool {
         self.slept(now);
-        self.on() && self.wakes.is_none_or(|t| now >= t)
+        self.wakes.is_some_and(|t| now < t)
     }
 
     pub fn stop(&mut self) {
@@ -92,6 +99,13 @@ impl Watch {
 
     pub fn trial(&self) -> bool {
         self.way.as_ref().is_some_and(|w| w.trial)
+    }
+
+    /// The mic isn't silent, if only by its noise.
+    pub fn hears(&mut self, now: Instant) {
+        if let Some(w) = &mut self.way {
+            w.heard |= w.plays.is_some_and(|t| now.duration_since(t) >= START);
+        }
     }
 
     /// Something of the sound was lost.
@@ -122,7 +136,8 @@ impl Watch {
             }
             if w.plays.is_some_and(|t| now.duration_since(t) >= TRIAL) {
                 w.trial = false;
-                return Some(Went::Well { blip: w.blip });
+                // A driver can leave Windows' mic open and silent: no gap, but the others hear nothing.
+                return Some(if w.heard { Went::Well { blip: w.blip } } else { Went::Badly("Nothing came from your mic while Tacet tried it.".into()) });
             }
         } else if gaps >= 3 + w.usual {
             return Some(Went::Badly(format!("The sound had {gaps} gaps within a minute.")));
@@ -163,6 +178,7 @@ mod tests {
             if n == 10 {
                 w.plays(at(t));
             }
+            w.hears(at(t));
             after.iter().filter(|&&g| g >= t && g < t + 0.1).for_each(|_| w.gap(at(t)));
             out.extend(w.look(at(t)).map(|went| (t, went)));
             if matches!(out.last(), Some((_, Went::Badly(_)))) {
@@ -224,6 +240,7 @@ mod tests {
         w.gap(at(104));
         w.gap(at(110));
         for s in 101..145 {
+            w.hears(at(s));
             assert_eq!(w.look(at(s)), None, "{s}");
         }
         assert!(w.blames(at(145)));
@@ -236,6 +253,19 @@ mod tests {
         (205..230).for_each(|s| assert!(w.look(at(s)).is_none(), "{s}"));
         w.gap(at(230));
         assert!(matches!(w.look(at(230)), Some(Went::Badly(_))));
+    }
+
+    #[test]
+    fn a_trial_needs_a_mic_that_isnt_silent() {
+        for (heard, kept) in [(1, false), (2, true), (29, true)] {
+            let zero = Instant::now();
+            let at = |s: u64| zero + Duration::from_secs(s);
+            let mut w = Watch::default();
+            w.start(at(0), true);
+            w.plays(at(0));
+            w.hears(at(heard));
+            assert_eq!(matches!(w.look(at(30)), Some(Went::Well { .. })), kept, "only at {heard} s");
+        }
     }
 
     #[test]
