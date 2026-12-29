@@ -675,11 +675,14 @@ impl App {
         }
         let head = section(ui, "Effects", "3", rail);
         if !rail {
-            inside(ui, Rect::from_center_size(Pos2::new(head.right() - 32.0, head.center().y + 4.0), Vec2::splat(28.0)), |ui| {
+            // In line with the heading and the switches, "+" ends lower than the heading does.
+            ui.add_space(6.0);
+            inside(ui, Rect::from_center_size(Pos2::new(head.right() - 32.0, head.top() + 21.0), vec2(36.0, 32.0)), |ui| {
                 let plus = Btn::new("Add an effect").icon(icon::ADD).subtle().icon_only(true).show(ui);
                 ui::spot(ui, "Add an effect", plus.rect);
                 if plus.clicked() {
                     self.plugin_filter.clear();
+                    self.saved.plugin_list.sort_by_cached_key(|i| (i.name.to_lowercase(), i.format));
                 }
                 // Beside the list, so it doesn't cover it.
                 let mut edge = plus;
@@ -831,10 +834,9 @@ impl App {
         }
         if plugins::SUPPORTED {
             ui::menu_line(ui);
-            if self.saved.plugin_list.is_empty() {
-                let busy = self.search.is_some();
-                let text = if busy { "Looking for plugins" } else { "Look for plugins" };
-                scan = ui::menu_item(ui, !busy, icon::PLUGIN, text, "VST, VST3, CLAP").clicked();
+            let busy = self.search.is_some();
+            if self.saved.plugin_list.is_empty() && !busy {
+                scan = ui::menu_item(ui, true, icon::PLUGIN, "Look for plugins", "VST, VST3, CLAP").clicked();
             } else {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -843,14 +845,14 @@ impl App {
                 });
                 ui.add_space(4.0);
                 let q = self.plugin_filter.trim().to_lowercase();
-                let few = self.saved.plugin_list.len() < 5;
-                // As high while you type, however few are left.
+                let few = self.saved.plugin_list.len() < 5 && !busy;
+                // As high while you type, however few are left, and while more are being found.
                 egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, few]).show(ui, |ui| {
                     let mut none = true;
                     for (i, x) in self.saved.plugin_list.iter().enumerate() {
                         if x.name.to_lowercase().contains(&q) || x.vendor.to_lowercase().contains(&q) {
                             none = false;
-                            let resp = ui.push_id(i, |ui| ui::menu_item(ui, !full, icon::PLUGIN, &x.name, x.format.name())).inner;
+                            let resp = ui.push_id((x.format.name(), &x.path, &x.uid), |ui| ui::menu_item(ui, !full, icon::PLUGIN, &x.name, x.format.name())).inner;
                             if resp.clicked() {
                                 plugin = Some(i);
                             }
@@ -863,7 +865,7 @@ impl App {
                         }
                     }
                     if none {
-                        egui::Frame::new().inner_margin(12).show(ui, |ui| ui::caption(ui, "No plugin has that name."));
+                        egui::Frame::new().inner_margin(12).show(ui, |ui| ui::caption(ui, if busy { "Looking for plugins" } else { "No plugin has that name." }));
                     }
                 });
             }
@@ -1074,7 +1076,7 @@ impl App {
             let s = s.lock().unwrap();
             let done = if s.progress.1 == 0 { 0.0 } else { (s.progress.0 as f32 / s.progress.1 as f32).clamp(0.0, 1.0) };
             let title = if self.first_scan { "First start: looking for your plugins" } else { "Looking for plugins" };
-            let found = format!("{} found{}{}", s.found_count, if s.current_dir.is_empty() { "" } else { " · " }, s.current_dir);
+            let found = format!("{} found{}{}", s.list.len(), if s.current_dir.is_empty() { "" } else { " · " }, s.current_dir);
             ui::info_bar(ui, ui::Severity::Info, title, &found, false, |ui| {
                 ui.add_space(8.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(160.0, 4.0), Sense::hover());
@@ -1655,6 +1657,108 @@ mod tests {
             let (last, tools) = (icon(Page::Output).expect("the output is out of view"), icon(Page::Tools).unwrap());
             assert!(last.bottom() < tools.top() - 8.0, "{size:?}: {last} over {tools}");
         }
+    }
+
+    /// The "+" lies clear of the rows over and under it, in line with its heading and the switches.
+    #[test]
+    fn the_plus_has_room() {
+        for size in [[1320, 820], [1008, 700], [720, 520]] {
+            let mut s = shot(crate::shot::full_rack(), true, size);
+            let first = s.app.saved.params.rack.iter().flatten().next().unwrap().id;
+            s.app.goto(Page::Fx(first));
+            if size[0] == 720 {
+                s.act("click 24,24; wait 0.4"); // the list opens over the page
+            }
+            let text = |text: &str| s.texts().filter(|t| t.0 == text && t.1.right() < LIST_W).last().unwrap_or_else(|| panic!("no {text} at {size:?}")).1;
+            // The button or row a text is on.
+            let of = |name: &str| {
+                let at = text(name).center();
+                let layer = s.ctx.layer_id_at(at).unwrap();
+                s.ctx.viewport(|v| {
+                    let on = v.prev_pass.widgets.get_layer(layer).filter(|w| w.sense.senses_click() && w.rect.contains(at));
+                    on.map(|w| w.rect).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap()
+                })
+            };
+            let (plus, over, under) = (of(icon::ADD), of(&s.app.page_name(Page::Level)), of(&s.app.page_name(Page::Fx(first))));
+            assert!(over.bottom() + 1.0 <= plus.top() && plus.bottom() + 1.0 <= under.top(), "{size:?}: {plus} between {over} and {under}");
+            let head = text("Effects");
+            assert!(head.right() < plus.left() && (head.center().y - plus.center().y).abs() <= 1.0, "{size:?}: {plus} beside {head}");
+        }
+    }
+
+    /// The list of plugins grows while a search runs, and nothing in it moves under the pointer.
+    /// Opened before anything is found, it has its full height from the start.
+    #[test]
+    fn a_search_moves_nothing_under_the_pointer() {
+        if !plugins::SUPPORTED {
+            return;
+        }
+        let info = |name: &str| plugins::Info { format: plugins::Format::Vst3, path: name.into(), uid: String::new(), name: name.into(), vendor: String::new() };
+        for size in [[1320, 820], [720, 520]] {
+            let mut s = shot(Params::default(), false, size);
+            let search = std::sync::Arc::new(std::sync::Mutex::new(plugins::Search::default()));
+            s.app.search = Some(search.clone());
+            let find = |s: &mut crate::shot::Shot, names: &[&str]| {
+                let mut found = search.lock().unwrap();
+                found.list.extend(names.iter().map(|n| info(n)));
+                found.list.reverse(); // in any order
+                found.news = true;
+                drop(found);
+                s.app.plugin_tick();
+                s.run(0.2, vec![]);
+            };
+            let plus = |s: &mut crate::shot::Shot| {
+                if size[0] == 720 {
+                    s.act("click 24,24; wait 0.4"); // the list opens over the page
+                }
+                let at = s.texts().filter(|t| t.0 == icon::ADD && t.1.right() < LIST_W).last().unwrap().1.center();
+                s.act(&format!("click {},{}; wait 0.4", at.x, at.y));
+            };
+            plus(&mut s);
+            let ours = s.find(FxKind::Eq.title()).unwrap();
+            find(&mut s, &["Nova", "OTT", "Pro-Q", "RC-20", "Saturn"]);
+            assert_eq!(s.find(FxKind::Eq.title()), Some(ours), "{size:?}: the list of effects moved");
+            let seen = ["Nova", "OTT", "Pro-Q", "RC-20", "Saturn"].iter().filter(|n| s.find(n).is_some()).count();
+            assert!(seen >= 4, "{size:?}: {seen} rows of plugins in view");
+            let row = s.find("Pro-Q").unwrap().center();
+            s.act(&format!("move {},{}", row.x, row.y));
+            find(&mut s, &["AutoTune", "Decapitator"]);
+            s.act(&format!("click {},{}", row.x, row.y));
+            assert_eq!(s.app.saved.plugins.iter().map(|e| e.info.name.as_str()).collect::<Vec<_>>(), ["Pro-Q"], "{size:?}");
+            // Opened again, the list is in order.
+            plus(&mut s);
+            let names: Vec<_> = s.app.saved.plugin_list.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, ["AutoTune", "Decapitator", "Nova", "OTT", "Pro-Q", "RC-20", "Saturn"], "{size:?}");
+        }
+    }
+
+    /// A folder added while a search runs is looked through after it, and what a search still opens
+    /// once it's done comes into the list too.
+    #[test]
+    fn a_search_comes_after_a_search() {
+        use std::sync::{Arc, Mutex};
+        let mut s = shot(Params::default(), false, [1320, 820]);
+        // No folders, so nothing is opened here.
+        s.app.saved.hidden_plugin_dirs = plugins::default_dirs().into_iter().map(|d| d.0).collect();
+        let first = Arc::new(Mutex::new(plugins::Search::default()));
+        s.app.search = Some(first.clone());
+        s.app.start_search();
+        s.app.plugin_tick();
+        assert!(Arc::ptr_eq(s.app.search.as_ref().unwrap(), &first));
+        first.lock().unwrap().done = true;
+        s.app.plugin_tick();
+        let second = s.app.search.clone().expect("the second search didn't start");
+        assert!(!Arc::ptr_eq(&second, &first));
+        while !second.lock().unwrap().done {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.app.plugin_tick();
+        assert!(s.app.search.is_none() && s.app.search_done.unwrap().1 == 0);
+        let one = plugins::Info { format: plugins::Format::Vst3, path: "Shell".into(), uid: String::new(), name: "New".into(), vendor: String::new() };
+        second.lock().unwrap().list.push(one);
+        second.lock().unwrap().news = true;
+        s.app.plugin_tick();
+        assert!(s.app.search.is_none() && s.app.saved.plugin_list.len() == 1 && s.app.search_done.unwrap().1 == 1);
     }
 
     /// The picked row comes into view above where the list fades out, or the list is at its end.
