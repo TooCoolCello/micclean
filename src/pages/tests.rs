@@ -205,6 +205,29 @@ fn smart_setup_asks_once_it_worked() {
     assert!(s.app.calib.is_none() && s.find(asks).is_none(), "asks after Cancel");
 }
 
+/// A failed run after a good one says so, and doesn't offer the good one's Undo as its own.
+#[test]
+fn smart_setup_that_fails_says_only_that() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.state("tuned");
+    read_for(&mut s, 30.1, 10, 0);
+    finish(&mut s);
+    assert!(s.app.smart_report.len() == 1 && s.app.smart_undo.is_none());
+    assert!(s.find("What Smart setup did").is_none() && s.find("Undo").is_none());
+}
+
+/// Asked again later, the question doesn't pass off what you changed since as Smart setup's.
+#[test]
+fn the_question_can_come_later() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.state("tuned");
+    s.app.saved.params.input_gain_db += 3.0;
+    s.run(0.2, vec![]);
+    click(&mut s, "Save...");
+    assert!(s.find("Save this setup?").is_some());
+    assert!(s.find("1 step is different from before Smart setup.").is_some());
+}
+
 /// "My default" is one preset, first in the list. A new one gets a free name, and says so when it
 /// takes another's place.
 #[test]
@@ -244,6 +267,7 @@ fn smart_setup_can_be_saved() {
 fn the_text_to_read_fits() {
     for (size, easy, height) in [([1320, 820], false, 5.0 * 26.0), ([720, 520], false, 5.0 * 26.0), ([440, 620], true, 7.0 * 22.0), ([440, 480], true, 6.0 * 20.0)] {
         let mut s = shot(Page::Overview, size);
+        s.app.saved.devices.input = "Microphone (Some Maker USB Studio Microphone Model 1234 Pro)".into();
         s.app.saved.easy = easy;
         s.app.start_smart();
         s.run(0.4, vec![]);
