@@ -692,9 +692,11 @@ struct Calib {
     frame: u64,
     quiet: Vec<smart::Quiet>,
     talk: Vec<smart::Take>,
+    /// The room part went on with a voice in it: what was no louder than that since.
+    faint: Option<Vec<smart::Take>>,
     /// You reading, with long pauses closed up, to try the chosen settings on.
     audio: Vec<f32>,
-    /// The word you're at, since when, and when the last one was read.
+    /// The word you're at, since when, and when all was read, or you were last heard after that.
     word: usize,
     moved: Instant,
     read: Option<Instant>,
@@ -723,6 +725,7 @@ impl Calib {
             frame: 0,
             quiet: Vec::new(),
             talk: Vec::new(),
+            faint: None,
             audio: Vec::new(),
             word: 0,
             moved: now,
@@ -790,6 +793,7 @@ impl Calib {
     fn start_reading(&mut self, anyway: bool) {
         self.quiet = self.room.drain(..).filter(|r| r.2 || anyway).map(|r| r.0).collect();
         self.reading = true;
+        self.faint = anyway.then(Vec::new);
         (self.hush, self.vain) = (0, 0);
         let now = Instant::now();
         (self.start, self.moved, self.voice) = (now, now, now);
@@ -802,19 +806,21 @@ impl Calib {
         if moved {
             (self.word, self.moved) = (word, Instant::now());
         }
-        if read && self.read.is_none() {
+        // Talking, not the pauses between words.
+        let sure = m.vad >= 0.5;
+        let clear = sure && m.gate_level_db >= smart::room(&self.quiet) + smart::OVER_ROOM;
+        if read && (self.read.is_none() || clear && self.enough()) {
             self.read = Some(Instant::now());
         }
-        // Talking, not the pauses between words.
-        let clear = m.vad >= 0.5 && m.gate_level_db >= smart::room(&self.quiet) + smart::OVER_ROOM;
         // Every 30 ms, however often the window draws. A restart of the audio counts from 0 again.
         if m.frames >= self.frame + 3 || m.frames < self.frame {
             self.frame = m.frames;
-            if clear && self.talk.len() < MOST {
+            let to = if clear { Some(&mut self.talk) } else { self.faint.as_mut().filter(|_| sure) };
+            if let Some(to) = to && to.len() < MOST {
                 // What the first effect of a kind measures (-120: there's none).
                 let fx = |k| p.rack.iter().position(|s| s.is_some_and(|s| s.fx.kind() == k)).map_or(-120.0, |i| m.fx[i].level_db);
                 let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, fx(FxKind::Deess), fx(FxKind::Comp));
-                self.talk.push(smart::Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
+                to.push(smart::Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
             }
         }
         if voice && !clear {
@@ -822,8 +828,15 @@ impl Calib {
         }
         if voice || clear || moved {
             (self.voice, self.hush) = (Instant::now(), 0);
+            self.drop_late();
         } else {
             self.hush += sound.len();
+        }
+        if self.faint.is_some() {
+            if self.hush >= SEC / 2 && sound.iter().any(|&x| x != 0.0) {
+                self.room.push((smart::Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db }, sound.len(), true));
+            }
+            self.it_was_you();
         }
         if self.audio.len() < 30 * SEC {
             self.audio.extend(sound);
@@ -831,6 +844,19 @@ impl Calib {
             let over = self.hush.saturating_sub(SEC).min(sound.len());
             let end = self.audio.len() - if over > 0 { SEC } else { 0 };
             self.audio.drain(end - over..end);
+        }
+    }
+
+    /// After "Go on anyway": you've read, but hardly any of it was louder than the room. Then the voice in
+    /// the room part was likely yours, and the room is what's heard while you say nothing.
+    fn it_was_you(&mut self) {
+        let few = self.talk.len() < if self.words().1 { ENOUGH } else { LEAST };
+        let quiet = self.room.iter().filter(|r| r.2);
+        if few && self.word > 0 && self.stands() && quiet.clone().count() >= 30 && let Some(faint) = self.faint.take() {
+            (self.quiet, self.vain) = (quiet.map(|r| r.0).collect(), 0);
+            self.talk.extend(faint);
+            let over = smart::room(&self.quiet) + smart::OVER_ROOM;
+            self.talk.retain(|t| t.level >= over);
         }
     }
 
@@ -869,9 +895,12 @@ impl Calib {
         self.talk.len() >= ENOUGH
     }
 
-    /// Half a second after the last word with enough of your voice, or when you say so.
+    /// Half a second after the last word with enough of your voice, or when you say so. Someone who
+    /// goes on talking gets five seconds more, and so does one who read it too fast.
     fn over(&self) -> bool {
-        self.done || self.enough() && self.read.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+        let Some(read) = self.read else { return self.done };
+        let late = self.talk.len() >= LEAST && self.moved.elapsed() >= Duration::from_secs(5);
+        self.done || late || self.enough() && read.elapsed() >= Duration::from_millis(500)
     }
 }
 
@@ -887,6 +916,7 @@ const LEFT_ALONE: Duration = Duration::from_secs(180);
 /// in a row of a recorded voice chose the same as all of it to 0.5 dB (de-esser 2 dB), any 60, the
 /// least it takes, only to 3 dB (6 dB).
 const ENOUGH: usize = 200;
+const LEAST: usize = 60;
 /// More than five minutes of talking change nothing any more.
 const MOST: usize = 10_000;
 /// Read aloud during Smart setup: plenty of S sounds for the de-esser, and a range of pitch.

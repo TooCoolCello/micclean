@@ -83,8 +83,9 @@ impl Talk {
             let voice = self.rnn.voice(hop);
             self.ear.feed(hop, |sounds| {
                 self.talk += (sounds[KINDS].exp() * voice - self.talk) * 0.17;
-                // A clear voice gets to 1.28. It counts from half of that on, and until it has gone
-                // almost, or it would come and go with every word.
+                // A clear voice gets to 1.28. It counts from half of that on (from two thirds on a
+                // whisper went unheard), and until it has gone almost, or it would come and go with
+                // every word.
                 self.now = self.talk > if self.now { 0.13 } else { 0.64 };
             });
         }
