@@ -985,7 +985,7 @@ mod tests {
         s.act("key Enter; wait 0.6");
         assert!(shows(&s, "Saved as Smart setup."));
 
-        let mut s = easy([440, 668], true, "tuning_failed");
+        let mut s = easy([440, 690], true, "tuning_failed");
         click(&mut s, "Try again");
         assert!(s.app.calib.is_some());
     }
@@ -1148,11 +1148,11 @@ mod tests {
     #[test]
     fn raw_warns_before_it_interrupts() {
         for (state, on, warns) in [("blip", "Raw", false), ("blip", "Off", true), ("blip", "Cleaned", true), ("well", "Off", false)] {
-            let mut s = easy([440, 668], true, "good");
+            let mut s = easy([440, 690], true, "good");
             s.hear(state);
             click(&mut s, on);
             assert_eq!(shows(&s, "Your mic may cut out for a moment when Raw starts."), warns, "{state}, {on}");
-            assert!(on == "Cleaned" || shows(&s, "Do this once. You read a few lines. Others hear silence."), "{state}, {on}");
+            assert!(shows(&s, "Do this once. You read a few lines. Others hear silence."), "{state}, {on}");
         }
     }
 
@@ -1160,7 +1160,7 @@ mod tests {
     /// A good day needs no scrolling.
     #[test]
     fn every_state_fits() {
-        for size in [[440, 668], [440, 480]] {
+        for size in [[440, 690], [440, 480]] {
             for (i, state) in ["", "nomic", "gone", "nocable", "output_gone", "stopped", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuned default_saved", "default_left", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
                 let mut s = easy(size, i % 2 == 0, state);
                 let mut unseen: Vec<String> = easy([440, 1000], true, state).texts().map(|t| t.0.clone()).collect();

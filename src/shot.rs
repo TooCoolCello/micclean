@@ -10,7 +10,7 @@
 //!          own little window, or update for the window that offers one; easy for Easy view, and
 //!          first1, first2 or first3 for its first steps
 //! MC_STATE what [Shot::state] does once the recording has played, ' ' between several: "muted tuned"
-//! MC_SIZE  1320x820 (Easy view 440x668), in points; MC_SCALE=1.5 paints that many pixels per point
+//! MC_SIZE  1320x820 (Easy view 440x690), in points; MC_SCALE=1.5 paints that many pixels per point
 //! MC_LIGHT=1 for the light theme; MC_ACCENT=blue, graphite or windows; MC_HEAR=clean or raw turns Hear myself on,
 //!          or one of the other states of [Shot::hear]; MC_NOTE is what it has to say
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
@@ -454,7 +454,7 @@ fn screenshot() {
     let mut page = var("MC_PAGE").unwrap_or("overview".into());
     let first = page.starts_with("first").then(|| std::mem::replace(&mut page, "easy".into()));
     let easy = page == "easy";
-    let size = var("MC_SIZE").unwrap_or(if easy { "440x668" } else { "1320x820" }.into());
+    let size = var("MC_SIZE").unwrap_or(if easy { "440x690" } else { "1320x820" }.into());
     let (w, h) = size.split_once('x').expect("MC_SIZE=1320x820");
     let clip = dsp::tests::read_wav(&var("MC_WAV").unwrap_or("tests/fixtures/pink.wav".into()));
     let devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Default::default() };
