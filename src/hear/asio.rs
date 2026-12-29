@@ -441,7 +441,7 @@ impl Stream {
         &self.going.has
     }
 
-    /// False once the driver stopped or asked to be opened anew; everything is closed by then.
+    /// False once the driver stopped or asked to be opened anew. Dropping this waits for it to close.
     pub fn running(&self) -> bool {
         self.shared.running.load(Acquire)
     }
@@ -654,8 +654,9 @@ fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &S
         }
         pump(Duration::from_millis(50));
     }
-    drop(open);
+    // First, because a driver can hang while it closes.
     shared.running.store(false, Release);
+    drop(open);
     Ok(())
 }
 
@@ -1711,7 +1712,7 @@ mod tests {
             fake.delay.store(300, Relaxed);
             ask(c);
             soon("still running", || !stream.running());
-            assert_eq!(fake.log(), WHOLE);
+            soon("never closed", || fake.log() == WHOLE);
             kept.push(stream); // and the next one opens all the same
         }
     }
@@ -1744,7 +1745,7 @@ mod tests {
         let stream = fake.listen(&at(1.0), |_| {}).unwrap();
         assert!(stream.running());
         soon("still running", || !stream.running());
-        assert_eq!(fake.log(), WHOLE);
+        soon("never closed", || fake.log() == WHOLE);
     }
 
     #[test]
@@ -1790,6 +1791,19 @@ mod tests {
         assert!(since.elapsed() < Duration::from_secs(3), "waited {:?}", since.elapsed());
         free.join().unwrap();
         soon("never closed", || Arc::strong_count(&fake) == 1);
+        assert_eq!(fake.log(), WHOLE);
+    }
+
+    /// Nor does one that hangs after it asked for a new start: it's over all the same.
+    #[test]
+    fn a_driver_that_hangs_by_itself_is_noticed() {
+        let _turn = turn();
+        let fake = Fake::new(|f| f.hangs = true.into());
+        let stream = fake.listen(&at(1.0), |_| {}).unwrap();
+        (fake.callbacks().message)(3, 0, null_mut(), null_mut());
+        soon("still running", || !stream.running());
+        fake.hangs.store(false, Relaxed);
+        drop(stream);
         assert_eq!(fake.log(), WHOLE);
     }
 
