@@ -156,6 +156,9 @@ impl Watch {
             }
         } else if gaps >= 3 + w.usual {
             return Some(Went::Badly(format!("The sound had {gaps} gaps within a minute.")));
+        } else if w.reopened && !w.heard && w.plays.is_some_and(|t| now.duration_since(t) >= TRIAL) {
+            // It did well before, but this time the mic it took came back silent.
+            return Some(Went::Badly("Nothing came from your mic after it started.".into()));
         }
         None
     }
@@ -305,9 +308,10 @@ mod tests {
                 assert!(w.blames(at(open + 1.0)));
             }
         }
-        // Its half minute starts over, and only what comes from the mic after that counts.
-        for heard in [false, true] {
-            let mut w = playing(true);
+        // Its half minute starts over, and only what comes from the mic after that counts: also for
+        // one that did well before.
+        for (trial, heard) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut w = playing(trial);
             w.gap(at(0.4));
             assert!(w.excuses(at(1.0), at(2.0)), "a gap before it is part of it");
             for s in 3..32 {
@@ -317,8 +321,12 @@ mod tests {
                 assert_eq!(w.look(at(s as f64)), None, "{s}");
             }
             let went = w.look(at(32.0));
-            assert!(if heard { went == Some(Went::Well { blip: true }) } else { matches!(went, Some(Went::Badly(_))) }, "{went:?}");
+            let well = trial.then_some(Went::Well { blip: true });
+            assert!(if heard { went == well } else { matches!(went, Some(Went::Badly(_))) }, "trial {trial}, heard {heard}: {went:?}");
         }
+        // One that's trusted and didn't break has nothing to prove.
+        let mut w = playing(false);
+        (1..60).for_each(|s| assert_eq!(w.look(at(s as f64)), None));
         // A gap after it is one more.
         let mut w = playing(true);
         assert!(w.excuses(at(1.0), at(2.0)));

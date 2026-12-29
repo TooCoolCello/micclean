@@ -703,6 +703,10 @@ struct Calib {
     voice: Instant,
     /// You said that was all of it.
     done: bool,
+    /// The mic gives nothing at all while you're quiet, and you said to go on: no reason to worry.
+    gates: bool,
+    /// Since when the window is minimized.
+    unseen: Option<Instant>,
 }
 
 impl Calib {
@@ -730,6 +734,8 @@ impl Calib {
             read: None,
             voice: now,
             done: false,
+            gates: false,
+            unseen: None,
         }
     }
 
@@ -763,7 +769,10 @@ impl Calib {
         if voice || waits && self.vain > 0 {
             self.vain += samples;
         }
-        self.room.push((smart::Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db }, samples, alive && !waits));
+        // Just restarted, the audio's meters say 0 dB until its first bit of sound is through.
+        if m.frames > 0 {
+            self.room.push((smart::Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db }, samples, alive && !waits));
+        }
         if voice {
             self.drop_late();
         }
@@ -790,7 +799,7 @@ impl Calib {
     /// `anyway`: with all the room part heard, voices too.
     fn start_reading(&mut self, anyway: bool) {
         self.quiet = self.room.drain(..).filter(|r| r.2 || anyway).map(|r| r.0).collect();
-        self.reading = true;
+        (self.reading, self.gates) = (true, self.deaf());
         (self.hush, self.vain) = (0, 0);
         let now = Instant::now();
         (self.start, self.moved, self.voice) = (now, now, now);
@@ -888,6 +897,7 @@ const LEFT_ALONE: Duration = Duration::from_secs(180);
 /// in a row of a recorded voice chose the same as all of it to 0.5 dB (de-esser 2 dB), any 60, the
 /// least it takes, only to 3 dB (6 dB).
 const ENOUGH: usize = 200;
+const LEAST: usize = 60;
 /// More than five minutes of talking change nothing any more.
 const MOST: usize = 10_000;
 /// Read aloud during Smart setup: plenty of S sounds for the de-esser, and a range of pitch.
@@ -1901,10 +1911,14 @@ impl App {
     fn smart_step(&mut self) {
         let Some(c) = &mut self.calib else { return };
         c.step(&self.meters, &self.saved.params);
-        let left = c.voice.elapsed() >= LEFT_ALONE || c.moved.elapsed() >= LEFT_ALONE * 5;
+        // Nobody sees it any more, and the others can't hear you talk to them. A window that is only
+        // minimized for a moment is fine.
+        let gone = self.hidden || c.unseen.is_some_and(|at| at.elapsed() >= Duration::from_secs(20));
+        let left = gone || c.voice.elapsed() >= LEFT_ALONE || c.moved.elapsed() >= LEFT_ALONE * 5;
         if left || c.over() {
             let c = self.calib.take().expect("checked above");
             let chosen = match c.reading {
+                _ if gone => Err("Smart setup stopped: its window was closed or minimized. Nothing changed.".into()),
                 _ if !left => smart::analyse(&self.saved.params, &c.quiet, &c.talk),
                 _ if c.deaf() => Err("Smart setup stopped: nothing came from your mic. Nothing changed.".into()),
                 true => Err("Smart setup stopped: nobody was reading. Nothing changed.".into()),
@@ -2045,6 +2059,9 @@ impl eframe::App for App {
             self.pitch_hist = graphs::History::new((f32::NAN, false), 33);
         } else {
             self.pitch_hist.push((self.meters.pitch_hz.unwrap_or(f32::NAN), self.meters.gate_open), now);
+        }
+        if let Some(c) = &mut self.calib {
+            c.unseen = if minimized { c.unseen.or(Some(now)) } else { None };
         }
         self.smart_step();
         self.watch(fall);
@@ -2226,6 +2243,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        ui::after_dialogs(&ctx);
         if !self.sized {
             self.size_window(&ctx, false);
         }

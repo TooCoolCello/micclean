@@ -477,9 +477,11 @@ impl App {
             self.side.watch.waking(now);
             return;
         }
-        let mut fault = std::mem::take(&mut self.side.down);
+        // A mic that was pulled out is nobody's fault, also not as the faster way starts.
+        let there = self.inputs.contains(&self.saved.devices.input);
+        let mut fault = std::mem::take(&mut self.side.down) && there;
         if let Some(at) = self.side.broke.take() {
-            if self.side.watch.excuses(at, now) {
+            if there && self.side.watch.excuses(at, now) {
                 logfile::line("The faster way for Hear myself interrupted the mic as it started");
                 // One that passed its trial without that may do it at the next start of the PC: the
                 // driver is back at its usual buffer then.
@@ -487,8 +489,7 @@ impl App {
                     *blip = true;
                 }
             } else {
-                // Pulled out, that's nobody's fault.
-                fault |= self.inputs.contains(&self.saved.devices.input);
+                fault = there;
             }
         } else if lost {
             self.side.watch.gap(now);
@@ -983,11 +984,36 @@ mod tests {
             }
         }
         // Open again, but silent.
-        let (mut s, _on) = started(false);
-        s.app.shared.lock().unwrap().meters.in_db = f32::NEG_INFINITY;
-        logic(&mut s);
-        s.app.side.watch.age(LONG);
-        assert!(!fast(&mut s) && matches!(went(&s), Went::Badly(w) if w.starts_with("Nothing came")));
+        for trusted in [false, true] {
+            let (mut s, _on) = started(trusted);
+            s.app.shared.lock().unwrap().meters.in_db = f32::NEG_INFINITY;
+            logic(&mut s);
+            s.app.side.watch.age(LONG);
+            assert!(!fast(&mut s), "trusted {trusted}");
+            if trusted {
+                assert_eq!(went(&s), Went::Well { blip: true });
+                windows_with(&mut s, "Nothing came from your mic after it started. So it goes through Windows until Tacet starts again.");
+            } else {
+                assert!(matches!(went(&s), Went::Badly(w) if w.starts_with("Nothing came")));
+            }
+        }
+    }
+
+    /// The mic is pulled out just as it starts, and stays out: nothing is held against the driver.
+    #[test]
+    fn a_mic_pulled_out_isnt_its_fault() {
+        for was in [Went::Trying, Went::Well { blip: false }] {
+            let mut s = tries(driver());
+            s.app.hear_fast().unwrap().went = was.clone();
+            let _on = plays(&mut s);
+            s.app.side.watch.age(Duration::from_secs(1));
+            s.app.inputs.clear();
+            breaks(&mut s);
+            for _ in 0..2 {
+                s.app.next_check = Instant::now(); // no mic to open
+                assert!(fast(&mut s) && went(&s) == was && s.app.side.waits.is_none(), "{was:?}: {:?}", went(&s));
+            }
+        }
     }
 
     /// A driver that keeps the mic for itself, so Tacet's own sound can't start again: excused while

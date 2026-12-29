@@ -209,6 +209,7 @@ impl App {
                             });
                         });
                         let way = Way::Driver { id: id.clone(), name: name.clone(), picks: Some(hand.picks), size: hand.size };
+                        ui::caption(ui, "Your mic may cut out for a moment when it starts.");
                         ui::row(ui, "Turn your speakers down first. A wrong output can be a loudspeaker.", |ui| {
                             if ui::accent_button(ui, good && uses.as_ref() != Some(&way), "Use this").clicked() {
                                 hand.pick = Some(pick.clone());

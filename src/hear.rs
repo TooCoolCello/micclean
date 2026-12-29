@@ -436,6 +436,12 @@ impl App {
         lines
     }
 
+    /// Whether turning raw on takes the others your mic for a moment.
+    pub fn raw_blips(&self) -> bool {
+        let on = Devices { monitor: self.hear_on().cloned(), ..self.saved.devices.clone() };
+        !(self.hears() && self.saved.hear.raw) && self.saved.hear.fast.as_ref().is_some_and(|f| f.went == Went::Well { blip: true } && f.is_for(&on))
+    }
+
     /// All of it, for a flyout. That grows upwards: what comes and goes is above the switch, or
     /// turning it on would move it away from under the pointer.
     pub fn hear_panel(&mut self, ui: &mut egui::Ui) {
