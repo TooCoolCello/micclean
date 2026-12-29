@@ -46,8 +46,8 @@ pub struct Cx<'a> {
     pub trace: &'a Trace,
     /// The sound around the open rack effect.
     pub scope: &'a Scope,
-    /// "Hear myself" is on, so there's something to listen on.
-    pub can_hear: bool,
+    /// What to do first to hear what the effects do: App::hear_first.
+    pub hear_first: Option<&'static str>,
     /// What's being listened to, and what a held button asks for this frame.
     pub heard: Listen,
     pub listen: &'a mut Listen,
@@ -66,8 +66,8 @@ impl Cx<'_> {
     /// The same with a button that looks like this one.
     pub fn hold_as(&mut self, ui: &mut egui::Ui, btn: ui::Btn, about: &str, what: Listen) {
         let btn = btn.icon(ui::icon::HEADPHONE).on(self.heard == what);
-        let btn = if self.can_hear { btn } else { btn.enabled(false) };
-        let tip = if self.can_hear { format!("{about}. Others hear silence meanwhile.") } else { "Turn on Hear myself to listen".into() };
+        let btn = if self.hear_first.is_none() { btn } else { btn.enabled(false) };
+        let tip = self.hear_first.map_or_else(|| format!("{about}. Others hear silence meanwhile."), |how| format!("{how} to listen"));
         if ui::hold_button(ui, btn, &tip) {
             *self.listen = what;
         }

@@ -55,7 +55,7 @@ pub struct Fit {
     pub rail: bool,
     /// Under 1008 wide: the live bar keeps the state, the meters, Mute and "...".
     pub small: bool,
-    /// Under 1320 wide: the live bar's other buttons are icons.
+    /// Under 1320 wide: a narrower picker and search box at the top.
     pub mid: bool,
     /// Under 640 high: lower headers, no captions, tighter gaps.
     pub low: bool,
@@ -875,44 +875,54 @@ impl App {
         let bar = ui.max_rect();
         ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.divider));
         let disc = Pos2::new(bar.left() + if fit.small { 24.0 } else { 32.0 }, bar.center().y);
-        let block = if fit.small { 224.0 } else if fit.mid { 248.0 } else { 308.0 };
+        // A wider window gives its room to the buttons first, then to these two.
+        let block = if fit.small { 224.0 } else { (bar.width() - 1072.0).clamp(248.0, 308.0) };
         self.live_state(ui, m, disc, block - 32.0);
-        let meter_w = if fit.small { 120.0 } else if fit.mid { 100.0 } else { 160.0 };
+        let meter_w = if fit.small { 120.0 } else { (bar.width() - 1280.0).clamp(100.0, 160.0) };
         let x = if fit.small { bar.left() + 260.0 } else { bar.left() + 44.0 + block };
         self.in_and_out(ui, Pos2::new(x, bar.center().y), meter_w);
 
         self.bypass_hold = false;
         let room = Rect::from_min_max(Pos2::new(x + 32.0 + meter_w + 60.0, bar.top()), bar.max - vec2(if fit.small { 16.0 } else { 24.0 }, 0.0));
-        // The buttons say what they are when there is room for it.
-        let fit = Fit { mid: room.width() < 680.0, ..fit };
         ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if fit.small {
                 let more = Btn::new("More").icon(icon::MORE).icon_only(true).min_width(40.0).show(ui);
-                ui::flyout(&more, 280.0, |ui| {
-                    egui::Frame::new().inner_margin(12).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        self.hear_button(ui, fit);
-                        self.bypass_button(ui, fit);
-                        self.loudness().show(ui);
+                ui::flyout(&more, 300.0, |ui| {
+                    ui.set_max_height(bar.top() - 8.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Frame::new().inner_margin(12).show(ui, |ui| self.hear_panel(ui));
+                        ui::menu_line(ui);
+                        egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui::heading(ui, "What others hear");
+                            let wide = ui.available_width();
+                            self.bypass_button(ui, |btn| btn.min_width(wide).left());
+                            self.loudness().show(ui);
+                        });
                     });
                 });
+                self.mute_button(ui);
             } else {
-                let text = self.loudness().text();
-                ui::reading(ui, 60.0, text);
-                ui.allocate_ui_with_layout(vec2(110.0, 32.0), Layout::left_to_right(Align::Center), |ui| self.loudness().bare(ui));
-                ui.add_space(4.0);
-                ui.label("Loudness");
-                ui.add_space(16.0);
-                self.bypass_button(ui, fit);
-                self.hear_button(ui, fit);
-            }
-            let (text, glyph) = if self.saved.muted { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
-            let btn = Btn::new(text).icon(glyph).min_width(104.0).left();
-            if if self.saved.muted { btn.accent() } else { btn }.show(ui).clicked() {
-                self.saved.muted = !self.saved.muted;
+                // Right of the line is what the others get, left of it what you hear. The buttons
+                // say more when there is room for it.
+                self.loudness().width(208.0).show(ui);
+                ui.add_space(8.0);
+                self.bypass_button(ui, |btn| btn.icon_only(room.width() < 780.0));
+                self.mute_button(ui);
+                let (line, _) = ui.allocate_exact_size(vec2(9.0, 24.0), Sense::hover());
+                ui.painter().vline(line.center().x, line.y_range(), Stroke::new(1.0, p.divider));
+                self.hear_button(ui, room.width() >= 575.0, room.width() >= 675.0);
             }
         });
+    }
+
+    fn mute_button(&mut self, ui: &mut Ui) {
+        let (text, glyph) = if self.saved.muted { ("Unmute", icon::MIC) } else { ("Mute", icon::MIC_OFF) };
+        let btn = Btn::new(text).icon(glyph).min_width(104.0).left();
+        if if self.saved.muted { btn.accent() } else { btn }.show(ui).clicked() {
+            self.saved.muted = !self.saved.muted;
+        }
     }
 
     /// Whether you're live, in the bar and the tray flyout: the round mark, a word and a line.
@@ -938,22 +948,32 @@ impl App {
         }
     }
 
-    fn hear_button(&mut self, ui: &mut Ui, fit: Fit) {
-        let on = self.saved.devices.monitor.is_some();
-        let tip = if on { "Stop playing your cleaned voice to you" } else { "Play your cleaned voice to you" };
-        let resp = live_button("Hear myself", icon::HEADPHONE, fit).on(on).tip(tip).show(ui);
-        ui::spot(ui, "Hear myself", resp.rect);
-        if resp.clicked() {
-            self.saved.devices.monitor = if on { None } else { listen_device(&self.outputs) };
+    /// Turns it on and off, says how it goes, and has an arrow to the rest of it. Laid out from the
+    /// right, as the bar is.
+    fn hear_button(&mut self, ui: &mut Ui, name: bool, state: bool) {
+        let (on, how) = (self.hears(), self.hear_state());
+        let tip = if on { format!("{how}. Press to stop hearing yourself") } else { "Play your own voice to you".into() };
+        ui.spacing_mut().item_spacing.x = -1.0; // one line between the two
+        let [left, right] = [egui::CornerRadius { nw: 4, sw: 4, ..Default::default() }, egui::CornerRadius { ne: 4, se: 4, ..Default::default() }];
+        let mut arrow = Btn::new("Hear myself settings").icon(icon::CHEVRON_DOWN).icon_only(true).corners(right).show(ui);
+        let main = Btn::new("Hear myself").icon(icon::HEADPHONE).icon_only(!name).note(&how, if state { 92.0 } else { 0.0 }).corners(left).on(on).tip(&tip).show(ui);
+        if main.clicked() {
+            self.set_hear(!on);
         }
+        // It opens over the whole of it, not only the arrow.
+        arrow.rect = arrow.rect.union(main.rect);
+        arrow.interact_rect = arrow.rect;
+        ui::flyout(&arrow, 320.0, |ui| {
+            egui::Frame::new().inner_margin(12).show(ui, |ui| self.hear_panel(ui));
+        });
     }
 
-    fn bypass_button(&mut self, ui: &mut Ui, fit: Fit) {
-        self.bypass_hold |= ui::hold_button(ui, live_button("Hold to bypass", icon::COMPARE, fit), "Hold to send your mic without cleaning");
+    fn bypass_button(&mut self, ui: &mut Ui, look: impl FnOnce(Btn) -> Btn) {
+        self.bypass_hold |= ui::hold_button(ui, look(Btn::new("Hold to bypass").icon(icon::COMPARE)), "Hold to send your mic without cleaning");
     }
 
     pub fn loudness(&mut self) -> ui::Slider<'_> {
-        ui::Slider::new("Loudness", &mut self.saved.params.output_gain_db, -20.0, 30.0, 0.5, 0.0, "dB")
+        ui::Slider::new("Loudness for others", &mut self.saved.params.output_gain_db, -20.0, 30.0, 0.5, 0.0, "dB")
     }
 
     /// The first problem with its fix, on every page, and a plugin search while it runs.
@@ -1026,7 +1046,7 @@ impl App {
                 (self.saved.setup_done, self.listen_picked) = (false, true);
             }
             Fix::Unmute => self.saved.muted = false,
-            Fix::MonitorOff => self.saved.devices.monitor = None,
+            Fix::MonitorOff => self.set_hear(false),
         }
     }
 
@@ -1073,6 +1093,7 @@ impl App {
         };
         let docked = plugin.is_some_and(|key| self.plugins.get_mut(key).is_some_and(|p| p.as_ref().is_ok_and(|p| !p.is_popped_out() && p.editor_error.as_deref() != Some(plugins::NO_WINDOW))));
         let (mut change, mut pop_out) = (None, false);
+        let first = self.hear_first();
         header(ui, &title, &about, |ui| {
             if let Some(mut on) = on.filter(|_| fit.rail)
                 && ui::switch(ui, &mut on, &title).changed()
@@ -1085,10 +1106,9 @@ impl App {
                     // It has settings in there as well, so a click doesn't close it.
                     self.eq_ui.spots(ui, more.rect);
                     let room = ui.ctx().content_rect().height() - 32.0;
-                    let can_hear = self.saved.devices.monitor.is_some();
                     ui::flyout(&more, 300.0, |ui| {
                         egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
-                            self.eq_ui.whole(ui, t, *id, can_hear, self.listen_shown, &mut self.listen_hold);
+                            self.eq_ui.whole(ui, t, *id, first, self.listen_shown, &mut self.listen_hold);
                             ui::menu_line(ui);
                             move_items(ui, i, rack, false)
                         }).inner
@@ -1107,10 +1127,9 @@ impl App {
                 }
             }
             if let Some(stage) = stage {
-                let can_hear = self.saved.devices.monitor.is_some();
                 let btn = Btn::new("Hold to compare").icon(icon::COMPARE).subtle().icon_only(fit.narrow).tip_up(docked);
-                let tip = if can_hear { "Hold to hear your voice without this step" } else { "Turn on Hear myself to compare" };
-                if ui::hold_button(ui, btn.enabled(can_hear && on == Some(true)).on(self.ab_shown == Some(stage)), tip) {
+                let tip = first.map_or("Hold to hear your voice without this step".into(), |how| format!("{how} to compare"));
+                if ui::hold_button(ui, btn.enabled(first.is_none() && on == Some(true)).on(self.ab_shown == Some(stage)), &tip) {
                     self.ab_hold = Some(stage);
                 }
             }
@@ -1320,13 +1339,6 @@ fn move_items(ui: &mut Ui, i: usize, count: usize, keys: bool) -> Option<Move> {
         }
     }
     picked
-}
-
-/// One of the live bar's buttons: an icon in a narrower window, a whole line in the flyout of a
-/// small one.
-fn live_button<'a>(text: &'a str, glyph: &'a str, fit: Fit) -> Btn<'a> {
-    let btn = Btn::new(text).icon(glyph).icon_only(fit.mid && !fit.small);
-    if fit.small { btn.min_width(256.0).left() } else { btn }
 }
 
 /// The disc beside the live state: its fill, its sign's colour and the sign.
@@ -1606,14 +1618,101 @@ mod tests {
         }
     }
 
-    /// The live bar's buttons never lie on its levels, at any width.
+    /// Nothing in the live bar lies on anything else, is cut or moves, at any width and however late
+    /// you hear yourself.
     #[test]
     fn the_live_bar_has_room_for_its_buttons() {
-        for w in [720, 860, 1007, 1008, 1100, 1180, 1190, 1200, 1319, 1320, 1400] {
-            let s = shot(Params::default(), false, [w, 820]);
-            let bar = |text: &str| s.texts().filter(|t| t.0.ends_with(text) && t.1.top() > 820.0 - LIVE_H).last().map(|t| t.1);
-            let (level, mute) = (bar("Silent").expect("no level"), bar("Mute").expect("no Mute"));
-            assert!(level.right() + 16.0 < mute.left(), "{w}: {level} beside {mute}");
+        for w in [720, 1007, 1008, 1100, 1180, 1190, 1240, 1320, 1600] {
+            let mut s = shot(Params::default(), false, [w, 820]);
+            let mut first: Option<Vec<(String, Rect)>> = None;
+            for (on, raw, delay) in [(false, false, None), (true, false, None), (true, false, Some(188.0)), (true, true, None), (true, true, Some(3.4)), (true, true, Some(36.0))] {
+                s.app.set_hear(on);
+                (s.app.saved.hear.raw, s.app.hearing.delay) = (raw, delay);
+                s.run(0.05, vec![]);
+                let state = s.app.hear_state();
+                let mut texts: Vec<_> = s.texts().filter(|t| t.1.top() > 820.0 - LIVE_H && !t.0.trim().is_empty()).cloned().collect();
+                for (i, (a, at)) in texts.iter().enumerate() {
+                    assert!(at.left() >= 0.0 && at.right() <= w as f32, "{w}: {a:?} is cut");
+                    let over = texts[i + 1..].iter().find(|(_, other)| other.intersects(*at));
+                    assert!(over.is_none(), "{w}, {state}: {a:?} lies on {over:?}");
+                }
+                let place = |text: &str| texts.iter().position(|t| t.0.ends_with(text));
+                let (level, mute) = (texts[place("Silent").expect("no level")].1, texts[place("Mute").expect("no Mute")].1);
+                assert!(level.right() + 16.0 < mute.left(), "{w}: {level} beside {mute}");
+                // The state is the one that changes, and stays in its own button.
+                assert_eq!(place(&state).is_some(), w > 1180, "{w}: {state}");
+                if let Some(at) = place(&state).map(|i| texts.remove(i).1) {
+                    let arrow = texts.iter().find(|t| t.0 == icon::CHEVRON_DOWN).expect("no arrow").1;
+                    assert!(at.right() + 12.0 < arrow.left(), "{w}: {state} runs into the arrow");
+                }
+                assert_eq!(&texts, first.get_or_insert_with(|| texts.clone()), "{w}: {state} moves something");
+            }
+        }
+    }
+
+    /// The button switches Hear myself on and off, its arrow opens the rest, and nothing in there
+    /// changes what the others get.
+    #[test]
+    fn hear_myself_has_its_own_controls() {
+        for size in [[1320, 820], [1100, 700], [720, 520]] {
+            let mut s = shot(Params::default(), false, size);
+            s.app.saved.hear.device = Some("Speakers".into());
+            s.app.outputs = vec!["Headphones".into(), "Speakers".into()];
+            s.run(0.1, vec![]);
+            let saved = Some("Speakers");
+            let click = |s: &mut crate::shot::Shot, at: Pos2| s.act(&format!("click {},{}; wait 0.1", at.x, at.y));
+            let bar = |s: &crate::shot::Shot, text: &str| s.texts().find(|t| t.0.ends_with(text) && t.1.top() > size[1] as f32 - LIVE_H).map(|t| t.1.center());
+            if size[0] == 1320 {
+                let main = bar(&s, "Hear myself").unwrap();
+                click(&mut s, main);
+                assert_eq!(s.app.saved.devices.monitor.as_deref(), saved);
+                click(&mut s, main);
+                assert!(!s.app.hears());
+            }
+            let opens = bar(&s, if size[0] == 720 { icon::MORE } else { icon::CHEVRON_DOWN }).unwrap();
+            click(&mut s, opens);
+            let press = |s: &mut crate::shot::Shot, text: &str| {
+                let at = s.find(text).unwrap_or_else(|| panic!("no {text} at {size:?}")).center();
+                click(s, at);
+            };
+            let title = s.texts().find(|t| t.0 == "Hear myself" && t.1.bottom() < size[1] as f32 - LIVE_H).unwrap().1;
+            let switch = Pos2::new(s.find("Cleaned").unwrap().center().x + 50.0, title.center().y);
+            click(&mut s, switch);
+            assert_eq!(s.app.saved.devices.monitor.as_deref(), saved, "at {size:?}");
+            for raw in [true, false] {
+                press(&mut s, if raw { "Raw" } else { "Cleaned" });
+                assert_eq!(s.app.saved.hear.raw, raw);
+                let at = s.find("Your volume").unwrap();
+                let y = at.center().y + 24.0;
+                s.act(&format!("drag {},{y} {},{y}", at.left() + 140.0, at.left() + 170.0));
+                let h = &s.app.saved.hear;
+                assert_eq!((h.raw_db > 3.0, h.clean_db > 3.0), (true, !raw), "at {size:?}");
+            }
+            assert!(s.app.saved.params == Params::default());
+            // What a problem's button does.
+            s.app.fix(Fix::MonitorOff);
+            assert_eq!((s.app.hears(), s.app.saved.hear.device.as_deref()), (false, saved));
+            press(&mut s, "Change");
+            s.run(0.5, vec![]);
+            assert!(s.app.page == Page::Output && s.find("Your volume").is_some(), "at {size:?}");
+        }
+    }
+
+    /// Comparing by ear needs the cleaned voice in it, and the button says how to get there.
+    #[test]
+    fn comparing_needs_your_cleaned_voice() {
+        let mut s = shot(Params::default(), true, [1320, 820]);
+        s.app.goto(Page::Noise);
+        for (on, raw, tip) in [(false, false, "Turn on Hear myself to compare"), (true, true, "Switch Hear myself to Cleaned to compare"), (true, false, "Hold to hear your voice without this step")] {
+            s.app.set_hear(on);
+            s.app.saved.hear.raw = raw;
+            s.run(0.3, vec![]);
+            let at = s.find("Hold to compare").unwrap().center();
+            s.act(&format!("move {},{}; wait 1.5", at.x, at.y));
+            assert!(s.texts().any(|t| t.0 == tip), "{tip}");
+            s.act(&format!("press {},{}; wait 0.2", at.x, at.y));
+            assert_eq!(s.app.ab_hold.is_some(), on && !raw);
+            s.act(&format!("release {},{}; move 700,500; wait 0.3", at.x, at.y));
         }
     }
 }

@@ -3,6 +3,7 @@
 //! finds your settings as it left them.
 
 use super::*;
+use hear::{CLEANED, RAW};
 use ui::{Btn, Severity};
 
 /// How much of the noise each choice removes.
@@ -132,12 +133,22 @@ impl App {
         self.hear(ui, ready && !self.occupied());
         ui.add_space(8.0);
         self.tune(ui, ready && !self.occupied() && !self.saved.params.bypass, matches!(severity, Severity::Good | Severity::Info));
-        if self.saved.devices.monitor.is_some() {
-            if pair(ui, "You also hear yourself.", |ui| Btn::new("Turn it off").subtle().show(ui).clicked()) {
-                self.fix(Fix::MonitorOff);
+        ui.add_space(8.0);
+        let mut way = self.hears().then_some(self.saved.hear.raw);
+        if pair(ui, "Hear myself", |ui| ui::choice_with(ui, &mut way, &[(None, "Off", ""), (Some(true), "Raw", RAW), (Some(false), "Cleaned", CLEANED)], false)) {
+            self.set_hear(way.is_some());
+            if let Some(raw) = way {
+                self.saved.hear.raw = raw;
             }
-        } else {
-            ui.add_space(12.0);
+        }
+        if self.hears() {
+            pair(ui, "Your volume", |ui| {
+                ui::reading(ui, 64.0, self.hear_volume().text());
+                self.hear_volume().width(160.0).bare(ui).changed()
+            });
+            if let Some(note) = &self.hearing.note {
+                ui::caption(ui, note);
+            }
         }
     }
 
@@ -672,23 +683,26 @@ mod tests {
     #[test]
     fn the_keyboard_scrolls_to_what_it_reaches() {
         let mut s = easy([440, 480], true, "good");
-        assert!(!shows(&s, "Turn it off"));
+        assert!(!shows(&s, "Your volume"));
         s.act("hold shift; key Tab; hold none; wait 0.5");
-        assert!(shows(&s, "Turn it off"));
+        assert!(shows(&s, "Your volume"));
     }
 
     /// Each control sets what it names, once more changes nothing, and nothing else moves.
     #[test]
     fn every_control_changes_only_its_own() {
         type Change = fn(&mut Saved);
-        let steps: [(&str, &str, Change); 11] = [
+        let steps: [(&str, &str, Change); 14] = [
             ("", "Speakers", |s| s.devices.echo_ref = Some(audio::EVERYTHING.into())),
             ("", "Headphones", |s| s.devices.echo_ref = None),
             ("", "Light", |s| (s.params.denoise, s.params.denoise_strength) = (true, 0.7)),
             ("", "Medium", |s| s.params.denoise_strength = 0.85),
             ("", "Strong", |s| s.params.denoise_strength = 1.0),
             ("", "My own", |s| s.params.denoise_strength = 0.37),
-            ("", "Turn it off", |s| s.devices.monitor = None),
+            ("", "Raw", |s| s.hear.raw = true),
+            ("", "Cleaned", |s| s.hear.raw = false),
+            ("", "Off", |s| s.hear.device = s.devices.monitor.take()),
+            ("", "Raw", |s| (s.devices.monitor, s.hear.raw) = (s.hear.device.take(), true)),
             ("low", "Make me louder", |s| s.params.output_gain_db += 3.0),
             ("loud", "Make me quieter", |s| s.params.output_gain_db -= 3.0),
             ("muted", "Unmute", |s| s.muted = false),
@@ -987,17 +1001,19 @@ mod tests {
     }
 
     /// Nothing lies on anything else in any state, and on a low screen all of it scrolls into view.
+    /// A good day needs no scrolling.
     #[test]
     fn every_state_fits() {
-        for size in [[440, 620], [440, 480]] {
+        for size in [[440, 668], [440, 480]] {
             for (i, state) in ["", "nomic", "gone", "nocable", "output_gone", "stopped", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
                 let mut s = easy(size, i % 2 == 0, state);
                 let last = match state.split(' ').next() {
                     Some("first1") => "Open-back headphones count as speakers.",
                     Some("first2") => "Do this later",
                     Some("first3") => "Done",
-                    _ => "You also hear yourself.",
+                    _ => "Your volume",
                 };
+                assert!(size[1] == 480 || *state != "good" || shows(&s, last), "it doesn't fit");
                 for low in [false, true] {
                     if low {
                         s.act("scroll 220,300 -40; wait 0.5");

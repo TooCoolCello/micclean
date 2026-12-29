@@ -39,12 +39,8 @@ impl App {
                     value_row(ui, "Pitch", &m.pitch_hz.map_or("None".into(), |f| format!("{f:.0} Hz")));
                 }
             });
-            let desc = if self.saved.devices.monitor.is_some() {
-                "Sends your mic without cleaning, to compare. Echo cancellation and the limiter stay on"
-            } else {
-                "Sends your mic without cleaning, to compare. Turn on Hear myself to hear the difference yourself"
-            };
-            ui::setting(ui, icon::POWER, "Bypass", desc, |ui| {
+            let more = self.hear_first().map_or("Echo cancellation and the limiter stay on".into(), |how| format!("{how} to hear the difference yourself"));
+            ui::setting(ui, icon::POWER, "Bypass", &format!("Sends your mic without cleaning, to compare. {more}"), |ui| {
                 ui::switch(ui, &mut self.saved.params.bypass, "Bypass");
             });
             ui.min_rect().height()

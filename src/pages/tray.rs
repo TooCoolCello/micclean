@@ -1,9 +1,10 @@
-//! The little window over the tray icon: the state, Mute, Hear myself, Loudness, Open and Quit.
+//! The little window over the tray icon: the state, Mute, Hear myself and how, the loudness, Open
+//! and Quit.
 
 use super::*;
 
 pub const TITLE: &str = if os::TEST_FEED.is_some() { "TacetTestTray" } else { "TacetTray" };
-pub const SIZE: egui::Vec2 = vec2(320.0, 292.0);
+pub const SIZE: egui::Vec2 = vec2(320.0, 360.0);
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("tacet_tray_popup")
@@ -147,21 +148,24 @@ impl App {
             if if self.saved.muted { btn.accent() } else { btn }.show(ui).clicked() {
                 self.saved.muted = !self.saved.muted;
             }
-            let hear = self.saved.devices.monitor.is_some();
+            let hear = self.hears();
             if ui::Btn::new("Hear myself").icon(icon::HEADPHONE).on(hear).min_width(half).show(ui).clicked() {
-                self.saved.devices.monitor = if hear { None } else { listen_device(&self.outputs) };
+                self.set_hear(!hear);
             }
         });
-        ui.scope_builder(at(172.0, 20.0).layout(Layout::left_to_right(Align::Center)), |ui| {
-            let line = ui.max_rect();
-            ui::line_at(ui, line, Align2::LEFT_CENTER, "Loudness", FontId::proportional(14.0), p.text2);
-            let gain = format!("{:+.1} dB", self.saved.params.output_gain_db).replace('-', "−").replace("+0.0", "0.0");
-            ui::line_at(ui, line, Align2::RIGHT_CENTER, gain, FontId::proportional(14.0), p.text);
-            ui.add_space(70.0);
-            self.loudness().width(width - 70.0 - 64.0).bare(ui);
+        // Always there, or turning it on would move the button away from under the pointer.
+        ui.scope_builder(at(164.0, 60.0), |ui| {
+            if !self.hears() {
+                ui.disable();
+            }
+            let row = Rect::from_min_size(ui.max_rect().min, vec2(width, 32.0));
+            ui::line_at(ui, row, Align2::LEFT_CENTER, "You hear", FontId::proportional(14.0), p.text2);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row.with_min_x(row.center().x + 4.0)), |ui| self.hear_way(ui, true));
+            slider_row(ui, row.translate(vec2(0.0, 40.0)).with_max_y(row.top() + 60.0), "Your volume", self.hear_volume());
         });
-        ui.painter().hline(all.x_range(), all.top() + 209.5, Stroke::new(1.0, p.divider));
-        let items = Rect::from_min_size(Pos2::new(all.left() + 4.0, all.top() + 214.0), vec2(all.width() - 8.0, 74.0));
+        slider_row(ui, Rect::from_min_size(Pos2::new(left, all.top() + 240.0), vec2(width, 20.0)), "Loudness for others", self.loudness());
+        ui.painter().hline(all.x_range(), all.top() + 277.5, Stroke::new(1.0, p.divider));
+        let items = Rect::from_min_size(Pos2::new(all.left() + 4.0, all.top() + 282.0), vec2(all.width() - 8.0, 74.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(items), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let (open, quit) = (ui::menu_item(ui, true, " ", "Open Tacet", ""), ui::menu_item(ui, true, icon::POWER, "Quit", ""));
@@ -171,4 +175,13 @@ impl App {
         })
         .inner
     }
+}
+
+/// A name, its slider and its value, one under the other in two of these.
+fn slider_row(ui: &mut egui::Ui, row: Rect, name: &str, slider: ui::Slider) {
+    let p = ui::pal(ui);
+    ui::line_at(ui, row, Align2::LEFT_CENTER, name, FontId::proportional(14.0), p.text2);
+    ui::line_at(ui, row, Align2::RIGHT_CENTER, slider.text(), FontId::proportional(14.0), p.text);
+    let track = row.with_min_x(row.left() + 132.0).with_max_x(row.right() - 64.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(track), |ui| slider.bare(ui));
 }

@@ -127,6 +127,7 @@ icons! {
     ACCENT "\u{E790}" "🎨"
     UPDATE "\u{E895}" "🔄"
     BACKUP "\u{E81C}" "🕘"
+    CLOCK "\u{E823}" "🕘"
     FOLDER "\u{E838}" "📁"
     DELETE "\u{E74D}" "🗑"
     UP "\u{E74A}" "⬆"
@@ -818,11 +819,15 @@ pub struct Btn<'a> {
     min_width: f32,
     left: bool,
     tip_up: bool,
+    note: &'a str,
+    note_w: f32,
+    corners: CornerRadius,
 }
 
 impl<'a> Btn<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0, left: false, tip_up: false }
+        let corners = CornerRadius::same(4);
+        Self { text, icon: "", fill: Fill::Standard, enabled: true, on: false, chevron: false, icon_only: false, tip: "", min_width: 0.0, left: false, tip_up: false, note: "", note_w: 0.0, corners }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = icon;
@@ -876,6 +881,16 @@ impl<'a> Btn<'a> {
         self.tip_up = up;
         self
     }
+    /// Quieter words after its text, in a slot this wide: nothing moves when they change.
+    pub fn note(mut self, note: &'a str, width: f32) -> Self {
+        (self.note, self.note_w) = (note, width);
+        self
+    }
+    /// For a button joined to another one: no round corners there.
+    pub fn corners(mut self, corners: CornerRadius) -> Self {
+        self.corners = corners;
+        self
+    }
 
     pub fn show(self, ui: &mut Ui) -> Response {
         let p = pal(ui);
@@ -887,7 +902,8 @@ impl<'a> Btn<'a> {
         let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
         let gap = if icon_w > 0.0 && text_w > 0.0 { 8.0 } else { 0.0 };
         let chevron_w = if self.chevron { 20.0 } else { 0.0 };
-        let content = icon_w + gap + text_w + chevron_w;
+        let note_w = if self.note_w > 0.0 { 8.0 + self.note_w } else { 0.0 };
+        let content = icon_w + gap + text_w + note_w + chevron_w;
         let width = if self.icon_only { 36.0 + chevron_w } else { content + 24.0 }.max(self.min_width);
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), sense);
@@ -899,19 +915,19 @@ impl<'a> Btn<'a> {
             match self.fill {
                 Fill::Accent => {
                     let shade = if !enabled { 0.3 } else if down { 0.8 } else if hot { 0.9 } else { 1.0 };
-                    painter.rect_filled(rect, 4.0, p.accent.gamma_multiply(shade));
+                    painter.rect_filled(rect, self.corners, p.accent.gamma_multiply(shade));
                     text = if enabled { p.on_accent } else { p.text2 };
                 }
                 Fill::Standard => {
                     let fill = if down { p.control_pressed } else if hot || self.on { p.control_hover } else { p.control };
-                    painter.rect(rect, 4.0, fill, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
+                    painter.rect(rect, self.corners, fill, Stroke::new(1.0, p.control_stroke), StrokeKind::Inside);
                     if !down {
                         painter.hline(rect.x_range().shrink(3.0), rect.bottom() - 0.5, Stroke::new(1.0, p.control_edge));
                     }
                 }
                 Fill::Subtle => {
                     let fill = if down { p.subtle_pressed } else if hot || self.on { p.subtle } else { Color32::TRANSPARENT };
-                    painter.rect_filled(rect, 4.0, fill);
+                    painter.rect_filled(rect, self.corners, fill);
                 }
             }
             let mut x = if self.left { rect.left() + 12.0 } else { rect.center().x - content / 2.0 };
@@ -923,6 +939,11 @@ impl<'a> Btn<'a> {
             if let Some(g) = galley {
                 painter.galley(Pos2::new(x, y - g.size().y / 2.0), g, text);
                 x += text_w;
+            }
+            if note_w > 0.0 {
+                let slot = Rect::from_min_size(Pos2::new(x + 8.0, rect.top()), Vec2::new(self.note_w, rect.height()));
+                line_at(ui, slot, Align2::LEFT_CENTER, self.note, FontId::proportional(12.0), if enabled { p.text2 } else { text });
+                x += note_w;
             }
             if self.chevron {
                 let color = if enabled && self.fill != Fill::Accent { p.text2 } else { text };
