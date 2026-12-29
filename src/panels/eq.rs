@@ -1114,7 +1114,7 @@ impl EqEditor {
     }
 
     /// What goes for the whole EQ: the first part of the "..." menu in the page's header.
-    pub fn whole(&mut self, ui: &mut Ui, t: &mut Tone, id: u32, can_hear: bool, heard: Listen, listen: &mut Listen) {
+    pub fn whole(&mut self, ui: &mut Ui, t: &mut Tone, id: u32, hear_first: Option<&str>, heard: Listen, listen: &mut Listen) {
         let was = *t;
         let side = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0));
         if self.tight {
@@ -1147,14 +1147,14 @@ impl EqEditor {
         }
         ui::menu_line(ui);
         let moving = t.bands.iter().flatten().any(|b| b.on && b.dynamic());
-        for (part, name, idle) in [(Part::Removed, "Hear what it removes", None), (Part::Detector, "Hear what moves the bands", (!moving).then_some("None of the bands is dynamic"))] {
-            let idle = idle.or((!can_hear).then_some("Turn on Hear myself to listen"));
+        for (part, name, idle) in [(Part::Removed, "Hear what it removes", None), (Part::Detector, "Hear what moves the bands", (!moving).then(|| "None of the bands is dynamic".to_string()))] {
+            let idle = idle.or(hear_first.map(|how| format!("{how} to listen")));
             let what = Listen::Fx(id, part);
             let r = ui::item(ui, idle.is_none(), heard == what, icon::HEADPHONE, name, "Hold");
             if idle.is_none() && ui::held(ui, &r) {
                 *listen = what;
             }
-            r.on_hover_text(idle.unwrap_or("Hold to hear only this. Others hear silence meanwhile."));
+            r.on_hover_text(idle.as_deref().unwrap_or("Hold to hear only this. Others hear silence meanwhile."));
         }
         ui::menu_line(ui);
         side.show(ui, |ui| {

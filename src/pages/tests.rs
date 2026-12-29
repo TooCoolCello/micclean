@@ -37,7 +37,7 @@ fn the_gain_cards_set_their_own_gain() {
         &mut p.output_gain_db
     }
     for size in [[1320, 820], [720, 520]] {
-        for (page, name, gain) in [(Page::Mic, "Input gain", input as fn(&mut Params) -> &mut f32), (Page::Output, "Loudness", output)] {
+        for (page, name, gain) in [(Page::Mic, "Input gain", input as fn(&mut Params) -> &mut f32), (Page::Output, "Loudness for others", output)] {
             let mut s = shot(page, size);
             let before = s.app.saved.params.clone();
             let changed = |s: &Shot| {
@@ -445,11 +445,47 @@ fn the_trays_buttons_work() {
     assert!(quit.top() - open.top() > 28.0, "Quit lies over Open Tacet");
     click(&mut s, "Mute");
     assert!(s.app.saved.muted && s.find("Unmute").is_some());
+    let push = |s: &mut Shot, name: &str| {
+        let y = s.find(name).unwrap().center().y;
+        s.act(&format!("drag 200,{y} 220,{y}"));
+        let (h, others) = (&s.app.saved.hear, s.app.saved.params.output_gain_db);
+        [h.raw_db, h.clean_db, others].map(|db| db > 5.0)
+    };
+    click(&mut s, "Raw");
+    assert!(s.app.saved.hear.raw);
+    assert_eq!(push(&mut s, "Your volume"), [true, false, false]);
+    assert_eq!(push(&mut s, "Loudness for others"), [true, false, true]);
     click(&mut s, "Hear myself");
-    assert!(s.app.saved.devices.monitor.is_none());
-    let y = s.find("Loudness").unwrap().center().y;
-    s.act(&format!("drag 150,{y} 200,{y}"));
-    assert!(s.app.saved.params.output_gain_db > 5.0);
+    assert!(!s.app.hears());
+    // Off, there is nothing to pick, and nothing moved: the same place turns it on again.
+    click(&mut s, "Cleaned");
+    assert!(s.app.saved.hear.raw);
+    click(&mut s, "Hear myself");
+    assert_eq!(s.app.saved.devices.monitor.as_deref(), Some("Headphones"));
+}
+
+/// What you hear is set apart from what the others get.
+#[test]
+fn the_output_pages_two_sections() {
+    let mut s = shot(Page::Output, [1320, 820]);
+    s.app.outputs.push("Speakers".into());
+    let params = s.app.saved.params.clone();
+    click_in_row(&mut s, "Hear myself", 40.0);
+    assert!(s.app.hears_clean());
+    // Another device, off and on.
+    for device in ["Headphones", "Speakers"] {
+        click_in_row(&mut s, "Hear myself", 200.0);
+        click(&mut s, device);
+        assert_eq!((s.app.hears(), s.app.hear_on().map(|d| &**d)), (device == "Headphones", Some(device)));
+        click_in_row(&mut s, "Hear myself", 40.0);
+    }
+    s.app.hearing.delay = Some(3.4);
+    click(&mut s, "Raw");
+    assert!(s.app.hears() && s.app.saved.hear.raw && s.find("3 ms").is_some());
+    let (x, y) = (s.page().right() - 260.0, s.find("Your volume").unwrap().center().y + 9.0);
+    s.act(&format!("drag {x},{y} {},{y}", x + 40.0));
+    assert!(s.app.saved.hear.raw_db > 5.0 && s.app.saved.hear.clean_db == 0.0);
+    assert!(s.app.saved.params == params, "the others got something of it");
 }
 
 /// Its boxes count whichever button is pressed, and Later doesn't ask again for that version.

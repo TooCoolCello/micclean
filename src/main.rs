@@ -154,7 +154,7 @@ fn main() -> eframe::Result {
 
 /// The window's size in points, in Easy view (always this, lower on a low screen) and at first in
 /// Detailed view.
-const EASY: egui::Vec2 = egui::vec2(440.0, 620.0);
+const EASY: egui::Vec2 = egui::vec2(440.0, 668.0);
 const FULL: egui::Vec2 = egui::vec2(1320.0, 820.0);
 const FULL_MIN: egui::Vec2 = egui::vec2(720.0, 520.0);
 

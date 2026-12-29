@@ -45,7 +45,7 @@ impl App {
             on,
             trace: &self.trace,
             scope: &self.scope,
-            can_hear: self.saved.devices.monitor.is_some(),
+            hear_first: self.hear_first(),
             heard: self.listen_shown,
             listen: &mut self.listen_hold,
         };

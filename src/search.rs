@@ -202,8 +202,11 @@ const TABLE: &[(Where, &[(&str, &str)])] = &[
     (Where::At(Page::Output), &[
         ("", "device virtual cable vb-cable send"),
         ("Send to", "output device virtual cable vb-cable"),
-        ("Loudness", "volume output gain louder quieter"),
+        ("Loudness for others", "volume output gain louder quieter"),
         ("Hear myself", "monitor sidetone headphones listen"),
+        ("Raw or cleaned", "direct instant processed hear myself sidetone latency delay"),
+        ("Your volume", "hear myself sidetone headphones louder quieter"),
+        ("Delay", "latency lag instant hear myself ms"),
         ("Test tone", "beep check sound"),
         ("Keep my voice out of screen shares", "exclusive discord stream"),
         ("Set up Discord or OBS", "voice app microphone krisp steps help"),

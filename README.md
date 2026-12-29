@@ -32,9 +32,12 @@ The Mac version is new and untested so far; it has everything except plugins.
   end and backs off on S sounds
 - Limiter at the end that is always on, with ceiling, release, a soft corner, look ahead and
   true peak
-- Live graphs, most of which you can drag. With Hear myself on, hold a button to hear only what an
-  effect takes away, adds or listens to (others hear silence meanwhile). Controls that add delay
-  show how much
+- Hear myself plays your own voice to you: raw, straight from the mic for the shortest delay, or
+  cleaned, as the others get it. It has its own volume, which only you hear, and says how late you
+  hear yourself
+- Live graphs, most of which you can drag. With Hear myself on Cleaned, hold a button to hear only
+  what an effect takes away, adds or listens to (others hear silence meanwhile). Controls that add
+  delay show how much
 - Smart setup: 3 seconds of your room and you reading a few lines set the main controls for your voice, then
   get tried on that recording so your loudest words stay clear of the limiter. Undo, and a
   Suggest button in each effect
@@ -44,8 +47,8 @@ The Mac version is new and untested so far; it has everything except plugins.
 - One list shows every step your voice goes through, with its live reading and its switch; a click
   opens its graph and controls. Drag the effects into another order, add more with +, and find any
   setting by name with Ctrl+F
-- The bar at the bottom is always there: mute, Hear myself, hold to bypass, loudness and the levels
-  in and out
+- The bar at the bottom is always there: the levels in and out, Hear myself, and what the others
+  get: mute, hold to bypass and Loudness for others
 - Mute stays on through a restart or an update, until you unmute
 - Presets for the whole sound, and undo for everything
 - Dark or light like Windows, in mint, blue, graphite or Windows' own accent colour
@@ -57,8 +60,9 @@ The Mac version is new and untested so far; it has everything except plugins.
 The list above is Detailed view, the whole window. Easy view is a small one with just the basics. It
 says whether you sound right to others and what to do if you don't, and has your mic, headphones or
 speakers, and how much background noise goes. You can also record yourself to hear how you sound,
-and tune Tacet to your voice. "Detailed view" at its bottom opens the whole window; Settings → Look →
-Easy view goes back. Both use the same settings, so your sound stays the same.
+hear yourself while you talk, and tune Tacet to your voice. "Detailed view" at its bottom opens the
+whole window; Settings → Look → Easy view goes back. Both use the same settings, so your sound stays
+the same.
 
 If you're new, Tacet starts in Easy view with three steps: your mic and what you listen on, the
 virtual cable, and what to set in Discord. From then on it starts with Windows, so Discord always has
