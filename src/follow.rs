@@ -4,8 +4,9 @@
 //! 50 times a second a small network says how likely each speech sound is right now (assets/follow.bin,
 //! made by tools/follow/make.py from synthetic voices). The text is a row of such sounds, and [Track]
 //! keeps the chance of each place in it: people read on, pause for as long as they like, say something
-//! else for a while, skip or repeat. Only the text's own words move it on. Both work on the sound's
-//! shape alone, so the voice, its level and a steady noise don't matter much.
+//! else for a while, skip or repeat. Only the text's own words move it on: the next one, or several
+//! in a row that fit further on. Both work on the sound's shape alone, so the voice, its level and a
+//! steady noise don't matter much.
 
 use crate::rnn::Rnn;
 use realfft::num_complex::Complex32;
@@ -256,6 +257,11 @@ const STRAY: f32 = 0.024; // saying something else after a pause
 const HUSH: f32 = 0.0002; // a pause after that, the only way back to the text
 const AGAIN: f32 = 0.0044; // starting the word again
 const MISS: f32 = 0.0028; // leaving out a word
+/// Being at any of the next words after all: it lost some, or the reader left out a line. So small that
+/// only several words in a row that fit make up for it, or other talk would get there too.
+const JUMP: f32 = 2.3e-9;
+/// How many words further on that goes. Anywhere in the text now and then took a reader for one far ahead.
+const REACH: usize = 15;
 
 /// Which sound this is in [SPOKEN].
 fn kind(sound: char) -> usize {
@@ -268,6 +274,8 @@ struct Track {
     /// The word each place comes before or is in, and what is heard there: one of the sounds, [KINDS]
     /// for any talking or [A].
     places: Vec<(usize, usize)>,
+    /// Each word's first sound.
+    starts: Vec<usize>,
     /// From place to place, with its chance.
     ways: Vec<(usize, usize, f32)>,
     at: Vec<f32>,
@@ -331,13 +339,16 @@ impl Track {
 
         let mut at = vec![0.0; places.len()];
         at[0] = 1.0;
-        Self { words: words.len(), places, ways, at, word: 0 }
+        Self { words: words.len(), places, starts, ways, at, word: 0 }
     }
 
     fn step(&mut self, sounds: &[f32; KINDS + 1]) {
         let mut at = vec![0.0; self.at.len()];
         for (from, to, chance) in &self.ways {
             at[*to] += self.at[*from] * chance;
+        }
+        for start in self.starts.iter().skip(self.word).take(REACH + 1) {
+            at[*start] += JUMP;
         }
         let mut fits = sounds.map(f32::exp);
         for i in 1..KINDS {
@@ -475,6 +486,28 @@ mod tests {
         assert!((19..=20).contains(&word), "{word}");
         hear(&mut f, &noisy(&[part(4.38, 10.05), &silence(1)].concat()));
         assert!(f.done(), "{}", f.word());
+    }
+
+    #[test]
+    fn finds_the_reader_again() {
+        let reading = reading();
+        let at = |seconds: f32| (seconds * 48000.0) as usize;
+        // what it heard, what it lost, and where it has to be again when
+        let cases = [
+            (0.0, 0.5, 3.19, 17),
+            (0.0, 1.5, 4.01, 19),
+            (0.0, 3.0, 6.5, 31),
+            (3.19, 4.38, 6.5, 31),
+            (4.38, 6.5, 9.03, 40),
+        ];
+        for (from, to, soon, words) in cases {
+            let mut f = Follow::new();
+            hear(&mut f, &noisy(&[&silence(1), &reading[..at(from)]].concat()));
+            let word = hear(&mut f, &noisy(&reading[at(to)..at(soon)]));
+            assert!((words - 1..=words + 1).contains(&word), "{from} to {to}: {word}");
+            hear(&mut f, &noisy(&[&reading[at(soon)..], &silence(1)].concat()));
+            assert!(f.done(), "{from} to {to}: {}", f.word());
+        }
     }
 
     /// Whether [Talk] says someone is talking, every 10 ms.
