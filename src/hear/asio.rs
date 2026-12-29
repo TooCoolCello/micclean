@@ -2,10 +2,11 @@
 //! driver, past Windows' mixer. Written from the driver interface alone, without Steinberg's SDK.
 //!
 //! A driver calls back without saying which stream it means, so a process has one stream at a time
-//! ([`STATE`]). Nothing here changes the interface's rate, and the only sound it opens is the one
-//! input and the two outputs asked for.
+//! ([`STATE`]). It runs at whatever rate the interface has and never changes it, and the only sound
+//! it opens is the one input and the two outputs asked for.
 
-use crate::dsp::SR;
+use super::Channels;
+use Refused::{Busy, Never};
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -14,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_ContainerId, PKEY_Device_EnumeratorName};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender};
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
@@ -88,13 +91,13 @@ struct Callbacks {
 struct Driver(*mut Object);
 
 impl Driver {
-    fn load(id: &str) -> Result<Driver, String> {
+    fn load(id: &str) -> Result<Driver, Refused> {
         let id: Vec<u16> = id.encode_utf16().chain([0]).collect();
         let (mut class, mut p) = (GUID::from_u128(0), null_mut());
         // SAFETY: COM runs on this thread and the text ends in a zero. A driver's class id is its
         // interface's id too, so what comes back has the methods of a Vtbl.
         let bad = unsafe { CLSIDFromString(id.as_ptr(), &mut class) < 0 || CoCreateInstance(&class, null_mut(), CLSCTX_INPROC_SERVER, &class, &mut p) < 0 };
-        if bad || p.is_null() { Err("The interface's ASIO driver didn't load.".into()) } else { Ok(Driver(p.cast())) }
+        if bad || p.is_null() { Err(Busy("The interface's ASIO driver didn't load.".into())) } else { Ok(Driver(p.cast())) }
     }
 
     fn vtbl(&self) -> &Vtbl {
@@ -196,14 +199,14 @@ enum Kind {
 }
 
 impl Kind {
-    fn of(asio: i32) -> Result<Kind, String> {
+    fn of(asio: i32) -> Result<Kind, Refused> {
         match asio {
             16 => Ok(Kind::I16),
             17 => Ok(Kind::I24),
             18 => Ok(Kind::I32),
             19 => Ok(Kind::F32),
             20 => Ok(Kind::F64),
-            _ => Err("The interface's ASIO driver uses a sample type Tacet doesn't know.".into()),
+            _ => Err(Never("The interface's ASIO driver uses a sample type Tacet doesn't know.".into())),
         }
     }
 
@@ -243,7 +246,9 @@ impl Kind {
 type Process = Box<dyn FnMut(&mut [f32]) + Send>;
 
 /// The most the volume moves per sample: all the way in 10 ms, which nobody hears as a click.
-const STEP: f32 = 1.0 / 480.0;
+fn step(rate: u32) -> f32 {
+    100.0 / rate as f32
+}
 
 /// What the driver's call needs.
 struct Io {
@@ -253,6 +258,7 @@ struct Io {
     outputs: [(Buffer, Kind); 2],
     block: Vec<f32>,
     volume: f32,
+    step: f32,
     process: Process,
 }
 
@@ -270,7 +276,7 @@ impl Io {
         let ending = ENDING.load(Relaxed);
         let to = if ending > 0 { 0.0 } else { f32::from_bits(VOLUME.load(Relaxed)) };
         for x in &mut self.block {
-            self.volume += (to - self.volume).clamp(-STEP, STEP);
+            self.volume += (to - self.volume).clamp(-self.step, self.step);
             *x = if x.is_finite() { (*x * self.volume).clamp(-1.0, 1.0) } else { 0.0 };
         }
         if ending > 0 && self.volume == 0.0 {
@@ -318,6 +324,8 @@ static VOLUME: AtomicU32 = AtomicU32::new(0);
 static ENDING: AtomicU8 = AtomicU8::new(0);
 /// How often the driver called.
 static CALLS: AtomicU32 = AtomicU32::new(0);
+/// The rate it was opened at.
+static RATE: AtomicU32 = AtomicU32::new(0);
 /// Why the driver wants to be opened anew: its delay changed, or something bigger.
 static CHANGED: AtomicU8 = AtomicU8::new(0);
 const DELAY: u8 = 1;
@@ -344,7 +352,7 @@ extern "C" fn switch_time(time: *mut c_void, half: i32, direct: i32) -> *mut c_v
 }
 
 extern "C" fn rate_changed(hz: f64) {
-    if hz != SR as f64 {
+    if hz.round() as u32 != RATE.load(Relaxed) {
         CHANGED.store(RESET, Relaxed);
     }
 }
@@ -369,23 +377,56 @@ extern "C" fn message(what: i32, value: i32, _: *mut c_void, _: *mut f64) -> i32
 // ---------------------------------------------------------------------------------------------
 // The stream
 
+/// Why there's no stream, in one plain sentence.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Refused {
+    /// It may work next time: unplugged, held by another program, not answering.
+    Busy(String),
+    /// Not the way things are set up now.
+    Never(String),
+}
+
+impl From<Refused> for String {
+    fn from((Busy(why) | Never(why)): Refused) -> String {
+        why
+    }
+}
+
 /// Your mic in your headphones, until it's dropped.
 pub struct Stream {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
+    going: Going,
 }
 
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
     running: AtomicBool,
-    delay: AtomicU32,
+}
+
+/// What it came to once it plays.
+#[derive(Clone, Copy, Default)]
+struct Going {
+    size: u16,
+    rate: u32,
+    delay: f32,
 }
 
 impl Stream {
+    /// Samples at a time.
+    pub fn size(&self) -> u16 {
+        self.going.size
+    }
+
+    /// The interface's rate, in Hz.
+    pub fn rate(&self) -> u32 {
+        self.going.rate
+    }
+
     /// Mic to headphones by the driver's own count: its buffers and what it says the interface adds.
     pub fn delay_ms(&self) -> f32 {
-        f32::from_bits(self.shared.delay.load(Relaxed))
+        self.going.delay
     }
 
     /// False once the driver stopped or asked to be opened anew; everything is closed by then.
@@ -403,110 +444,174 @@ impl Drop for Stream {
     }
 }
 
-/// Opens mic to out through their interface's own ASIO driver. mic and out are Windows' names of
-/// the two; channel is which channel of the mic, None its first. process gets each mono block in
-/// place, on the driver's thread, and what it leaves there plays on both sides of out, at the
-/// volume out has in Windows. An error is one plain sentence.
-pub fn open(mic: &str, channel: Option<u16>, out: &str, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
-    let (mic, out) = (mic.to_string(), out.to_string());
+/// The interface's own ASIO driver for this mic on these headphones (class id and name), or why
+/// there's none. From names and the registry alone: nothing is loaded or opened.
+pub fn find(mic: &str, channel: Option<u16>, out: &str) -> Result<(String, String), String> {
+    let com = wasapi::initialize_mta().is_ok();
+    let found = devices(eCapture).and_then(|ins| Ok(route(mic, channel, out, &ends(&ins), &ends(&devices(eRender)?), &drivers())?.0));
+    if com {
+        wasapi::deinitialize();
+    }
+    Ok(found?)
+}
+
+/// What there is to pick from. Loads the driver, so only the helper process may ask.
+pub fn channels(id: &str) -> Result<Channels, String> {
+    let room = Room::enter();
+    Ok(Driver::load(id).and_then(|d| list(&d, &room))?)
+}
+
+fn list(driver: &Driver, room: &Room) -> Result<Channels, Refused> {
+    if !driver.init(room.0) {
+        return Err(Busy(NO_START.into()));
+    }
+    let ([ins, outs], sizes) = driver.channels().zip(driver.sizes()).ok_or(Busy(NO_LIST.into()))?;
+    let names = |all: Vec<(String, i32)>| all.into_iter().map(|(name, _)| name).collect();
+    Ok(Channels { ins: names(ins), outs: names(outs), sizes: [16, 32, 64, 128, 256].into_iter().filter(|&n| allows(sizes, n as i32)).collect() })
+}
+
+const NO_START: &str = "The interface's ASIO driver didn't start. It may be unplugged, or in use by another program.";
+const NO_LIST: &str = "The interface's ASIO driver doesn't say what it has.";
+
+/// Opens mic to out through the ASIO driver with that class id. mic and out are Windows' names of
+/// the two; channel is which channel of the mic, None its first. picks are the driver's own input
+/// and its two outputs, None finds them by their names; size is samples at a time, None chooses.
+/// process is made once the rate is known. It gets each mono block in place, on the driver's thread,
+/// and what it leaves there plays on both sides of out, at the volume out has in Windows.
+pub fn open<P: FnMut(&mut [f32]) + Send + 'static>(
+    mic: &str,
+    channel: Option<u16>,
+    out: &str,
+    id: &str,
+    picks: Option<[u16; 3]>,
+    size: Option<u16>,
+    process: impl FnOnce(u32) -> P + Send + 'static,
+) -> Result<Stream, Refused> {
+    let (mic, out, id) = (mic.to_string(), out.to_string(), id.to_string());
     let plan = move || {
-        let (ins, outs) = (endpoints(eCapture)?, endpoints(eRender)?);
-        let names = |all: &[(String, IMMDevice)]| all.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-        let (id, mic, spot) = route(&mic, channel, &out, &names(&ins), &names(&outs), &drivers())?;
-        let device = outs.into_iter().find(|(n, _)| *n == out).map(|(_, d)| d);
-        let volume = windows_volume(&device.ok_or("The headphones aren't connected.")?)?;
-        Ok(Plan { driver: Driver::load(&id)?, mic, out: spot, volume })
+        let mut driver = drivers();
+        driver.retain(|d| d.0 == id);
+        if driver.is_empty() {
+            return Err(Never("That ASIO driver isn't installed any more.".into()));
+        }
+        let outs = devices(eRender)?;
+        let to = match picks {
+            Some(p) => Where::Picked(p.map(usize::from)),
+            None => {
+                let (_, mic, out) = route(&mic, channel, &out, &ends(&devices(eCapture)?), &ends(&outs), &driver)?;
+                Where::Named(mic, out)
+            }
+        };
+        let device = outs.iter().find(|(n, _)| *n == out).ok_or_else(|| gone(&out))?;
+        let volume = windows_volume(&device.1).ok_or(Busy(NO_VOLUME.into()))?;
+        Ok(Plan { driver: Driver::load(&id)?, to, size, volume })
     };
     start(plan, process)
 }
 
 struct Plan {
     driver: Driver,
-    mic: Spot,
-    out: Spot,
+    to: Where,
+    size: Option<u16>,
     volume: Box<dyn Fn() -> Option<f32>>,
 }
 
-fn start(plan: impl FnOnce() -> Result<Plan, String> + Send + 'static, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
+/// The input and the two outputs among the driver's channels.
+enum Where {
+    Named(Spot, Spot),
+    Picked([usize; 3]),
+}
+
+impl Where {
+    fn find(&self, ins: &[(String, i32)], outs: &[(String, i32)]) -> Result<[usize; 3], Refused> {
+        match *self {
+            Where::Named(ref mic, ref out) => Ok([mic.find(ins, 0)?, out.find(outs, 0)?, out.find(outs, 1)?]),
+            Where::Picked([i, l, r]) if i >= ins.len() || l.max(r) >= outs.len() => Err(Never("The interface doesn't have the channels you picked.".into())),
+            Where::Picked([_, l, r]) if l == r => Err(Never("Pick two different outputs, left and right.".into())),
+            Where::Picked(all) => Ok(all),
+        }
+    }
+}
+
+fn start<P: FnMut(&mut [f32]) + Send + 'static>(plan: impl FnOnce() -> Result<Plan, Refused> + Send + 'static, process: impl FnOnce(u32) -> P + Send + 'static) -> Result<Stream, Refused> {
     let shared = Arc::new(Shared::default());
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let theirs = shared.clone();
     let body = move || {
         let room = Room::enter();
-        if let Err(e) = plan().and_then(|p| run(p, Box::new(process), &room, &theirs, &tx)) {
+        if let Err(e) = plan().and_then(|p| run(p, |rate| Box::new(process(rate)), &room, &theirs, &tx)) {
             let _ = tx.send(Err(e));
         }
     };
-    let thread = std::thread::Builder::new().name("micclean asio".into()).spawn(body).map_err(|e| e.to_string())?;
-    let stream = Stream { shared, thread: Some(thread) };
+    let thread = std::thread::Builder::new().name("micclean asio".into()).spawn(body).map_err(|e| Busy(e.to_string()))?;
+    let mut stream = Stream { shared, thread: Some(thread), going: Going::default() };
     // A driver can sit on a message box of its own. Then nobody waits for it: its thread closes
     // everything again when it gets that far.
     match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(r) => r.map(|()| stream),
+        Ok(going) => {
+            stream.going = going?;
+            Ok(stream)
+        }
         Err(_) => {
-            let mut stream = stream;
             stream.thread = None;
-            Err("The interface's ASIO driver doesn't answer.".into())
+            Err(Busy("The interface's ASIO driver doesn't answer.".into()))
         }
     }
 }
 
 /// Everything from the driver's start to its end, on the one thread its objects live on.
-fn run(plan: Plan, process: Process, room: &Room, shared: &Shared, ready: &SyncSender<Result<(), String>>) -> Result<(), String> {
-    let Plan { driver, mic, out, volume } = plan;
+fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &Shared, ready: &SyncSender<Result<Going, Refused>>) -> Result<(), Refused> {
+    let Plan { driver, to, size, volume } = plan;
     if !driver.init(room.0) {
-        return Err("The interface's ASIO driver didn't start.".into());
+        return Err(Busy(NO_START.into()));
     }
-    match driver.rate() {
-        Some(hz) if hz == SR as f64 => {}
-        Some(hz) if hz > 0.0 => return Err(format!("The interface runs at {hz:.0} Hz, not at {SR} Hz.")),
-        _ => return Err("The interface's ASIO driver doesn't say its sample rate.".into()),
-    }
-    let [ins, outs] = driver.channels().ok_or("The interface's ASIO driver doesn't list its channels.")?;
-    let (i, left, right) = (mic.find(&ins, 0)?, out.find(&outs, 0)?, out.find(&outs, 1)?);
-    let kinds = [Kind::of(ins[i].1)?, Kind::of(outs[left].1)?, Kind::of(outs[right].1)?];
-    let sizes = sizes(driver.sizes().ok_or("The interface's ASIO driver doesn't say its buffer sizes.")?);
-    if sizes.is_empty() {
-        return Err("The interface's ASIO buffer can't be made small enough.".into());
-    }
-    VOLUME.store(volume().ok_or(NO_VOLUME)?.to_bits(), Relaxed);
+    let rate = match driver.rate().map(|hz| hz.round() as u32) {
+        Some(hz @ 44100..=192000) => hz,
+        Some(hz) if hz > 0 => return Err(Busy(format!("The interface runs at {hz} Hz. This needs 44100 to 192000."))),
+        _ => return Err(Busy("The interface's ASIO driver doesn't say its sample rate.".into())),
+    };
+    let ([ins, outs], allowed) = driver.channels().zip(driver.sizes()).ok_or(Busy(NO_LIST.into()))?;
+    let at = to.find(&ins, &outs)?;
+    let kinds = [Kind::of(ins[at[0]].1)?, Kind::of(outs[at[1]].1)?, Kind::of(outs[at[2]].1)?];
+    let sizes = sizes(allowed, size, rate)?;
+    VOLUME.store(volume().ok_or(Busy(NO_VOLUME.into()))?.to_bits(), Relaxed);
     // It took so long that nobody waits any more.
     if shared.stop.load(Relaxed) {
         return Ok(());
     }
 
     let open = Open::claim(driver)?;
-    let buffer = |input, channel| Buffer { input, channel: channel as i32, halves: [null_mut(); 2] };
-    let mut buffers = [buffer(1, i), buffer(0, left), buffer(0, right)];
-    let size = sizes.into_iter().find(|&n| open.driver.create(&mut buffers, n)).ok_or("The interface's ASIO driver refused its buffers.")?;
+    RATE.store(rate, Relaxed);
+    let mut buffers = [0, 1, 2].map(|n| Buffer { input: (n == 0) as i32, channel: at[n] as i32, halves: [null_mut(); 2] });
+    let size = sizes.into_iter().find(|&n| open.driver.create(&mut buffers, n)).ok_or(Busy("The interface's ASIO driver refused its buffers. Another program may be using it.".into()))?;
     if buffers.iter().any(|b| b.halves.contains(&null_mut())) {
         open.driver.dispose();
-        return Err("The interface's ASIO driver gave no buffers.".into());
+        return Err(Never("The interface's ASIO driver gave no buffers.".into()));
     }
     let [input, l, r] = std::array::from_fn(|n| (buffers[n], kinds[n]));
-    let io = Io { driver: open.driver.0, posts: open.driver.output_ready(), input, outputs: [l, r], block: vec![0.0; size as usize], volume: 0.0, process };
+    let (posts, process) = (open.driver.output_ready(), process(rate));
+    let io = Io { driver: open.driver.0, posts, input, outputs: [l, r], block: vec![0.0; size as usize], volume: 0.0, step: step(rate), process };
     io.silence();
     // SAFETY: OURS until the next line.
     unsafe { *IO.0.get() = Some(io) };
     STATE.store(READY, Release);
 
     if !open.driver.start() {
-        return Err("The interface's ASIO driver didn't start.".into());
+        return Err(Busy(NO_START.into()));
     }
     let since = Instant::now();
     while CALLS.load(Relaxed) == 0 {
         if since.elapsed() > QUIET {
-            return Err("The interface's ASIO driver started, but no sound comes.".into());
+            return Err(Busy("The interface's ASIO driver started, but no sound comes.".into()));
         }
         pump(Duration::from_millis(5));
     }
     // One that gives no number has at least a buffer each way.
     let samples = open.driver.latency().unwrap_or(2 * size);
-    shared.delay.store((samples as f32 * 1000.0 / SR).to_bits(), Relaxed);
     // Some tell of a new delay on every start: that one was just read.
     let _ = CHANGED.compare_exchange(DELAY, 0, Relaxed, Relaxed);
     shared.running.store(true, Release);
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(Going { size: size as u16, rate, delay: samples as f32 * 1000.0 / rate as f32 }));
 
     // An interface that's unplugged often just stops calling.
     let (mut calls, mut since) = (0, Instant::now());
@@ -533,8 +638,8 @@ struct Open {
 }
 
 impl Open {
-    fn claim(driver: Driver) -> Result<Open, String> {
-        STATE.compare_exchange(FREE, OURS, Acquire, Relaxed).map_err(|_| "Tacet has an ASIO driver open already.")?;
+    fn claim(driver: Driver) -> Result<Open, Refused> {
+        STATE.compare_exchange(FREE, OURS, Acquire, Relaxed).map_err(|_| Busy("Tacet has an ASIO driver open already.".into()))?;
         ENDING.store(0, Relaxed);
         CALLS.store(0, Relaxed);
         CHANGED.store(0, Relaxed);
@@ -611,32 +716,51 @@ fn pump(time: Duration) {
     }
 }
 
-/// The buffer sizes to ask for, best first: 64 samples or the next the driver has, else the one it
-/// prefers. None over 256: this is here to be fast.
-fn sizes([min, max, preferred, step]: [i32; 4]) -> Vec<i32> {
-    let mut n = if step == 0 && min != max { preferred } else { min };
-    while (1..64).contains(&n) {
-        let next = if step < 0 { n * 2 } else { n.saturating_add(step) };
-        if step == 0 || next > max {
-            break;
-        }
-        n = next;
+/// Whether the driver takes so many samples at a time. Drivers list their smallest, largest and
+/// preferred size and the step between them, -1 for doubling.
+fn allows([min, max, preferred, step]: [i32; 4], n: i32) -> bool {
+    n > 0 && n == preferred
+        || min > 0
+            && (min..=max).contains(&n)
+            && match step {
+                ..0 => n % min == 0 && (n / min).count_ones() == 1,
+                0 => min == max,
+                _ => (n - min) % step == 0,
+            }
+}
+
+/// The buffer sizes to ask for, best first: the one picked, or the one the driver prefers when
+/// that's quick, because another could change what every program on the interface gets. Else 64
+/// samples or the next it takes, then 128, then what it prefers if that will do. Twice that at 96 kHz
+/// and four times at 192, which takes as long.
+fn sizes(all: [i32; 4], picked: Option<u16>, rate: u32) -> Result<Vec<i32>, Refused> {
+    if let Some(n) = picked {
+        return if allows(all, n as i32) { Ok(vec![n as i32]) } else { Err(Never(format!("The interface doesn't take {n} samples at a time."))) };
     }
-    let mut all = vec![n, preferred];
-    all.dedup();
-    all.retain(|n| (1..=256).contains(n));
-    all
+    let k = if rate > 96000 { 4 } else if rate > 48000 { 2 } else { 1 };
+    let preferred = all[2];
+    if (1..=128 * k).contains(&preferred) {
+        return Ok(vec![preferred]);
+    }
+    let mut ask: Vec<_> = (64 * k..=256 * k).find(|&n| allows(all, n)).into_iter().chain([128 * k, preferred].into_iter().filter(|&n| n <= 256 * k && allows(all, n))).collect();
+    ask.dedup();
+    if ask.is_empty() { Err(Never("The interface's buffer is too large to be quick. Set a smaller buffer in its own panel.".into())) } else { Ok(ask) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Which driver, which channels
 
-/// Drivers on top of Windows' own sound or of another program: no faster, and some take the device
-/// away from everything else.
+/// Drivers on top of Windows' own sound or of another program, and mixers: no faster, and some take
+/// the device away from everything else. Microsoft's own cuts the mic off for a moment when it opens.
 const WRAPPERS: &[&str] = &[
-    "asio4all", "asiobridge", "asiolink", "audiorouter", "builtin", "directx", "flexasio", "flstudio", "generic", "hificable", "jackrouter", "koordasio", "realtek", "vbaudio", "vbcable", "vbmatrix", "virtual",
-    "voicemeeter", "wasapi",
+    "asio4all", "asiobridge", "asiolink", "audiorouter", "builtin", "directx", "fenderuniversal", "flexasio", "flstudio", "generic", "hificable", "jackrouter", "koordasio", "magix", "microsoft", "multiclient",
+    "multimedia", "realtek", "rearoute", "vbaudio", "vbcable", "vbmatrix", "virtual", "voicemeeter", "wasapi", "wavelink", "wineasio",
 ];
+
+fn wrapper(driver: &str) -> bool {
+    let plain = words(driver).concat();
+    WRAPPERS.iter().any(|w| plain.contains(w))
+}
 
 /// Words in names that don't tell one maker or model from another.
 const COMMON: &[&str] = &[
@@ -645,11 +769,12 @@ const COMMON: &[&str] = &[
     "two", "universal", "usb", "wireless",
 ];
 
-/// Runs of letters and runs of digits, in small letters: "UR22mkII" is ur, 22, mkii.
+/// Runs of letters and runs of digits, in small letters: "UR22mkII" is ur, 22, mkii. Some makers
+/// write themselves RØDE in one place and RODE in another.
 fn words(s: &str) -> Vec<String> {
     let mut all: Vec<String> = vec![];
     let mut last = ' ';
-    for c in s.to_lowercase().chars() {
+    for c in s.to_lowercase().replace('ø', "o").chars() {
         if c.is_alphanumeric() {
             if last.is_alphanumeric() && last.is_ascii_digit() == c.is_ascii_digit() {
                 all.last_mut().unwrap().push(c);
@@ -685,41 +810,88 @@ fn unit(u: &str) -> &str {
 
 /// Whether a driver by its name belongs to that interface.
 fn fits(unit: &str, driver: &str) -> bool {
-    let theirs = words(driver);
-    let plain = driver.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "");
-    let telling = |w: &String| w.chars().count() > 2 && !w.as_bytes()[0].is_ascii_digit() && !COMMON.contains(&w.as_str());
-    !WRAPPERS.iter().any(|w| plain.contains(w)) && words(unit).iter().any(|w| telling(w) && theirs.contains(w))
+    let (ours, theirs) = (words(self::unit(unit)), words(driver));
+    let number = |w: &String| w.as_bytes()[0].is_ascii_digit();
+    let telling = |w: &String| w.chars().count() > 2 && !number(w) && !COMMON.contains(&w.as_str());
+    let says = theirs.join(" ");
+    // Two makers whose drivers have names of their own.
+    let known = match ours.first().map(String::as_str) {
+        Some("ssl") => says.starts_with("solid state logic"),
+        Some("studio") => ours.get(1).is_some_and(number) && says.starts_with("studio usb asio"),
+        _ => false,
+    };
+    known || ours.iter().any(|w| telling(w) && theirs.contains(w))
 }
 
-/// The driver's class id, and where to find the mic and the headphones among its channels. ins and
-/// outs are Windows' names of all there are, drivers each one's name and class id.
-fn route(mic: &str, channel: Option<u16>, out: &str, ins: &[String], outs: &[String], drivers: &[(String, String)]) -> Result<(String, Spot, Spot), String> {
-    let apart = "The mic and the headphones aren't on the same audio interface.";
-    let (m, o) = split(mic).zip(split(out)).ok_or(apart)?;
-    let name = unit(m.1);
-    if name != unit(o.1) {
-        return Err(apart.into());
+/// One of Windows' devices.
+struct End {
+    name: String,
+    /// "Line 1/2 (2- Maker Model)": what's before the brackets, and in them.
+    label: String,
+    unit: String,
+    /// What it's plugged in as, the same for all devices of one interface: some name theirs
+    /// differently. The unit where Windows doesn't say.
+    thing: String,
+    /// What Windows found it on: "USB", "PCI", or a driver's own like "TUSBAUDIO_ENUM".
+    bus: String,
+}
+
+impl End {
+    fn new(name: &str, container: &str, bus: &str) -> End {
+        let (label, unit) = split(name).unwrap_or((name, name));
+        // This one is the PC itself, with everything that's built in or only made up.
+        let known = !container.is_empty() && !container.to_lowercase().contains("0000-0000-ffff-ffffffffffff");
+        End { name: name.into(), label: label.into(), unit: unit.into(), thing: if known { container } else { unit }.into(), bus: bus.to_lowercase() }
     }
-    let mut fit: Vec<_> = drivers.iter().filter(|(d, _)| fits(name, d)).collect();
-    fit.sort_by(|a, b| a.1.cmp(&b.1));
-    fit.dedup_by(|a, b| a.1 == b.1);
-    let (driver, id) = match fit[..] {
+
+    /// Whether that driver is for the same maker's interface on another bus: some install both.
+    fn elsewhere(&self, driver: &str) -> bool {
+        let other: &[&str] = if self.bus.contains("usb") {
+            &["thunderbolt", "pcie"]
+        } else if self.bus.contains("pci") {
+            &["usb"]
+        } else {
+            &[]
+        };
+        words(driver).iter().any(|w| other.contains(&w.as_str()))
+    }
+}
+
+fn gone(name: &str) -> Refused {
+    Busy(format!("{name} isn't connected."))
+}
+
+/// The driver (class id and name), and where to find the mic and the headphones among its channels.
+/// ins and outs are all devices there are, drivers what's installed.
+fn route(mic: &str, channel: Option<u16>, out: &str, ins: &[End], outs: &[End], drivers: &[(String, String)]) -> Result<((String, String), Spot, Spot), Refused> {
+    let one = |name: &str, all: &[End]| match all.iter().enumerate().filter(|(_, e)| e.name == name).collect::<Vec<_>>()[..] {
+        [(i, _)] => Ok(i),
+        [] => Err(gone(name)),
+        _ => Err(Never(format!("It isn't certain which device {name} is."))),
+    };
+    let (m, o) = (&ins[one(mic, ins)?], &outs[one(out, outs)?]);
+    let name = unit(&m.unit);
+    if m.thing != o.thing && name != unit(&o.unit) {
+        return Err(Never("The mic and the headphones aren't on the same audio interface.".into()));
+    }
+    let mut fit: Vec<_> = drivers.iter().filter(|(_, d)| (fits(&m.unit, d) || fits(&o.unit, d)) && !m.elsewhere(d)).collect();
+    fit.sort();
+    fit.dedup_by(|a, b| a.0 == b.0);
+    let driver = match fit[..] {
         [one] => one,
-        [] => return Err(format!("{name} has no ASIO driver of its own here.")),
-        _ => return Err(format!("More than one ASIO driver could be the one of {name}.")),
+        [] => return Err(Never(format!("{name} has no ASIO driver of its own here."))),
+        _ => return Err(Never(format!("More than one ASIO driver could be the one of {name}."))),
     };
-    let spot = |(label, unit): (&str, &str), full: &str, all: &[String], channel| {
-        if all.iter().filter(|n| *n == full).count() != 1 {
-            return Err(format!("It isn't certain which device {full} is."));
-        }
-        // The driver could belong to either of two, and its channels don't say which.
-        let of_driver = all.iter().filter_map(|n| split(n)).map(|(_, u)| u).filter(|u| fits(u, driver));
-        if of_driver.clone().collect::<HashSet<_>>().len() > 1 {
-            return Err(format!("More than one interface could belong to {driver}."));
-        }
-        Ok(Spot { label: label.into(), channel, only: of_driver.filter(|u| *u == unit).count() == 1 })
+    // The driver could belong to either of two, and its channels don't say which.
+    if ins.iter().chain(outs).filter(|e| fits(&e.unit, &driver.1)).chain([m, o]).map(|e| &e.thing).collect::<HashSet<_>>().len() > 1 {
+        return Err(Never(format!("More than one interface could belong to {}.", driver.1)));
+    }
+    let spot = |e: &End, all: &[End], channel| {
+        let s = Spot { label: e.label.clone(), channel, only: all.iter().filter(|x| x.thing == e.thing).count() == 1 };
+        // Neither the only one nor numbered: the driver's own names won't tell either.
+        if s.only || numbered(&s.label).1 > 0 { Ok(s) } else { Err(s.unsure()) }
     };
-    Ok((id.clone(), spot(m, mic, ins, channel.unwrap_or(0) as usize)?, spot(o, out, outs, 0)?))
+    Ok((driver.clone(), spot(m, ins, channel.unwrap_or(0) as usize)?, spot(o, outs, 0)?))
 }
 
 /// A channel of one of Windows' devices.
@@ -732,22 +904,25 @@ struct Spot {
 }
 
 impl Spot {
+    fn unsure(&self) -> Refused {
+        Never(format!("It isn't certain which of the ASIO driver's channels {} is.", self.label))
+    }
+
     /// The driver's channel that this one, or the one so many after it, is. An error when that
     /// isn't certain: the wrong output could be loudspeakers.
-    fn find(&self, names: &[(String, i32)], after: usize) -> Result<usize, String> {
+    fn find(&self, names: &[(String, i32)], after: usize) -> Result<usize, Refused> {
         let n = self.channel + after;
-        let unsure = || format!("The interface's ASIO driver doesn't say clearly which of its channels is {}.", self.label);
         let (what, first, last) = numbered(&self.label);
         let mut hits = (0..names.len()).filter(|&i| first > 0 && first + n <= last && numbered(&names[i].0) == (what.clone(), first + n, first + n));
         match (hits.next(), hits.next()) {
             (Some(i), None) => return Ok(i),
-            (Some(_), _) => return Err(unsure()),
+            (Some(_), _) => return Err(self.unsure()),
             _ => {}
         }
         // The only device there is starts at the driver's first channel. Unless it's named for
         // later or for fewer ones, or it's a headphone output beside others.
         let phones = self.label.to_lowercase().contains("phones") && names.len() > 2;
-        if self.only && first < 2 && (last <= first || n < last) && !phones && n < names.len() { Ok(n) } else { Err(unsure()) }
+        if self.only && first < 2 && (last <= first || n < last) && !phones && n < names.len() { Ok(n) } else { Err(self.unsure()) }
     }
 }
 
@@ -774,8 +949,8 @@ fn numbered(name: &str) -> (String, usize, usize) {
     }
 }
 
-/// The ASIO drivers installed here: name and class id.
-fn drivers() -> Vec<(String, String)> {
+/// The ASIO drivers installed here that belong to a device: class id and name.
+pub fn drivers() -> Vec<(String, String)> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW};
     let text = |w: &[u16]| String::from_utf16_lossy(w.split(|&c| c == 0).next().unwrap_or_default());
     let (mut all, mut key) = (vec![], null_mut());
@@ -792,17 +967,18 @@ fn drivers() -> Vec<(String, String)> {
             }
             let (mut id, mut size) = ([0u16; 64], 128);
             if RegGetValueW(key, name.as_ptr(), w!("CLSID"), RRF_RT_REG_SZ, null_mut(), id.as_mut_ptr().cast(), &mut size) == 0 {
-                all.push((text(&name), text(&id)));
+                all.push((text(&id), text(&name)));
             }
         }
         RegCloseKey(key);
     }
+    all.retain(|(_, name)| !wrapper(name));
     all
 }
 
 /// Windows' devices in one direction with their names. The ones switched off or without a plug
 /// count too: the driver has their channels all the same.
-fn endpoints(flow: EDataFlow) -> Result<Vec<(String, IMMDevice)>, String> {
+fn devices(flow: EDataFlow) -> Result<Vec<(String, IMMDevice)>, Refused> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     let list = || -> Result<Vec<(String, IMMDevice)>, wasapi::WasapiError> {
         let states = DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0);
@@ -813,17 +989,28 @@ fn endpoints(flow: EDataFlow) -> Result<Vec<(String, IMMDevice)>, String> {
             (0..all.GetCount()?).map(|i| all.Item(i).map_err(Into::into).and_then(|d| Ok((wasapi::Device::from_immdevice(d.clone())?.get_friendlyname()?, d)))).collect()
         }
     };
-    list().map_err(|e| format!("Windows didn't list its audio devices ({e})."))
+    list().map_err(|e| Busy(format!("Windows didn't list its audio devices ({e}).")))
+}
+
+fn ends(all: &[(String, IMMDevice)]) -> Vec<End> {
+    use windows::Win32::System::Com::{STGM_READ, StructuredStorage::PropVariantToString};
+    let text = |d: &IMMDevice, key: &PROPERTYKEY| {
+        let mut s = [0; 128];
+        // SAFETY: a live device; the text is cut to the length of s and ends in a zero.
+        let _ = unsafe { d.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(key)).and_then(|v| PropVariantToString(&v, &mut s)) };
+        String::from_utf16_lossy(s.split(|&c| c == 0).next().unwrap_or_default())
+    };
+    all.iter().map(|(name, d)| End::new(name, &text(d, &PKEY_Device_ContainerId), &text(d, &PKEY_Device_EnumeratorName))).collect()
 }
 
 const NO_VOLUME: &str = "Windows doesn't say how loud the headphones are.";
 
 /// How loud the output is turned up in Windows, 0 when muted. Its mixer isn't in the way here, so
 /// without this the mic would come out at full level however far down the slider is.
-fn windows_volume(device: &IMMDevice) -> Result<Box<dyn Fn() -> Option<f32>>, String> {
+fn windows_volume(device: &IMMDevice) -> Option<Box<dyn Fn() -> Option<f32>>> {
     // SAFETY: a live device, and the volume stays on this thread, as in the calls below.
-    let v: IAudioEndpointVolume = unsafe { device.Activate(windows::Win32::System::Com::CLSCTX_ALL, None) }.map_err(|_| NO_VOLUME)?;
-    Ok(Box::new(move || {
+    let v: IAudioEndpointVolume = unsafe { device.Activate(windows::Win32::System::Com::CLSCTX_ALL, None) }.ok()?;
+    Some(Box::new(move || {
         // SAFETY: as above; both only read.
         let (muted, db) = unsafe { (v.GetMute().ok()?.as_bool(), v.GetMasterVolumeLevel().ok()?) };
         Some(if muted { 0.0 } else { 10f32.powf(db.min(0.0) / 20.0) })
@@ -837,74 +1024,114 @@ mod tests {
     use std::sync::atomic::{AtomicPtr, AtomicUsize};
     use std::sync::{Mutex, MutexGuard};
 
-    /// The driver whose name goes with that interface, if just one does.
-    fn picked<'a>(unit: &str, drivers: &[&'a str]) -> Option<&'a str> {
-        let all: Vec<_> = drivers.iter().enumerate().map(|(i, d)| (d.to_string(), i.to_string())).collect();
+    fn named(all: &[&str]) -> Vec<(String, String)> {
+        all.iter().filter(|d| !wrapper(d)).map(|d| (format!("{{{d}}}"), d.to_string())).collect()
+    }
+
+    /// The driver whose name goes with that interface on that bus, if just one does.
+    fn picked(unit: &str, bus: &str, drivers: &[&str]) -> Option<String> {
         let (mic, out) = (format!("Mic ({unit})"), format!("Speakers ({unit})"));
-        let (id, ..) = route(&mic, None, &out, std::slice::from_ref(&mic), std::slice::from_ref(&out), &all).ok()?;
-        Some(drivers[id.parse::<usize>().unwrap()])
+        let end = |name| [End::new(name, "", bus)];
+        Some(route(&mic, None, &out, &end(&mic), &end(&out), &named(drivers)).ok()?.0.1)
     }
 
     #[test]
     fn a_driver_is_picked_by_its_name() {
         // As they are all on one PC: none may answer for another's interface.
         let drivers = [
-            "ASIO Fireface USB", "ASIO4ALL v2", "AudioBox ASIO Driver", "BEHRINGER USB AUDIO", "FL Studio ASIO", "FlexASIO", "Focusrite USB ASIO", "Generic Low Latency ASIO Driver", "Komplete Audio ASIO Driver",
-            "M-Track Solo and Duo ASIO", "Mackie Onyx Producer ASIO", "MOTU M Series", "Realtek ASIO", "SSL USB ASIO", "Steinberg built-in ASIO Driver", "TASCAM US-2x2 4x4 ASIO", "UMC ASIO Driver", "Universal Audio Thunderbolt",
-            "Voicemeeter Virtual ASIO", "Yamaha Steinberg USB ASIO", "ZOOM UAC-2 ASIO Driver", "iConnectivity USB Audio",
+            "ASIO Fireface USB", "ASIO4ALL v2", "Audient USB Audio ASIO Driver", "AudioBox ASIO Driver", "BEHRINGER USB AUDIO", "FL Studio ASIO", "FlexASIO", "Focusrite Thunderbolt ASIO", "Focusrite USB ASIO",
+            "Generic Low Latency ASIO Driver", "GoXLR ASIO Driver", "GT-1", "KATANA", "Komplete Audio ASIO Driver", "M-Audio M-Track Solo and Duo ASIO", "Mackie ASIO Driver", "MiniFuse ASIO Driver", "MOTU M Series",
+            "Realtek ASIO", "RODE AI-1 ASIO Driver", "RODECaster ASIO Driver", "Solid State Logic ASIO Driver", "Steinberg built-in ASIO Driver", "Studio USB ASIO Driver", "UMC ASIO Driver",
+            "Universal Audio Apollo Twin USB", "Voicemeeter Virtual ASIO", "Yamaha Steinberg Thunderbolt", "Yamaha Steinberg USB ASIO", "ZOOM U-22 ASIO Driver", "iConnectivity USB Audio",
         ];
         for (unit, driver) in [
-            ("Focusrite USB Audio", Some("Focusrite USB ASIO")),
-            ("2- Focusrite USB Audio", Some("Focusrite USB ASIO")),
-            ("Steinberg UR22mkII", Some("Yamaha Steinberg USB ASIO")),
-            ("Yamaha AG06MK2", Some("Yamaha Steinberg USB ASIO")),
-            ("RME Fireface UC", Some("ASIO Fireface USB")),
-            ("MOTU M2", Some("MOTU M Series")),
-            ("AudioBox USB 96", Some("AudioBox ASIO Driver")),
-            ("Komplete Audio 6 MK2", Some("Komplete Audio ASIO Driver")),
-            ("BEHRINGER USB AUDIO", Some("BEHRINGER USB AUDIO")),
-            ("UMC204HD 192k", Some("UMC ASIO Driver")),
-            ("SSL 2+ USB Audio Device", Some("SSL USB ASIO")),
-            ("3- ZOOM UAC-2 Driver", Some("ZOOM UAC-2 ASIO Driver")),
-            ("TASCAM US-2x2", Some("TASCAM US-2x2 4x4 ASIO")),
+            ("Focusrite USB Audio", "Focusrite USB ASIO"),
+            ("2- Focusrite USB Audio", "Focusrite USB ASIO"),
+            ("Steinberg UR22mkII ", "Yamaha Steinberg USB ASIO"),
+            ("Yamaha AG03MK2", "Yamaha Steinberg USB ASIO"),
+            ("RME Fireface UCX", "ASIO Fireface USB"),
+            ("MOTU M Series", "MOTU M Series"),
+            ("AudioBox 22VSL", "AudioBox ASIO Driver"),
+            ("3- Studio 24c", "Studio USB ASIO Driver"),
+            ("2- Komplete Audio 6 MK2", "Komplete Audio ASIO Driver"),
+            ("BEHRINGER USB AUDIO", "BEHRINGER USB AUDIO"),
+            ("UMC204HD 192k", "UMC ASIO Driver"),
+            ("SSL 2+", "Solid State Logic ASIO Driver"),
+            ("Audient iD24", "Audient USB Audio ASIO Driver"),
+            ("2- MiniFuse 2", "MiniFuse ASIO Driver"),
+            ("TC-Helicon GoXLR", "GoXLR ASIO Driver"),
+            ("RODECaster Duo Main Multitrack", "RODECaster ASIO Driver"),
+            ("RØDECaster Pro II", "RODECaster ASIO Driver"),
+            ("KATANA", "KATANA"),
             // Only words every maker uses, or only a model's word on another maker's driver.
-            ("Scarlett Solo USB", None),
-            ("USB Audio Device", None),
-            ("USB Audio CODEC", None),
-            ("High Definition Audio Device", None),
-            ("Thunderbolt Audio", None),
+            ("Scarlett Solo USB", ""),
+            ("USB Audio Device", ""),
+            ("USB Audio CODEC", ""),
+            ("High Definition Audio Device", ""),
+            ("Thunderbolt Audio", ""),
+            ("Studio Display", ""),
             // No driver of their own, whatever is installed around them.
-            ("Realtek(R) Audio", None),
-            ("Realtek High Definition Audio", None),
-            ("VB-Audio Voicemeeter VAIO", None),
-            ("VB-Audio Virtual Cable", None),
-            ("FL Studio", None),
-            ("Blue Snowball", None),
-            ("NVIDIA High Definition Audio", None),
-            ("", None),
+            ("Elgato Wave:3", ""),
+            ("Shure MV7", ""),
+            ("Realtek(R) Audio", ""),
+            ("VB-Audio Voicemeeter VAIO", ""),
+            ("VB-Audio Virtual Cable", ""),
+            ("FL Studio", ""),
+            ("Blue Snowball", ""),
+            ("NVIDIA High Definition Audio", ""),
+            ("", ""),
         ] {
-            assert_eq!(picked(unit, &drivers), driver, "{unit}");
+            assert_eq!(picked(unit, "USB", &drivers).unwrap_or_default(), driver, "{unit}");
         }
-        assert_eq!(picked("Focusrite USB Audio", &["Focusrite USB ASIO", "Focusrite Thunderbolt ASIO"]), None, "two that fit");
+        // The same maker on another bus, and a bus that only the maker's driver knows.
+        for (unit, bus, driver) in [
+            ("Focusrite USB Audio", "TUSBAUDIO_ENUM", Some("Focusrite USB ASIO")),
+            ("Focusrite Audio", "PCI", Some("Focusrite Thunderbolt ASIO")),
+            ("Focusrite Audio", "SOMETHING", None),
+            ("Steinberg Audio", "PCI", Some("Yamaha Steinberg Thunderbolt")),
+            ("Universal Audio Thunderbolt WDM", "PCI", None),
+        ] {
+            assert_eq!(picked(unit, bus, &drivers).as_deref(), driver, "{unit} on {bus}");
+        }
+        assert_eq!(picked("MOTU M Series", "USB", &["MOTU M Series", "MOTU Pro Audio"]), None, "two that fit");
+        for d in ["Microsoft USB ASIO", "ReaRoute ASIO (x64)", "Fender Universal ASIO", "MAGIX Low Latency 2016", "JackRouter", "VB-Matrix VASIO-8", "Wave Link ASIO"] {
+            assert!(wrapper(d), "{d}");
+        }
     }
 
     #[test]
     fn an_unclear_route_is_refused() {
-        let s = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let drivers = [("Maker USB ASIO".to_string(), "{1}".to_string()), ("Maker ASIO".to_string(), "{1}".to_string())];
-        let to = |mic: &str, out: &str, ins: &[&str], outs: &[&str]| route(mic, Some(1), out, &s(ins), &s(outs), &drivers).map(|(id, m, o)| (id, m.channel, m.only, o.channel, o.only));
+        let drivers = [("{1}".to_string(), "Maker USB ASIO".to_string()), ("{1}".to_string(), "Maker ASIO".to_string())];
+        // A name, and which thing it's on.
+        type Names<'a> = &'a [(&'a str, &'a str)];
+        let to = |mic: &str, out: &str, ins: Names, outs: Names| {
+            let ends = |all: Names| all.iter().map(|(name, thing)| End::new(name, thing, "USB")).collect::<Vec<_>>();
+            route(mic, Some(1), out, &ends(ins), &ends(outs), &drivers).map(|(d, m, o)| (d.0, m.channel, m.only, o.channel, o.only))
+        };
+        let on = |ins: Names, outs: Names| to(ins[0].0, outs[0].0, ins, outs);
+        let (mic, out) = (("Mic (Maker X)", ""), ("Out (Maker X)", ""));
         // The same driver under two names is one driver.
-        let ok = to("Line 1/2 (Maker X)", "Out (Maker X)", &["Line 1/2 (Maker X)", "Line 3/4 (Maker X)", "Mic (Other)"], &["Out (Maker X)", "Out (Other)"]);
-        assert_eq!(ok, Ok(("{1}".into(), 1, false, 0, true)));
-        let on = |mic, out, ins: &[&str], outs: &[&str]| to(mic, out, ins, outs).unwrap_err();
-        assert!(on("Mic (Maker X)", "Out (Other)", &["Mic (Maker X)"], &["Out (Other)"]).contains("same audio interface"));
-        assert!(on("Mic", "Out", &["Mic"], &["Out"]).contains("same audio interface"));
-        assert!(on("Mic (Other)", "Out (Other)", &["Mic (Other)"], &["Out (Other)"]).contains("no ASIO driver"));
-        assert!(on("Mic (Maker X)", "Out (Maker X)", &[], &["Out (Maker X)"]).contains("isn't certain which"));
-        assert!(on("Mic (Maker X)", "Out (Maker X)", &["Mic (Maker X)", "Mic (Maker X)"], &["Out (Maker X)"]).contains("isn't certain which"));
-        // Two of one maker, whose driver doesn't say whose channels it lists.
-        assert!(on("Mic (Maker X)", "Out (Maker X)", &["Mic (Maker X)", "Mic (2- Maker X)"], &["Out (Maker X)"]).contains("More than one interface"));
-        assert!(on("Mic (Maker X)", "Out (Maker X)", &["Mic (Maker X)"], &["Out (Maker X)", "Out (Maker Y)"]).contains("More than one interface"));
+        assert_eq!(on(&[("Line 1/2 (Maker X)", ""), ("Line 3/4 (Maker X)", ""), ("Mic (Other)", "")], &[out, ("Out (Other)", "")]), Ok(("{1}".into(), 1, false, 0, true)));
+        // One thing whose devices are named differently, and what's built in is no such thing.
+        assert_eq!(on(&[("Mic (Maker X Main)", "{5}")], &[("Out (Maker X Chat)", "{5}")]), Ok(("{1}".into(), 1, true, 0, true)));
+        let pc = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
+        for (ins, outs, why) in [
+            (&[mic][..], &[("Out (Other)", "")][..], "same audio interface"),
+            (&[("Mic (Maker X)", pc)], &[("Out (Other)", pc)], "same audio interface"),
+            (&[("Mic", "")], &[("Out", "")], "same audio interface"),
+            (&[("Mic (Other)", "")], &[("Out (Other)", "")], "no ASIO driver"),
+            (&[mic, mic], &[out], "isn't certain which device"),
+            // Two of one maker, whose driver doesn't say whose channels it lists.
+            (&[mic, ("Mic (2- Maker X)", "")], &[out], "More than one interface"),
+            (&[mic], &[out, ("Out (Maker Y)", "")], "More than one interface"),
+            (&[("Mic (Maker X)", "{5}")], &[("Out (2- Maker X)", "{6}")], "More than one interface"),
+            // Neither the only one nor numbered.
+            (&[mic, ("Line (Maker X)", "")], &[out], "channels Mic is"),
+        ] {
+            let Err(Never(e)) = on(ins, outs) else { panic!("{why}") };
+            assert!(e.contains(why), "{e} / {why}");
+        }
+        assert_eq!(to("Mic (Maker X)", "Out (Maker X)", &[], &[out]), Err(Busy("Mic (Maker X) isn't connected.".into())));
         // Brackets in either part.
         assert_eq!(split("Analog (1+2) (Maker(R) X)"), Some(("Analog (1+2)", "Maker(R) X")));
         assert_eq!((split("Mic"), split("Mic)"), unit("2- Maker"), unit("A- Maker")), (None, None, "Maker", "A- Maker"));
@@ -951,25 +1178,34 @@ mod tests {
     }
 
     #[test]
-    fn the_buffer_is_the_smallest_from_64() {
-        for (driver, ask) in [
-            ([8, 2048, 2048, -1], vec![64]),
-            ([64, 2048, 256, -1], vec![64, 256]),
-            ([48, 1536, 192, -1], vec![96, 192]),
-            ([16, 4096, 512, 16], vec![64]),
-            ([4, 1024, 144, 10], vec![64, 144]),
-            ([1, 1024, 128, 1], vec![64, 128]),
-            ([128, 1024, 128, 64], vec![128]),
-            ([32, 32, 32, 0], vec![32]),
-            ([32, 1024, 96, 0], vec![96]),
-            ([32, 48, 48, 32], vec![32, 48]),
-            ([32, 1024, 128, i32::MAX], vec![32, 128]),
-            ([512, 2048, 512, -1], vec![]),
-            ([0, 0, 0, 0], vec![]),
-            ([0, 2048, 128, -1], vec![128]),
-            ([-5, -5, -5, -5], vec![]),
+    fn the_buffer_is_the_drivers_own_when_that_is_quick() {
+        for (driver, rate, ask) in [
+            ([32, 2048, 128, -1], 48000, vec![128]),
+            ([16, 2048, 32, -1], 48000, vec![32]),
+            ([8, 2048, 2048, -1], 48000, vec![64, 128]),
+            ([64, 2048, 256, -1], 48000, vec![64, 128, 256]),
+            ([64, 2048, 256, -1], 44100, vec![64, 128, 256]),
+            ([48, 1536, 192, -1], 48000, vec![96, 192]),
+            ([4, 1024, 144, 10], 48000, vec![64, 144]),
+            ([128, 1024, 256, 64], 48000, vec![128, 256]),
+            ([32, 1024, 192, 0], 48000, vec![192]),
+            ([32, 1024, 256, i32::MAX], 48000, vec![256]),
+            ([0, 2048, 128, -1], 48000, vec![128]),
+            ([512, 2048, 512, -1], 48000, vec![]),
+            ([0, 0, 0, 0], 48000, vec![]),
+            ([-5, -5, -5, -5], 48000, vec![]),
+            // The same time at the higher rates.
+            ([64, 2048, 256, -1], 96000, vec![256]),
+            ([64, 2048, 512, -1], 88200, vec![128, 256, 512]),
+            ([64, 2048, 512, -1], 192000, vec![512]),
+            ([64, 4096, 2048, -1], 176400, vec![256, 512]),
+            ([2048, 4096, 2048, -1], 192000, vec![]),
         ] {
-            assert_eq!(sizes(driver), ask, "{driver:?}");
+            assert_eq!(sizes(driver, None, rate).unwrap_or_default(), ask, "{driver:?} at {rate}");
+        }
+        assert_eq!(sizes([32, 2048, 128, -1], Some(32), 192000), Ok(vec![32]));
+        for n in [0, 16, 96, 4096] {
+            assert!(matches!(sizes([32, 2048, 128, -1], Some(n), 48000), Err(Never(_))), "{n}");
         }
     }
 
@@ -988,6 +1224,8 @@ mod tests {
         /// A thread of its own goes on calling at the speed of a real one.
         thread: bool,
         rate: f64,
+        /// The input and the two outputs it should be asked for.
+        picks: [i32; 3],
         kind: i32,
         sizes: [i32; 4],
         takes: fn(i32) -> bool,
@@ -1075,7 +1313,7 @@ mod tests {
                 while f.ticking.load(Relaxed) {
                     while since.elapsed().as_secs_f32() > done {
                         f.tick(&f.input);
-                        done += 64.0 / SR;
+                        done += (f.bytes.load(Relaxed) / 4) as f32 / f.rate as f32;
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -1123,8 +1361,7 @@ mod tests {
             return -997;
         }
         let buffers = unsafe { std::slice::from_raw_parts_mut(buffers, n as usize) };
-        // One input, two outputs, and the ones that were asked for.
-        assert_eq!(buffers.iter().map(|b| (b.input, b.channel)).collect::<Vec<_>>(), [(1, 1), (0, 2), (0, 3)]);
+        assert_eq!(buffers.iter().map(|b| (b.input, b.channel)).collect::<Vec<_>>(), [(1, f.picks[0]), (0, f.picks[1]), (0, f.picks[2])]);
         let bytes = size as usize * Kind::of(f.kind).unwrap().width();
         f.bytes.store(bytes, Relaxed);
         f.callbacks.store(callbacks as *mut _, Relaxed);
@@ -1166,6 +1403,7 @@ mod tests {
                 calls: true,
                 thread: true,
                 rate: 48000.0,
+                picks: [1, 2, 3],
                 kind: 19,
                 sizes: [32, 2048, 128, -1],
                 takes: |_| true,
@@ -1223,14 +1461,20 @@ mod tests {
             self.played.lock().unwrap().chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
         }
 
-        fn listen(self: &Arc<Self>, volume: &Arc<AtomicU32>, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
+        /// The driver in it, which releases it.
+        fn driver(self: &Arc<Self>) -> Driver {
+            Driver(Arc::into_raw(self.clone()) as *mut Object)
+        }
+
+        fn open<P: FnMut(&mut [f32]) + Send + 'static>(self: &Arc<Self>, volume: &Arc<AtomicU32>, to: Where, size: Option<u16>, process: impl FnOnce(u32) -> P + Send + 'static) -> Result<Stream, Refused> {
             let (me, volume) = (self.clone(), volume.clone());
-            let plan = move || {
-                let spot = |label: &str, channel| Spot { label: label.into(), channel, only: false };
-                let volume = Box::new(move || Some(f32::from_bits(volume.load(Relaxed))));
-                Ok(Plan { driver: Driver(Arc::into_raw(me) as *mut Object), mic: spot("Line 1/2", 1), out: spot("Out 3/4", 0), volume })
-            };
+            let plan = move || Ok(Plan { driver: me.driver(), to, size, volume: Box::new(move || Some(f32::from_bits(volume.load(Relaxed)))) });
             start(plan, process)
+        }
+
+        fn listen(self: &Arc<Self>, volume: &Arc<AtomicU32>, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, Refused> {
+            let spot = |label: &str, channel| Spot { label: label.into(), channel, only: false };
+            self.open(volume, Where::Named(spot("Line 1/2", 1), spot("Out 3/4", 0)), None, |_| process)
         }
     }
 
@@ -1252,7 +1496,7 @@ mod tests {
         }
     }
 
-    const WHOLE: &str = "init, create 64, start, stop, dispose, release";
+    const WHOLE: &str = "init, create 128, start, stop, dispose, release";
 
     #[test]
     fn every_sample_type_comes_through_whole() {
@@ -1278,7 +1522,7 @@ mod tests {
             assert_eq!(stream.delay_ms(), 5.0);
             assert!(stream.running());
             drop(stream);
-            assert_eq!(fake.log(), WHOLE.replace("64", &size.to_string()));
+            assert_eq!(fake.log(), WHOLE.replace("128", &size.to_string()));
             // One to ask if it wants to know, then one per block.
             assert_eq!(fake.posted.load(Relaxed), 22);
             assert_eq!(fake.allocated.load(Relaxed), 0);
@@ -1300,26 +1544,94 @@ mod tests {
     fn a_refusal_says_why_and_closes_everything() {
         let _turn = turn();
         type Change = fn(&mut Fake);
-        let cases: [(Change, &str, &str); 11] = [
+        // What may work next time, and what can't as it is.
+        let busy: [(Change, &str, &str); 7] = [
             (|f| f.init = false, "didn't start", "init, release"),
-            (|f| f.rate = 44100.0, "runs at 44100 Hz, not at 48000 Hz", "init, release"),
+            (|f| f.rate = 32000.0, "runs at 32000 Hz", "init, release"),
             (|f| f.rate = 0.0, "doesn't say its sample rate", "init, release"),
-            (|f| f.kind = 2, "sample type", "init, release"),
-            (|f| f.sizes = [512, 2048, 512, -1], "small enough", "init, release"),
-            (|f| f.takes = |_| false, "refused its buffers", "init, create 64, create 128, release"),
-            (|f| (f.takes, f.sizes) = (|_| false, [64, 2048, 512, -1]), "refused its buffers", "init, create 64, release"),
-            (|f| f.gives = false, "gave no buffers", "init, create 64, dispose, release"),
+            (|f| f.takes = |_| false, "refused its buffers", "init, create 128, release"),
+            (|f| (f.takes, f.sizes) = (|_| false, [64, 2048, 512, -1]), "refused its buffers", "init, create 64, create 128, release"),
             (|f| f.starts = false, "didn't start", WHOLE),
             (|f| (f.calls, f.thread) = (false, false), "no sound comes", WHOLE),
-            (|f| f.takes = |n| n == 128, "", "init, create 64, create 128, start, stop, dispose, release"),
         ];
-        for (change, why, log) in cases {
+        let never: [(Change, &str, &str); 3] = [
+            (|f| f.kind = 2, "sample type", "init, release"),
+            (|f| f.sizes = [512, 2048, 512, -1], "Set a smaller buffer in its own panel", "init, release"),
+            (|f| f.gives = false, "gave no buffers", "init, create 128, dispose, release"),
+        ];
+        for (next_time, (change, why, log)) in busy.into_iter().map(|c| (true, c)).chain(never.into_iter().map(|c| (false, c))) {
             let fake = Fake::new(change);
-            let error = fake.listen(&at(1.0), |_| {}).map(drop).err().unwrap_or_default();
-            assert!(error.contains(why) && error.is_empty() == why.is_empty(), "{error} / {why}");
+            let error = fake.listen(&at(1.0), |_| {}).map(drop).unwrap_err();
+            assert_eq!(matches!(error, Busy(_)), next_time, "{why}");
+            assert!(String::from(error).contains(why), "{why}");
             assert_eq!(fake.log(), log, "{why}");
             assert_eq!(Arc::strong_count(&fake), 1);
         }
+        // The next size when the first is refused.
+        let fake = Fake::new(|f| (f.takes, f.sizes) = (|n| n == 128, [64, 2048, 256, -1]));
+        assert_eq!(fake.listen(&at(1.0), |_| {}).unwrap().size(), 128);
+        assert_eq!(fake.log(), WHOLE.replace("init", "init, create 64"));
+        // Not in the registry, so nothing is loaded.
+        let none = open("Mic", None, "Out", "{no such id}", None, None, |_| |_: &mut [f32]| {}).map(drop);
+        assert!(matches!(none, Err(Never(why)) if why.contains("isn't installed")));
+    }
+
+    #[test]
+    fn it_runs_at_the_interfaces_own_rate() {
+        let _turn = turn();
+        for (hz, rate, size) in [(44099.9, 44100, 64), (48000.0, 48000, 64), (96000.0, 96000, 128), (192000.0, 192000, 512)] {
+            let fake = Fake::new(|f| (f.rate, f.sizes) = (hz, [64, 2048, 512, -1]));
+            let told = Arc::new(AtomicU32::new(0));
+            let to = told.clone();
+            let make = move |rate| {
+                to.store(rate, Relaxed);
+                |_: &mut [f32]| {}
+            };
+            let stream = fake.open(&at(1.0), Where::Picked([1, 2, 3]), None, make).unwrap();
+            assert_eq!((stream.rate(), stream.size(), told.load(Relaxed)), (rate, size, rate));
+            assert!((stream.delay_ms() - 240000.0 / rate as f32).abs() < 1e-3);
+            // The volume takes 10 ms at any rate.
+            soon("never at full level", || fake.played().last() == Some(&0.5));
+            let up = fake.played().iter().position(|x| *x == 0.5).unwrap() as f32 / rate as f32;
+            assert!((0.0099..0.0102).contains(&up), "{up} s at {rate}");
+            (fake.callbacks().rate_changed)(hz);
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(stream.running());
+            (fake.callbacks().rate_changed)(if rate == 48000 { 44100.0 } else { 48000.0 });
+            soon("still running", || !stream.running());
+        }
+    }
+
+    #[test]
+    fn channels_and_size_can_be_picked() {
+        let _turn = turn();
+        let fake = Fake::new(|f| f.picks = [0, 3, 0]);
+        let stream = fake.open(&at(1.0), Where::Picked([0, 3, 0]), Some(32), |_| |_: &mut [f32]| {}).unwrap();
+        assert_eq!(stream.size(), 32);
+        drop(stream);
+        assert_eq!(fake.log(), WHOLE.replace("128", "32"));
+        for (picks, size, why) in [
+            ([2, 0, 1], None, "doesn't have the channels"),
+            ([0, 4, 1], None, "doesn't have the channels"),
+            ([0, 1, 4], None, "doesn't have the channels"),
+            ([0, 1, 1], None, "two different outputs"),
+            ([0, 0, 1], Some(16), "doesn't take 16 samples"),
+        ] {
+            let fake = Fake::new(|_| {});
+            let error = fake.open(&at(1.0), Where::Picked(picks), size, |_| |_: &mut [f32]| {}).map(drop);
+            assert!(matches!(&error, Err(Never(e)) if e.contains(why)), "{error:?} / {why}");
+            assert_eq!(fake.log(), "init, release");
+        }
+    }
+
+    #[test]
+    fn it_lists_what_there_is_to_pick() {
+        let room = Room::enter();
+        let fake = Fake::new(|_| {});
+        let all = list(&fake.driver(), &room).unwrap();
+        assert_eq!((all.ins.join(", "), all.outs.join(", "), all.sizes), ("Line 1, Line 2".into(), "Out 1, Out 2, Out 3, Out 4".into(), vec![32, 64, 128, 256]));
+        assert_eq!(fake.log(), "init, release");
+        assert_eq!(list(&Fake::new(|f| f.init = false).driver(), &room).map(drop), Err(Busy(NO_START.into())));
     }
 
     #[test]
@@ -1363,7 +1675,7 @@ mod tests {
         let played = fake.played();
         assert!(played[0] < 0.01 && *played.last().unwrap() == 0.0);
         let step = played.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
-        assert!(step < 0.5 * STEP * 1.01, "a click of {step}");
+        assert!(step < 0.5 * super::step(48000) * 1.01, "a click of {step}");
         assert_eq!(fake.allocated.load(Relaxed), 0);
         // A driver that calls again long after touches nothing.
         let before = count.load(Relaxed);
@@ -1399,7 +1711,7 @@ mod tests {
         let _turn = turn();
         let (one, two) = (Fake::new(|_| {}), Fake::new(|_| {}));
         let stream = one.listen(&at(1.0), |_| {}).unwrap();
-        assert!(two.listen(&at(1.0), |_| {}).err().unwrap().contains("open already"));
+        assert!(matches!(two.listen(&at(1.0), |_| {}), Err(Busy(e)) if e.contains("open already")));
         assert_eq!(two.log(), "init, release");
         let ticks = one.ticks.load(Relaxed);
         soon("the first stopped", || one.ticks.load(Relaxed) > ticks + 20);

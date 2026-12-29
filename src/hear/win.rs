@@ -224,21 +224,24 @@ fn raw(job: &Job, use_asio: bool, knobs: &Arc<Knobs>, say: &mut dyn FnMut(Say)) 
     let Some((mic, channel)) = job.mic.clone() else { return Ok(()) };
     let mut short = 0;
     while use_asio && short < 3 && !knobs.stop.load(Relaxed) {
-        let source = Source::Mic(mic.clone(), channel);
-        let (mut voice, k) = (Voice::new(SR, source.limits().0), knobs.clone());
+        let (top, k) = (Source::Mic(mic.clone(), channel).limits().0, knobs.clone());
         let blocks = Arc::new(AtomicU32::new(0));
         let b = blocks.clone();
-        let count = move |x: &mut [f32]| {
-            b.fetch_add(1, Relaxed);
-            voice.process(x, &k);
+        let make = move |rate: u32| {
+            let mut voice = Voice::new(rate as f32, top);
+            move |x: &mut [f32]| {
+                b.fetch_add(1, Relaxed);
+                voice.process(x, &k);
+            }
         };
-        let stream = match asio::open(&mic, channel, &job.out, count) {
+        let stream = match asio::find(&mic, channel, &job.out).and_then(|(id, _)| Ok(asio::open(&mic, channel, &job.out, &id, None, None, make)?)) {
             Ok(s) => s,
             Err(e) => {
                 say(Say::Log(format!("no ASIO: {e}")));
                 break;
             }
         };
+        say(Say::Log(format!("ASIO: {} samples at {} Hz", stream.size(), stream.rate())));
         say(Say::Ready { way: "ASIO".into(), bluetooth: false });
         let (start, mut told, mut last) = (Instant::now(), f32::NEG_INFINITY, (0, Instant::now()));
         while !knobs.stop.load(Relaxed) && stream.running() {
