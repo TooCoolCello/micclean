@@ -13,7 +13,7 @@ impl App {
             let can_record = self.record_progress.is_none() && self.running();
             let rendering = self.rendering.is_some();
             let on = self.saved.devices.monitor.as_deref().unwrap_or("your default output");
-            let desc = format!("Plays on {on}. The others don't hear it.");
+            let desc = format!("Plays on {on}. {}", hear::ONLY_YOU);
             let (mut record, mut original, mut cleaned, mut stop) = (false, false, false, false);
             let progress = self.record_progress.filter(|_| recording);
             let control = |ui: &mut egui::Ui| {
