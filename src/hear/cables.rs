@@ -6,8 +6,8 @@
 //! `MC_SECS=60 cargo test -- --ignored on_the_cables --nocapture --test-threads 1`
 
 use super::side::{self, How, Run};
-use super::win::{Mic, open_at};
-use super::{Feed, Job, Knobs, Level, Say, Source};
+use super::win::{self, Mic};
+use super::{Feed, Job, Knobs, Level, Say, Source, Way};
 use crate::audio::{self, Devices, Engine, Shared};
 use crate::dsp::Params;
 use std::f64::consts::TAU;
@@ -74,7 +74,7 @@ impl Signal {
 /// as it looked (now, that): it moves when the player itself comes too late.
 fn player(name: &str, s: Signal, stop: &AtomicBool) -> Vec<(f64, f64)> {
     let _ = wasapi::initialize_mta();
-    let dev = open_at(Direction::Render, name, false).expect(name);
+    let dev = win::open(Direction::Render, name, None).expect(name);
     let render = dev.client.get_audiorenderclient().unwrap();
     let clock = dev.client.get_audioclock().unwrap();
     let hz = clock.get_frequency().unwrap() as f64;
@@ -117,7 +117,7 @@ struct Take {
 
 fn recorder(name: &str, stop: &AtomicBool) -> Take {
     let _ = wasapi::initialize_mta();
-    let mut mic = Mic::open(name, None).expect(name);
+    let mut mic = Mic::open(name, None, false).expect(name);
     assert_eq!(mic.dev.rate as usize, RATE);
     mic.dev.client.start_stream().unwrap();
     crate::audio::pro_audio_priority();
@@ -276,8 +276,8 @@ impl Mine {
         Self { run: None, ear, said: Vec::new() }
     }
 
-    fn start(&mut self, raw: bool, out: &str) {
-        let mut run = Run::start(&Job { out: out.into(), mic: raw.then(|| (MIC.into(), None)) }, false, &self.ear);
+    fn start(&mut self, raw: bool, fast: Option<Way>, out: &str) {
+        let mut run = Run::start(&Job { out: out.into(), mic: raw.then(|| (MIC.into(), None)), fast }, &self.ear);
         run.turn(Level { db: 0.0, mute: false });
         self.run = Some(run);
     }
@@ -316,9 +316,8 @@ impl Drop for Mine {
 #[ignore]
 fn the_helper() {
     let Ok(args) = std::env::var("MC_HELPER") else { return };
-    println!(); // ends the test runner's own line
     let start = std::time::Instant::now();
-    super::win::host_main(&args.lines().map(String::from).collect::<Vec<_>>());
+    side::helper(&args.lines().map(String::from).collect::<Vec<_>>());
     let (t, mut cpu) = (start.elapsed().as_secs_f64(), [0u64; 4]);
     // SAFETY: this process, and four FILETIMEs as the u64 they are.
     unsafe {
@@ -330,16 +329,27 @@ fn the_helper() {
     std::process::exit(0);
 }
 
-/// Raw, through Windows, in the helper.
+/// Raw, through Windows, in the helper, and then with Windows' smallest steps for the mic too, if
+/// the cable has any.
 #[test]
 #[ignore]
 fn raw_on_the_cables() {
-    let start = || {
-        let mut mine = Mine::new(Arc::default());
-        mine.start(true, EARS);
-        mine
-    };
-    heard(start, Mine::listen).show("raw");
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        println!("a faster way: {:?}, found in {:.1} ms", win::faster(MIC, None, EARS), start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let periods = |dir, name| win::look(dir, name).unwrap().2.map(|p| (p.min, p.fundamental, p.default));
+    let steps = periods(Direction::Capture, MIC);
+    println!("periods (smallest, in steps of, usual): mic {steps:?}, headphones {:?}", periods(Direction::Render, EARS));
+    for fast in [None, Some(Way::Steps)].into_iter().take(1 + steps.is_some() as usize) {
+        let what = if fast.is_some() { "raw, smallest steps" } else { "raw" };
+        let start = || {
+            let mut mine = Mine::new(Arc::default());
+            mine.start(true, fast, EARS);
+            mine
+        };
+        heard(start, Mine::listen).show(what);
+    }
 }
 
 /// Tacet's own engine from the mic to `out`, with nothing cleaned: that's its shortest way.
@@ -358,7 +368,7 @@ fn cleaned_on_the_cables() {
     let start = || {
         let (engine, shared) = engine(SENT);
         let mut mine = Mine::new(shared.lock().unwrap().ear.clone());
-        mine.start(false, EARS);
+        mine.start(false, None, EARS);
         (mine, engine, shared, Vec::new())
     };
     let look = |(mine, _, shared, before): &mut (Mine, Engine, Arc<Mutex<Shared>>, Vec<f64>)| {
@@ -385,7 +395,7 @@ fn plain_on_the_cables() {
     for raw in [true, false] {
         let start = || {
             let engine = engine(SENT);
-            let from = if raw { Source::Mic(MIC.into(), None) } else { side::feed(&engine.1.lock().unwrap().ear) };
+            let from = if raw { Source::Mic(MIC.into(), None, false) } else { side::feed(&engine.1.lock().unwrap().ear) };
             let knobs = Arc::new(Knobs::default());
             knobs.turn(Level { db: 0.0, mute: false });
             let k = knobs.clone();
@@ -410,8 +420,8 @@ fn the_others_hear_no_difference_on_the_cables() {
             *n += 1;
             match *n % 4 {
                 _ if !busy => {}
-                1 => mine.start(false, SENT),
-                3 => mine.start(true, SENT),
+                1 => mine.start(false, None, SENT),
+                3 => mine.start(true, None, SENT),
                 _ => mine.stop(),
             }
         };

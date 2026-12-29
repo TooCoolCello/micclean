@@ -112,10 +112,17 @@ pub struct Flow {
     period: f64,
     pulled: f64,
     came: f64,
-    /// The cushion: any block may come this much late and nothing is missed. It starts small, and
-    /// doubles, up to `most`, when that wasn't enough.
+    /// The cushion: any block may come this much late and nothing is missed. It starts small,
+    /// doubles, up to `most`, when that wasn't enough, and halves again after a clean minute.
     late: f64,
+    first: f64,
     most: f64,
+    /// How often it doubled, and how often each size wasn't enough: after two times it's never
+    /// that small again.
+    level: usize,
+    short: [u8; 8],
+    /// Since when nothing was missed.
+    clean: f64,
     /// The blocks that came within `late`: (when, frames).
     blocks: VecDeque<(f64, f64)>,
     /// The least that would have been left without them since the last look, and the next look.
@@ -141,7 +148,11 @@ impl Flow {
             pulled: 0.0,
             came: f64::NEG_INFINITY,
             late: late * r,
+            first: late * r,
             most: most * r,
+            level: 0,
+            short: [0; 8],
+            clean: 0.0,
             blocks: VecDeque::with_capacity(64),
             low: f64::INFINITY,
             look: 0.0,
@@ -180,7 +191,8 @@ impl Flow {
             // Ran out because a block came late. After a longer gap it had only paused, and the
             // first half second is the devices finding their step.
             if gap < self.rate * 0.1 && now > self.rate * 0.5 {
-                self.late = (self.late * 2.0).min(self.most);
+                self.short[self.level] = self.short[self.level].saturating_add(1);
+                self.cushion(self.level + (self.late < self.most) as usize, now);
             }
             // Silence first, just enough that the next times they take some all find theirs, also
             // with every block `late` from now on. (Their steps repeat within 16.)
@@ -196,6 +208,11 @@ impl Flow {
             (self.dry, self.low, self.look, self.nudge) = (false, f64::INFINITY, now + self.rate / 2.0, 0.0);
         }
         self.blocks.push_back((now, n));
+    }
+
+    fn cushion(&mut self, level: usize, now: f64) {
+        self.late = (self.first * (1u32 << level) as f64).min(self.most);
+        (self.level, self.clean) = (level, now);
     }
 
     /// The headphones took `n` frames; `had`: all there was for them before that.
@@ -223,6 +240,10 @@ impl Flow {
         }
         // Up quickly, before it runs out; down slowly, so it doesn't swing between the two.
         self.nudge = (over / self.rate).clamp(-0.005, 0.001);
+        // What's too much then goes by that nudge, a millisecond a second: nobody hears it.
+        if self.level > 0 && now - self.clean > self.rate * 60.0 && self.short[self.level - 1] < 2 {
+            self.cushion(self.level - 1, now);
+        }
         (self.low, self.look) = (f64::INFINITY, now + self.rate / 2.0);
     }
 }
@@ -413,6 +434,25 @@ mod tests {
         let h = play(48_000, 480, 480, 50.0, 60.0, |i| if i % 100 == 99 { 45.0 } else { 0.0 }, (1e9, 1e9));
         let most = h.left.iter().map(|l| l.1).fold(0.0, f64::max) / 48.0;
         assert!(most < 75.0, "{most} ms wait");
+    }
+
+    /// A bad moment doesn't keep you late for good, but a size that failed twice stays away.
+    #[test]
+    fn the_cushion_shrinks_after_clean_minutes() {
+        let most = |h: &Heard, from: f64, to: f64| h.left.iter().filter(|l| l.0 > from && l.0 < to).map(|l| l.1).fold(0.0, f64::max) / 48.0;
+        let turn = 2.0 * (TAU * 440.0 / 48_000.0).cos() as f32;
+        let h = play(48_000, 480, 480, 50.0, 400.0, |i| if i < 1000 && i % 100 == 99 { 7.0 } else { 0.0 }, (1e9, 1e9));
+        let (bad, good) = (most(&h, 11.0, 60.0), most(&h, 350.0, 400.0));
+        println!("7 ms late for 10 s: {bad:.1} ms wait, later {good:.1}; gaps at {:?}", h.gaps);
+        assert!(bad > 17.0 && good < 12.5 && h.gaps.iter().all(|t| *t < 10.0), "{bad} then {good} ms, {:?}", h.gaps);
+        let click = h.x[480_000..].windows(3).map(|w| (w[2] + w[0] - turn * w[1]).abs()).fold(0.0, f32::max);
+        assert!(click < 0.0003, "a step of {click}");
+
+        // The same each 100 s: 1 ms and 2 ms fail twice each, and 4 ms holds.
+        let h = play(48_000, 480, 480, 0.0, 1200.0, |i| if i % 10_000 == 9_999 { 7.0 } else { 0.0 }, (1e9, 1e9));
+        let gaps: Vec<f64> = h.gaps.iter().copied().filter(|t| *t > 1.0).collect();
+        println!("7 ms late each 100 s: gaps at {gaps:?}");
+        assert!(gaps.len() == 4 && gaps.iter().all(|t| *t < 450.0), "{gaps:?}");
     }
 
     /// Headphones that stopped for a while aren't behind afterwards.

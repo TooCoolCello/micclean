@@ -85,9 +85,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // Hear myself straight from the mic, in a copy of this exe too.
-    #[cfg(windows)]
-    if args.get(1).is_some_and(|a| a == "--hear") {
-        hear::win::host_main(&args[2..]);
+    if hear::helper(&args[1..]) {
         return Ok(());
     }
     // Settings -> Apps -> Uninstall runs this, before the single-instance check below.
@@ -941,6 +939,8 @@ impl App {
         });
         logfile::line(&format!("Tacet {} started", update::VERSION));
         let mut saved = cc.storage.map(load).unwrap_or_default();
+        let last = cc.storage.and_then(|_| std::fs::read_to_string(os::settings_dir().join("settings.ron")).ok());
+        saved.hear.at_start(last.and_then(|t| parse_saved(Some(&backup::settings_in(&t)?)).ok()).map(|s| s.hear));
         if first_start {
             // New people get the small window, and on Windows updates by themselves: its last step
             // shows the switch, and nothing installs before that.
@@ -1343,6 +1343,7 @@ impl App {
         }
         if self.engine.is_none() || stalled || came_back || self.needs_restart {
             self.refresh_devices();
+            self.side.restarted = (stalled || self.needs_restart) && self.inputs.contains(&self.saved.devices.input);
             self.restart();
         }
     }
@@ -1873,6 +1874,7 @@ impl App {
         }
         loaded.devices = self.saved.devices.clone();
         loaded.muted = self.saved.muted;
+        loaded.hear.fast = self.saved.hear.fast.clone(); // it was tried on this PC, or wasn't
         loaded.setup_done = true;
         (loaded.easy, loaded.full_size, loaded.full_max) = (self.saved.easy, self.saved.full_size, self.saved.full_max);
         self.saved = loaded;
@@ -2021,10 +2023,13 @@ impl eframe::App for App {
         // Handle close requests in logic(), not ui(): when the window is minimized, occluded,
         // or its redraw is overdue (e.g. holding the X button >250ms), eframe runs logic-only
         // and exits if CancelClose isn't returned from logic().
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting && !self.saved.close_quits {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && self.tray.is_some() && !self.quitting && !self.saved.close_quits {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hidden = true;
+        } else if closing {
+            self.side.quit(); // before the last save, which tells the next start how it ended
         }
         if show {
             self.hidden = false;
@@ -2049,8 +2054,8 @@ impl eframe::App for App {
             self.plugins.hide_all_docked_except(None);
         }
         // eframe saves every 30 s, but only when it draws. Mute is kept at once: after a crash
-        // you're still muted.
-        if (unseen && now >= self.next_save || self.saved.muted != self.muted_kept)
+        // you're still muted. So is how a faster way for Hear myself did.
+        if (unseen && now >= self.next_save || self.saved.muted != self.muted_kept || self.side.on_disk && !self.side.tries())
             && let Some(storage) = frame.storage_mut()
         {
             self.next_save = now + Duration::from_secs(30);
@@ -2067,6 +2072,7 @@ impl eframe::App for App {
             || self.record_progress.is_some()
             || self.meters.learning.is_some()
             || self.playback.is_some()
+            || self.side.busy()
             || self.rendering.is_some()
             || self.search.is_some()
             || self.plugins.settling()
@@ -2154,6 +2160,9 @@ impl eframe::App for App {
             .flat_map(|p| p.plugins())
             .collect();
         self.saved.plugins.retain(|e| used.contains(&e.key));
+        // To the next start, one that's being tried means Tacet went down with it.
+        let waits = self.saved.hear.fast.take_if(|f| f.went == hear::Went::Trying && !self.side.tries());
+        self.side.on_disk = self.side.tries();
         eframe::set_value(storage, eframe::APP_KEY, &self.saved);
         self.muted_kept = self.saved.muted;
         // eframe saves every 30 s; the safe copy is only rewritten when something changed.
@@ -2165,12 +2174,15 @@ impl eframe::App for App {
                 Err(e) => logfile::line(&format!("Couldn't save the settings' safe copy: {e}")),
             }
         }
+        self.saved.hear.fast = waits.or(self.saved.hear.fast.take());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Audio first: nothing may still be processing a plugin when it unloads.
         self.engine = None;
+        self.side.quit();
         self.plugins.shutdown();
+        self.side.wait();
     }
 }
 
@@ -2356,6 +2368,19 @@ mod tests {
         let mut app = start(&Saved { muted: true, ..Default::default() });
         app.load_settings_file(&path);
         assert!(app.saved.muted && app.saved.setup_done);
+    }
+
+    /// A faster way for Hear myself that waits for its turn isn't one Tacet went down with.
+    #[test]
+    fn only_a_try_under_way_is_saved_as_one() {
+        use hear::{Fast, Went};
+        let mut app = start(false, &ron::to_string(&Saved::default()).unwrap());
+        for (went, kept) in [(Went::Trying, false), (Went::Well { blip: false }, true)] {
+            app.saved.hear.fast = Some(Fast { went, ..Default::default() });
+            let (mut store, fast) = (Mem(String::new()), app.saved.hear.fast.clone());
+            eframe::App::save(&mut app, &mut store);
+            assert!(parse_saved(Some(&store.0)).unwrap().hear.fast == fast.clone().filter(|_| kept) && app.saved.hear.fast == fast);
+        }
     }
 
     #[test]

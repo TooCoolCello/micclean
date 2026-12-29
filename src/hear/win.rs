@@ -1,15 +1,16 @@
 //! Windows' side of Hear myself: the headphones (and for the raw way the mic) through WASAPI, shared
-//! with every other app, at the shortest period Windows allows each of them; and the helper process
-//! the raw way runs in, so that no driver of a headphone maker can hold up or take down Tacet.
+//! with every other app. The headphones get short steps where they have any. The mic keeps its usual
+//! ones: Windows would change them for Tacet's own stream of it too, so that's a faster way to try.
 
 use super::flow::{Flow, Voice};
-use super::{Job, Knobs, Level, Say, Source, asio, tell};
+use super::side::Found;
+use super::{Goes, Knobs, Say, Source, Way, asio, tell};
 use crate::audio::{encode, mix_down, pro_audio_priority, wasapi_err};
 use crate::dsp::SR;
+use crate::logfile;
 use ringbuf::traits::Consumer;
-use std::io::{BufRead, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use wasapi::{AudioCaptureClient, AudioClient, AudioClientProperties, DeviceEnumerator, Direction, SampleType, StreamCategory, StreamMode, StreamOption, TimingMode};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -51,21 +52,31 @@ pub(super) struct Dev {
     float: bool,
     /// Frames it moves at a time.
     pub period: usize,
+    /// It has no shorter period than its usual one.
+    pub fixed: bool,
 }
 
-pub(super) fn open(dir: Direction, name: &str) -> Result<Dev, String> {
-    // The plain way too: Windows before 10 1607, or another app that holds the period where it is.
-    open_at(dir, name, true).or_else(|_| open_at(dir, name, false)).map_err(wasapi_err)
+/// Its usual period, or the shortest from `least` frames on.
+pub(super) fn open(dir: Direction, name: &str, least: Option<u32>) -> Result<Dev, String> {
+    open_at(dir, name, least).map_err(wasapi_err)
 }
 
-pub(super) fn open_at(dir: Direction, name: &str, smallest: bool) -> Result<Dev, wasapi::WasapiError> {
-    let mut client = DeviceEnumerator::new()?.get_device_collection(&dir)?.get_device_with_name(name)?.get_iaudioclient()?;
+/// Not opened yet: only its format and its periods, the shorter ones if it has any. Those take
+/// Windows 10 1607.
+pub(super) fn look(dir: Direction, name: &str) -> Result<(AudioClient, wasapi::WaveFormat, Option<wasapi::SharedModeEnginePeriod>), wasapi::WasapiError> {
+    let client = DeviceEnumerator::new()?.get_device_collection(&dir)?.get_device_with_name(name)?.get_iaudioclient()?;
     // Without the driver's own effects, which take time. A device that has no such way keeps them.
     let _ = client.set_properties(AudioClientProperties::new().set_category(StreamCategory::Other).set_option(StreamOption::Raw));
     let fmt = client.get_mixformat()?;
+    let shorter = client.get_shared_mode_engine_period(&fmt).ok().filter(|p| p.min < p.default);
+    Ok((client, fmt, shorter))
+}
+
+fn open_at(dir: Direction, name: &str, least: Option<u32>) -> Result<Dev, wasapi::WasapiError> {
+    let (mut client, fmt, shorter) = look(dir, name)?;
     let rate = fmt.get_samplespersec();
-    let period = if smallest {
-        let period = client.get_shared_mode_engine_period(&fmt)?.min;
+    let period = if let Some((least, p)) = least.zip(shorter.as_ref()) {
+        let period = least.max(p.min).next_multiple_of(p.fundamental.max(1)).min(p.default);
         client.initialize_shared_audio_stream(&fmt, TimingMode::Events, period)?;
         period as usize
     } else {
@@ -75,7 +86,18 @@ pub(super) fn open_at(dir: Direction, name: &str, smallest: bool) -> Result<Dev,
     };
     let event = client.set_get_eventhandle()?;
     let (ch, width) = (fmt.get_nchannels() as usize, fmt.get_bitspersample() as usize / 8);
-    Ok(Dev { client, event, rate, ch, width, float: matches!(fmt.get_subformat(), Ok(SampleType::Float)), period })
+    Ok(Dev { client, event, rate, ch, width, float: matches!(fmt.get_subformat(), Ok(SampleType::Float)), period, fixed: shorter.is_none() })
+}
+
+/// A faster way there is for this mic on these headphones, or what to say about why there's none.
+/// Nothing is opened.
+pub fn faster(mic: &str, channel: Option<u16>, out: &str) -> Found {
+    let start = Instant::now();
+    let _ = wasapi::initialize_mta();
+    let found = asio::find(mic, channel, out).map(|(id, name)| Way::Driver { id, name, picks: None, size: None });
+    let found = found.or_else(|why| if look(Direction::Capture, mic).is_ok_and(|l| l.2.is_some()) { Ok(Way::Steps) } else { Err(why) });
+    logfile::line(&format!("A faster way for Hear myself: {found:?} (looked for {} ms)", start.elapsed().as_millis()));
+    found.map_err(|why| why.contains("same audio interface").then(|| "Your mic and headphones are on different devices.".into()))
 }
 
 /// A mic (or a cable's output), read as mono.
@@ -89,8 +111,9 @@ pub(super) struct Mic {
 }
 
 impl Mic {
-    pub fn open(name: &str, channel: Option<u16>) -> Result<Self, String> {
-        let dev = open(Direction::Capture, name)?;
+    /// `steps`: the shortest there are.
+    pub fn open(name: &str, channel: Option<u16>, steps: bool) -> Result<Self, String> {
+        let dev = open(Direction::Capture, name, steps.then_some(0))?;
         if !dev.float || dev.width != 4 {
             return Err(format!("{name} gives its sound in a format Tacet can't read"));
         }
@@ -126,14 +149,16 @@ impl Mic {
 /// buffer, and each block goes there the moment it comes.
 pub fn listen(from: Source, out: &str, knobs: &Knobs, say: &mut dyn FnMut(Say)) -> Result<(), String> {
     let _ = wasapi::initialize_mta();
-    let ears = open(Direction::Render, out)?;
+    // Fewer than 128 frames would be faster still, but are missed more easily. The usual way when
+    // another program holds the period where it is.
+    let ears = open(Direction::Render, out, Some(128)).or_else(|_| open(Direction::Render, out, None))?;
     let render = ears.client.get_audiorenderclient().map_err(wasapi_err)?;
     let clock = ears.client.get_audioclock().map_err(wasapi_err)?;
     let hz = clock.get_frequency().map_err(wasapi_err)?.max(1) as f64;
     let size = ears.client.get_buffer_size().map_err(wasapi_err)? as usize;
     let (top, cushion) = from.limits();
     let (mut mic, mut tacet) = match from {
-        Source::Mic(name, channel) => (Some(Mic::open(&name, channel)?), None),
+        Source::Mic(name, channel, steps) => (Some(Mic::open(&name, channel, steps)?), None),
         Source::Tacet(ring, wake) => (None, Some((ring, wake))),
     };
     let rate_in = mic.as_ref().map_or(SR as u32, |m| m.dev.rate);
@@ -146,7 +171,9 @@ pub fn listen(from: Source, out: &str, knobs: &Knobs, say: &mut dyn FnMut(Say)) 
         m.dev.client.start_stream().map_err(wasapi_err)?;
     }
     pro_audio_priority();
-    say(Say::Ready { way: "Windows".into(), bluetooth });
+    let step = |d: &Dev| (d.period as f32 * 1000.0 / d.rate as f32, d.fixed);
+    let (step, fixed) = mic.iter().map(|m| step(&m.dev)).fold(step(&ears), |a, b| if b.0 > a.0 { b } else { a });
+    say(Say::Ready { goes: Goes::Windows { step, fixed }, bluetooth });
     let rate = ears.rate as f64;
     let start = Instant::now();
     // Frames in the headphones' buffer, and all that ever went in.
@@ -188,7 +215,8 @@ pub fn listen(from: Source, out: &str, knobs: &Knobs, say: &mut dyn FnMut(Say)) 
             // when the mic says it heard it. What a device keeps to itself isn't in there.
             let (played, qpc) = clock.get_position().map_err(wasapi_err)?;
             let plays = qpc as f64 / 1e7 + (written + flow.queue.len() as u64) as f64 / rate - played as f64 / hz;
-            sum += plays - heard.unwrap_or_else(crate::audio::clock);            looks += 1;
+            sum += plays - heard.unwrap_or_else(crate::audio::clock);
+            looks += 1;
         }
         let n = flow.queue.len().min(size - held.min(size));
         if n > 0 {
@@ -219,87 +247,35 @@ pub fn listen(from: Source, out: &str, knobs: &Knobs, say: &mut dyn FnMut(Say)) 
     Ok(())
 }
 
-/// The raw way: the maker's own driver, and where there's none (or it won't), Windows.
-fn raw(job: &Job, use_asio: bool, knobs: &Arc<Knobs>, say: &mut dyn FnMut(Say)) -> Result<(), String> {
-    let Some((mic, channel)) = job.mic.clone() else { return Ok(()) };
-    let mut short = 0;
-    while use_asio && short < 3 && !knobs.stop.load(Relaxed) {
-        let (top, k) = (Source::Mic(mic.clone(), channel).limits().0, knobs.clone());
-        let blocks = Arc::new(AtomicU32::new(0));
-        let b = blocks.clone();
-        let make = move |rate: u32| {
-            let mut voice = Voice::new(rate as f32, top);
-            move |x: &mut [f32]| {
-                b.fetch_add(1, Relaxed);
-                voice.process(x, &k);
-            }
-        };
-        let stream = match asio::find(&mic, channel, &job.out).and_then(|(id, _)| Ok(asio::open(&mic, channel, &job.out, &id, None, None, make)?)) {
-            Ok(s) => s,
-            Err(e) => {
-                say(Say::Log(format!("no ASIO: {e}")));
-                break;
-            }
-        };
-        say(Say::Log(format!("ASIO: {} samples at {} Hz", stream.size(), stream.rate())));
-        say(Say::Ready { way: "ASIO".into(), bluetooth: false });
-        let (start, mut told, mut last) = (Instant::now(), f32::NEG_INFINITY, (0, Instant::now()));
-        while !knobs.stop.load(Relaxed) && stream.running() {
-            tell(&mut told, stream.delay_ms(), say);
-            // An unplugged interface may just fall silent.
-            let n = blocks.load(Relaxed);
-            if n != last.0 {
-                last = (n, Instant::now());
-            } else if last.1.elapsed() > Duration::from_secs(2) {
-                break;
-            }
-            if knobs.howled.swap(false, Relaxed) {
-                say(Say::Howl);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if knobs.stop.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(50)); // time for the fade to get out
-        }
-        // The driver asked for a new start (its buffer size was changed, say). One that asks again
-        // and again gets no more of them.
-        short = if start.elapsed() < Duration::from_secs(10) { short + 1 } else { 0 };
-    }
-    if knobs.stop.load(Relaxed) {
-        return Ok(());
-    }
-    listen(Source::Mic(mic, channel), &job.out, knobs, say)
-}
-
-/// `micclean --hear <job as JSON> <asio|windows>`: started by hear/side.rs. Reads a Level per line
-/// from stdin, says a Say per line on stdout, and ends when stdin does (Tacet closed it, or is gone).
-pub fn host_main(args: &[String]) {
-    // SAFETY: only stops Windows from showing its crash dialog for this process; Tacet says it.
-    unsafe {
-        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
-        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    }
-    let Some(job) = args.first().and_then(|a| serde_json::from_str::<Job>(a).ok()) else { return };
-    let knobs = Arc::new(Knobs::default());
+/// The interface's own driver. One stream of it, and what comes after that is hear/side.rs' choice.
+pub fn driver(from: Source, out: &str, way: Way, knobs: &Arc<Knobs>, say: &mut dyn FnMut(Say)) -> Result<(), String> {
+    let top = from.limits().0;
+    let (Source::Mic(mic, channel, _), Way::Driver { id, name, picks, size }) = (from, way) else { return Ok(()) };
     let k = knobs.clone();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if let Ok(l) = serde_json::from_str::<Level>(&line) {
-                k.turn(l);
-            }
-        }
-        k.close();
-        // Long enough to let go of the devices, unless a driver hangs.
-        std::thread::sleep(Duration::from_millis(1500));
-        std::process::exit(0);
-    });
-    let say = |s: Say| {
-        let mut out = std::io::stdout().lock();
-        if let Ok(l) = serde_json::to_string(&s) {
-            let _ = writeln!(out, "{l}").and_then(|()| out.flush());
+    let process = move |rate| {
+        let mut voice = Voice::new(rate as f32, top);
+        move |x: &mut [f32]| voice.process(x, &k)
+    };
+    let stream = match asio::open(&mic, channel, out, &id, picks, size, process) {
+        Ok(s) => s,
+        Err(asio::Refused::Busy(why)) => return Err(why),
+        Err(asio::Refused::Never(why)) => {
+            say(Say::Never(why));
+            return Ok(());
         }
     };
-    if let Err(e) = raw(&job, args.get(1).is_some_and(|a| a == "asio"), &knobs, &mut { say }) {
-        say(Say::Failed(e));
+    say(Say::Ready { goes: Goes::Driver { name, size: stream.size(), rate: stream.rate() }, bluetooth: false });
+    let mut told = f32::NEG_INFINITY;
+    while !knobs.stop.load(Relaxed) {
+        if !stream.running() {
+            return Err("The driver stopped or asked for a new start.".into());
+        }
+        tell(&mut told, stream.delay_ms(), say);
+        if knobs.howled.swap(false, Relaxed) {
+            say(Say::Howl);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    std::thread::sleep(Duration::from_millis(50)); // time for the fade to get out
+    Ok(())
 }

@@ -1,7 +1,7 @@
 //! Hear myself: your own voice in your headphones, cleaned as the others get it, or raw straight
 //! from the mic, as close to at once as the devices allow. hear/side.rs keeps the listening side
 //! running, apart from what the others hear; hear/win.rs and hear/plain.rs move the sound;
-//! hear/flow.rs decides how much of it waits.
+//! hear/flow.rs decides how much of it waits; hear/watch.rs watches the mic while a faster way is on.
 
 #[cfg(windows)]
 pub mod asio;
@@ -12,9 +12,11 @@ mod flow;
 #[cfg(any(test, not(windows)))]
 mod plain;
 mod side;
+mod watch;
 #[cfg(windows)]
 pub mod win;
 
+use crate::audio::Devices;
 use crate::dsp::db2lin;
 use crate::{App, Page, listen_device, ui};
 use eframe::egui::{self, Align2, Rect};
@@ -22,7 +24,7 @@ use eframe::egui::{self, Align2, Rect};
 use plain::Wake;
 use ringbuf::traits::Producer;
 use serde::{Deserialize, Serialize};
-pub use side::Side;
+pub use side::{Side, helper};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 #[cfg(windows)]
@@ -33,6 +35,8 @@ use win::Wake;
 pub struct Job {
     out: String,
     mic: Option<(String, Option<u16>)>,
+    /// The faster way for the mic, or as usual.
+    fast: Option<Way>,
 }
 
 /// How loud, or not at all. To the helper, one JSON line each.
@@ -46,13 +50,16 @@ struct Level {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Say {
     /// It plays, and which way.
-    Ready { way: String, bluetooth: bool },
+    Ready { goes: Goes, bluetooth: bool },
     /// Mic (or Tacet's last step) to headphones, in ms.
     Delay(f32),
     /// The howl guard shut it up.
     Howl,
     /// For the log.
     Log(String),
+    /// The faster way can't work as things are set up. Why, in one plain sentence.
+    Never(String),
+    /// It ended. For the faster way: it doesn't work now, but may next time.
     Failed(String),
 }
 
@@ -99,7 +106,9 @@ impl Feed {
 
 /// Where the listening side gets its sound.
 pub enum Source {
-    Mic(String, Option<u16>),
+    /// Its name and channel, and whether to ask Windows for its smallest steps.
+    #[cfg_attr(not(windows), allow(dead_code))] // a Mac's are always small
+    Mic(String, Option<u16>, bool),
     /// Tacet's cleaned blocks (Feed's other end), and what says that one is in.
     #[cfg_attr(not(windows), allow(dead_code))] // a Mac's headphones look by themselves
     Tacet(ringbuf::HeapCons<f32>, Arc<Wake>),
@@ -219,30 +228,63 @@ pub struct Hearing {
     pub channels: Option<(String, Result<Channels, String>)>,
 }
 
+impl Hear {
+    /// As it was saved last: the safe copy is written before a faster way is tried, eframe's file
+    /// may be from before that. A try that's in there took Tacet or the PC down.
+    pub fn at_start(&mut self, last: Option<Hear>) {
+        if let Some(last) = last {
+            self.fast = last.fast;
+        }
+        if let Some(f) = self.fast.as_mut().filter(|f| f.went == Went::Trying) {
+            f.went = Went::Badly("Tacet or the PC stopped while it was tried.".into());
+        }
+    }
+}
+
+impl Fast {
+    fn is_for(&self, d: &Devices) -> bool {
+        self.mic == d.input && self.channel == d.input_channel && Some(&self.out) == d.monitor.as_ref()
+    }
+}
+
 /// The faster way.
 impl App {
+    /// The one saved for the mic and the headphones that are picked now.
+    fn hear_fast(&mut self) -> Option<&mut Fast> {
+        self.saved.hear.fast.as_mut().filter(|f| f.is_for(&self.saved.devices))
+    }
+
     /// Takes this way from now on, watched, or says why not (hearing.note).
     pub fn try_fast(&mut self, way: Way) {
         let d = &self.saved.devices;
-        let Some(out) = d.monitor.clone() else { return };
+        let Some(out) = d.monitor.clone() else {
+            self.hearing.note = Some("Turn on Hear myself first.".into());
+            return;
+        };
         self.saved.hear.fast = Some(Fast { mic: d.input.clone(), channel: d.input_channel, out, way, went: Went::Trying });
+        self.saved.hear.raw = true; // it's only for that
+        self.side.again();
     }
 
     /// Back to Windows' usual way, until asked again.
     pub fn stop_fast(&mut self) {
-        if let Some(f) = &mut self.saved.hear.fast {
+        if let Some(f) = self.hear_fast() {
             f.went = Went::Badly("You went back to the usual way.".into());
         }
     }
 
     /// The drivers one can pick by hand: (class id, name).
     pub fn hear_drivers(&self) -> Vec<(String, String)> {
+        #[cfg(windows)]
+        return asio::drivers();
+        #[cfg(not(windows))]
         Vec::new()
     }
 
     /// Looks the driver's channels up, in the helper; they come in hearing.channels.
     pub fn ask_channels(&mut self, id: &str) {
-        self.hearing.channels = Some((id.into(), Err("Not built yet".into())));
+        self.hearing.channels = None;
+        self.side.ask_channels(id);
     }
 }
 
