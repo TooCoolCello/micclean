@@ -101,14 +101,141 @@ fn the_tools_open() {
 fn smart_setup_leads_through_and_cancels() {
     let mut s = shot(Page::Tools, [720, 520]);
     click(&mut s, "Start");
-    assert!(s.app.calib.is_some() && s.app.shared.lock().unwrap().record.is_some());
+    // Your own mute meanwhile changes nothing: others hear silence, and it hears you.
+    for muted in [false, true, false] {
+        s.app.saved.muted = muted;
+        s.run(0.1, vec![]);
+        let sh = s.app.shared.lock().unwrap();
+        assert!(sh.tapping && sh.mute_sent && s.app.calib.is_some());
+    }
     assert!(s.find("Stay quiet for a moment").is_some());
-    s.app.calib.as_mut().unwrap().start -= Duration::from_secs_f32(CALIB_QUIET);
+    hears(&mut s, 3.5, false);
     s.run(0.1, vec![]);
     assert!(s.find("Read this out loud").is_some() && s.find(PASSAGE).is_some());
     click(&mut s, "Cancel");
-    // An empty recording tells the audio thread to stop.
-    assert!(s.app.calib.is_none() && s.app.shared.lock().unwrap().record.as_ref().is_some_and(Vec::is_empty));
+    s.run(0.1, vec![]);
+    assert!(s.app.calib.is_none() && !s.app.shared.lock().unwrap().tapping);
+    // The next one starts from nothing.
+    click(&mut s, "Start");
+    assert!(s.find("Stay quiet for a moment").is_some() && s.app.calib.as_ref().is_some_and(|c| c.part == 0.0));
+}
+
+/// Smart setup gets `secs` of sound, 30 times a second as the window does it, with a voice in it or
+/// not. No time goes by on the clock.
+fn hears(s: &mut Shot, secs: f32, voice: bool) {
+    for _ in 0..(secs * 30.0).round() as usize {
+        let Some(c) = &mut s.app.calib else { return };
+        (c.sound, c.fake.1) = (vec![0.01; SEC / 30], Some(voice));
+        let m = &mut s.app.meters;
+        m.frames += 3;
+        (m.vad, m.gate_level_db) = if voice { (1.0, -26.0) } else { (0.0, -70.0) };
+        s.app.smart_step();
+    }
+}
+
+/// `secs` go by on the clock without a sound.
+fn passes(s: &mut Shot, secs: u64) {
+    if let Some(c) = &mut s.app.calib {
+        for at in [&mut c.start, &mut c.alive, &mut c.moved, &mut c.voice] {
+            *at -= Duration::from_secs(secs);
+        }
+        s.app.smart_step();
+    }
+}
+
+fn calib(s: &Shot) -> &Calib {
+    s.app.calib.as_ref().expect("Smart setup ended")
+}
+
+/// The room part takes 2.5 s of sound after the click, however long that takes to come in, also
+/// over a restart of the audio.
+#[test]
+fn the_room_part_counts_the_sound_it_got() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.start_smart();
+    hears(&mut s, 1.5, false);
+    let part = calib(&s).part;
+    passes(&mut s, 100);
+    assert!(part > 0.2 && calib(&s).part == part, "goes on without sound");
+    s.app.meters.frames = 0;
+    hears(&mut s, 1.8, false);
+    assert!(!calib(&s).reading);
+    hears(&mut s, 0.2, false);
+    assert!(calib(&s).reading && (74..=76).contains(&calib(&s).quiet.len()), "{} looks", calib(&s).quiet.len());
+    // Hidden in the tray it looks seldom and gets more at once: still enough looks for smart.rs.
+    s.app.start_smart();
+    for _ in 0..40 {
+        s.app.calib.as_mut().unwrap().sound = vec![0.01; SEC / 4];
+        s.app.smart_step();
+    }
+    assert!(calib(&s).reading && calib(&s).quiet.len() >= 20);
+}
+
+/// A voice holds the room part up. What came before it stays, but for the moment it began in, and
+/// the bar never goes back.
+#[test]
+fn a_voice_holds_the_room_part_up() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.start_smart();
+    hears(&mut s, 1.5, false);
+    let part = calib(&s).part;
+    hears(&mut s, 2.0, true);
+    s.run(0.1, vec![]);
+    assert!(s.find("Stop talking for a moment").is_some() && s.find("We hear a voice.").is_some() && calib(&s).part == part);
+    hears(&mut s, 0.4, false);
+    assert!(calib(&s).held_up(), "a pause between two words");
+    hears(&mut s, 0.2, false);
+    s.run(0.1, vec![]);
+    assert!(s.find("Stay quiet for a moment").is_some());
+    // Of the 1 s before the voice 0.6 s still count.
+    hears(&mut s, 2.0, false);
+    assert!(!calib(&s).reading && calib(&s).part > part);
+    hears(&mut s, 0.3, false);
+    assert!(calib(&s).reading && calib(&s).quiet.iter().all(|q| q.level == -70.0), "a voice counts as room");
+
+    // From the click on, and in the last moment.
+    s.app.start_smart();
+    hears(&mut s, 3.0, true);
+    hears(&mut s, 3.3, false);
+    assert!(!calib(&s).reading);
+    hears(&mut s, 0.5, true);
+    assert!(calib(&s).held_up());
+    hears(&mut s, 1.1, false);
+    assert!(calib(&s).reading && calib(&s).quiet.iter().all(|q| q.level == -70.0));
+}
+
+/// A TV never stops: after 8 s of it you can go on, and it counts as part of your room.
+#[test]
+fn the_room_part_goes_on_anyway() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.start_smart();
+    hears(&mut s, 7.8, true);
+    s.run(0.1, vec![]);
+    assert!(s.find("Go on anyway").is_none());
+    hears(&mut s, 0.3, true);
+    s.run(0.1, vec![]);
+    assert!(s.find("A TV or other people?").is_some());
+    click(&mut s, "Go on anyway");
+    assert!(calib(&s).reading && smart::room(&calib(&s).quiet) == -26.0);
+    assert!(s.find("Read this out loud").is_some());
+}
+
+/// Digital silence is no room. It says so, and goes on once the mic is on.
+#[test]
+fn a_dead_mic_is_no_room() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    s.app.start_smart();
+    for _ in 0..150 {
+        s.app.calib.as_mut().unwrap().sound = vec![0.0; SEC / 30];
+        s.app.smart_step();
+    }
+    assert!(calib(&s).part == 0.0 && !calib(&s).reading);
+    s.app.calib.as_mut().unwrap().alive -= Duration::from_secs(3);
+    s.run(0.1, vec![]);
+    assert!(s.find("We can't hear your mic").is_some());
+    hears(&mut s, 3.5, false);
+    s.run(0.1, vec![]);
+    assert!(calib(&s).reading && s.find("We can't hear").is_none());
 }
 
 /// A click beside its window isn't Cancel: not the second one of a double-click on Start, and not
@@ -127,64 +254,219 @@ fn smart_setup_outlives_a_click_beside_it() {
     assert!(s.app.calib.is_none());
 }
 
-/// Smart setup as it stands once you've read for `reading` seconds and it saw `looks` of your voice.
-fn read_for(s: &mut Shot, reading: f32, looks: usize, word: usize) {
+/// Smart setup with you at this word and `looks` of your voice seen.
+fn read_for(s: &mut Shot, looks: usize, word: usize) {
     s.app.start_smart();
     let c = s.app.calib.as_mut().unwrap();
-    for at in [&mut c.start, &mut c.moved, &mut c.heard] {
-        *at -= Duration::from_secs_f32(CALIB_QUIET + reading);
-    }
+    c.start_reading(false);
     (c.quiet, c.talk) = (smart::tests::quiet(-70.0), vec![smart::tests::take(-26.0, -20.0, -40.0); looks]);
-    c.fake = Some(word);
-    s.app.smart_step();
+    c.fake.0 = Some(word);
+    hears(s, 0.034, false);
 }
 
-/// Its recording comes back, and it says how it went.
+/// The half second after the last word goes by, and it says how it went.
 fn finish(s: &mut Shot) {
-    assert!(std::mem::take(&mut s.app.shared.lock().unwrap().record_done), "the recording isn't asked for");
-    s.app.shared.lock().unwrap().recorded = Some(vec![0.0; dsp::SR as usize]);
-    s.app.sync(1.0);
+    if let Some(c) = &mut s.app.calib {
+        c.read = c.read.map(|at| at - Duration::from_millis(500));
+    }
     s.app.smart_step();
     s.run(0.4, vec![]);
 }
 
-/// It ends half a second after the last word, without it once it can't follow you, never before
-/// there's enough to go by, and at the latest after 30 s.
+const ALL: usize = 44;
+
+/// It ends half a second after the last word, with enough of your voice to go by, and never by time.
 #[test]
 fn smart_setup_ends_when_you_have_read_it() {
-    let all = PASSAGE.split_whitespace().count();
-    // Seconds of reading, looks at your voice, words read: it ends now, or half a second on.
-    for (reading, looks, word, now, soon) in [
-        (12.0, 300, all, false, true),
-        (12.0, 300, all - 1, false, false),
-        (8.0, 300, all, false, false), // too short
-        (12.0, 150, all, false, false), // hardly any voice
-        (14.5, 300, 0, false, false),
-        (15.1, 300, 0, true, true), // can't follow you
-        (15.1, 300, 20, false, false), // still follows you
-        (15.1, 150, 0, false, false),
-        (29.0, 0, all, false, false),
-        (30.1, 0, 0, true, true),
-    ] {
+    assert_eq!(PASSAGE.split_whitespace().count(), ALL);
+    // Looks at your voice, words read: it ends half a second on.
+    for (looks, word, ends) in [(200, ALL, true), (150, ALL, false), (200, ALL - 1, false), (200, 0, false), (9000, 20, false)] {
         let mut s = shot(Page::Overview, [720, 520]);
-        read_for(&mut s, reading, looks, word);
-        let case = format!("{reading} s, {looks} looks, word {word}");
-        assert_eq!(s.app.calib.as_ref().unwrap().ending.is_some(), now, "{case}");
-        let c = s.app.calib.as_mut().unwrap();
-        c.read = c.read.map(|at| at - Duration::from_millis(500));
-        s.app.smart_step();
-        assert_eq!(s.app.calib.as_ref().unwrap().ending.is_some(), soon, "{case}, half a second on");
+        read_for(&mut s, looks, word);
+        assert!(s.app.calib.is_some(), "{looks} looks, word {word}");
+        finish(&mut s);
+        assert_eq!(s.app.calib.is_none(), ends, "{looks} looks, word {word}, half a second on");
+        if looks == 150 {
+            // Read in five seconds: anything you say gives it the rest.
+            assert!(s.find("Keep talking a little longer").is_some());
+            hears(&mut s, 2.0, true);
+            assert!(s.app.calib.is_none(), "still not enough");
+        }
     }
 }
 
-/// The recording's sound gets to what follows you, from the start of Smart setup on.
+/// Pauses of minutes, more than ten in all: it waits, and says nothing about them.
+#[test]
+fn smart_setup_waits_as_long_as_you_like() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 0, 1);
+    for word in 2..8 {
+        passes(&mut s, 170);
+        s.app.calib.as_mut().unwrap().fake.0 = Some(word);
+        hears(&mut s, 0.1, false);
+        passes(&mut s, 2);
+        s.run(0.1, vec![]);
+        assert!(calib(&s).word == word && s.find("Take your time. It waits for you").is_some());
+    }
+}
+
+/// With enough of your voice and no new word for 5 s you can say that was all of it.
+#[test]
+fn you_can_say_you_have_read_it_all() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    for (looks, word, secs, shows) in [(200, 20, 4, false), (199, 20, 9, false), (200, 0, 5, true), (200, 43, 5, true)] {
+        read_for(&mut s, looks, word);
+        passes(&mut s, secs);
+        hears(&mut s, 0.1, false);
+        s.run(0.1, vec![]);
+        assert_eq!(s.find("I've read it all").is_some(), shows, "{looks} looks, word {word}, {secs} s");
+    }
+    click(&mut s, "I've read it all");
+    s.app.smart_step();
+    s.run(0.3, vec![]);
+    assert!(s.app.smart_undo.is_some() && s.find("Save this setup?").is_some());
+}
+
+/// A voice too faint to go by is told so, and one that is fine never is.
+#[test]
+fn a_faint_voice_is_told_so() {
+    let says = "Your voice is hardly louder than the room";
+    let mut s = shot(Page::Overview, [720, 520]);
+    for faint in [true, false] {
+        read_for(&mut s, 0, ALL);
+        for _ in 0..61 {
+            hears(&mut s, 0.1, !faint);
+            if faint {
+                s.app.calib.as_mut().unwrap().fake.1 = Some(true);
+                s.app.calib.as_mut().unwrap().sound = vec![0.01; SEC / 6];
+                s.app.smart_step();
+            }
+        }
+        s.run(0.1, vec![]);
+        assert_eq!(s.find(says).is_some(), faint);
+    }
+}
+
+/// Nobody there: after three minutes it stops by itself, with a TV on after fifteen, and nothing
+/// changes.
+#[test]
+fn smart_setup_stops_by_itself() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    let before = s.app.saved.params.clone();
+    let stops = |s: &mut Shot, why: &str| {
+        s.run(0.3, vec![]);
+        assert!(s.app.calib.is_none() && s.app.saved.params == before && s.app.smart_undo.is_none() && !s.app.ask_save, "{why}");
+        assert_eq!(s.app.smart_report, [format!("Smart setup stopped: {why}. Nothing changed.")]);
+        assert!(s.find("Smart setup stopped").is_some() && !s.app.shared.lock().unwrap().mute_sent);
+    };
+    read_for(&mut s, 300, 20);
+    passes(&mut s, 170);
+    hears(&mut s, 0.1, true);
+    passes(&mut s, 170);
+    assert!(s.app.calib.is_some(), "stopped although you talked");
+    s.app.calib.as_mut().unwrap().voice -= Duration::from_secs(10);
+    hears(&mut s, 0.1, false);
+    stops(&mut s, "nobody was reading");
+
+    read_for(&mut s, 300, 20);
+    for _ in 0..14 {
+        passes(&mut s, 60);
+        hears(&mut s, 0.1, true);
+    }
+    assert!(s.app.calib.is_some());
+    s.app.calib.as_mut().unwrap().moved -= Duration::from_secs(60);
+    hears(&mut s, 0.1, true);
+    stops(&mut s, "nobody was reading");
+
+    s.app.start_smart();
+    passes(&mut s, 170);
+    hears(&mut s, 5.0, true);
+    assert!(s.app.calib.is_some());
+    s.app.calib.as_mut().unwrap().voice -= Duration::from_secs(10);
+    hears(&mut s, 0.1, true);
+    stops(&mut s, "there was a voice all the time");
+
+    s.app.start_smart();
+    passes(&mut s, 180);
+    stops(&mut s, "nothing came from your mic");
+}
+
+/// Silence is a pause once you began. Only a mic that gives nothing at all brings the warning, and
+/// it goes as soon as sound comes in again.
+#[test]
+fn only_a_dead_mic_interrupts_you() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 50, 20);
+    passes(&mut s, 60);
+    hears(&mut s, 0.1, false);
+    s.run(0.1, vec![]);
+    assert!(s.find("We can't hear you").is_none());
+    for dead in [vec![], vec![0.0; SEC / 30]] {
+        s.app.calib.as_mut().unwrap().sound = dead;
+        passes(&mut s, 3);
+        s.app.calib.as_mut().unwrap().alive -= Duration::from_secs(3);
+        s.run(0.1, vec![]);
+        assert!(s.find("We can't hear you any more").is_some());
+        hears(&mut s, 0.1, false);
+        s.run(0.1, vec![]);
+        assert!(s.find("We can't hear you").is_none() && calib(&s).word == 20);
+    }
+}
+
+/// The audio starting anew, its meters at 0 and its tap another one, loses nothing of the reading.
+#[test]
+fn reading_goes_on_over_a_restart() {
+    use ringbuf::traits::{Producer, Split};
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 0, 20);
+    s.app.meters.frames = 5000;
+    hears(&mut s, 2.0, true);
+    assert_eq!(calib(&s).talk.len(), 60);
+    s.app.meters.frames = 0;
+    hears(&mut s, 1.0, true);
+    assert_eq!((calib(&s).talk.len(), calib(&s).word, calib(&s).audio.len()), (90, 20, 3 * SEC + SEC / 30));
+    let (mut mic, tap) = ringbuf::HeapRb::<f32>::new(1000).split();
+    s.app.shared.lock().unwrap().tap = Some(tap);
+    mic.push_slice(&[0.1; 480]);
+    s.app.sync(1.0);
+    assert_eq!(calib(&s).sound.len(), 480);
+}
+
+/// While audio runs the view stays. Without it, it can change, and Smart setup goes on in the other.
+#[test]
+fn smart_setup_outlives_the_view() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 50, 20);
+    let ctx = s.ctx.clone();
+    s.app.set_easy(&ctx, true);
+    assert!(!s.app.saved.easy);
+    s.app.needs_restart = true;
+    s.app.set_easy(&ctx, true);
+    s.run(0.3, vec![]);
+    assert!(s.app.saved.easy && calib(&s).word == 20 && s.find(PASSAGE).is_some());
+}
+
+/// What it keeps of the reading: pauses of a second at most, 30 s in all.
+#[test]
+fn long_pauses_are_closed_up() {
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 0, 1);
+    s.app.calib.as_mut().unwrap().audio.clear();
+    for (voice, secs, has) in [(true, 2.0, 2.0), (false, 0.5, 2.5), (true, 1.0, 3.5), (false, 100.0, 4.5), (true, 1.0, 5.5), (true, 60.0, 30.0), (false, 9.0, 30.0)] {
+        hears(&mut s, secs, voice);
+        let kept = calib(&s).audio.len() as f32 / SEC as f32;
+        assert!((kept - has).abs() < 0.05, "{kept} s for {has}");
+    }
+}
+
+/// The mic's sound gets to Smart setup, from its start on.
 #[test]
 fn smart_setup_hears_the_mic() {
     use ringbuf::traits::{Producer, Split};
     let mut s = shot(Page::Overview, [720, 520]);
     let (mut mic, tap) = ringbuf::HeapRb::<f32>::new(1000).split();
     s.app.shared.lock().unwrap().tap = Some(tap);
-    mic.push_slice(&[0.5; 1000]); // a test recording from before
+    mic.push_slice(&[0.5; 1000]); // from the last run
     s.app.start_smart();
     for part in [[0.1; 480], [0.2; 480]] {
         mic.push_slice(&part);
@@ -195,31 +477,33 @@ fn smart_setup_hears_the_mic() {
     assert!(s.app.calib.as_ref().unwrap().sound.is_empty());
 }
 
-/// A real voice from the recording's sound marks the words in the window, and the last one ends it.
+/// Smart setup's marker follows somebody reading the text and it's over with the last word; also
+/// when they were already reading as the text came up, so their first words are lost.
 #[test]
 fn smart_setup_follows_a_voice() {
-    let mut s = shot(Page::Overview, [720, 520]);
-    s.app.start_smart();
-    s.app.calib.as_mut().unwrap().start -= Duration::from_secs_f32(CALIB_QUIET);
-    let mut seen = Vec::new();
-    // What the audio thread hands over in a tenth of a second.
-    for part in dsp::tests::read_wav("tests/fixtures/reading.wav").chunks(1600) {
-        let c = s.app.calib.as_mut().unwrap();
-        c.sound.extend(part.iter().flat_map(|x| [x * 0.1; 3]));
+    let voice = dsp::tests::read_wav("tests/fixtures/reading.wav");
+    for lost in [0, 24_000] {
+        let mut s = shot(Page::Overview, [720, 520]);
+        s.app.start_smart();
+        s.app.calib.as_mut().unwrap().start_reading(false);
+        let mut seen = Vec::new();
+        // What the audio thread hands over in a tenth of a second.
+        for part in voice[lost..].chunks(1600) {
+            let c = s.app.calib.as_mut().unwrap();
+            c.sound.extend(part.iter().flat_map(|x| [x * 0.1; 3]));
+            s.app.smart_step();
+            seen.push(s.app.calib.as_ref().unwrap().word);
+        }
+        s.app.calib.as_mut().unwrap().sound = vec![0.0; dsp::SR as usize];
         s.app.smart_step();
-        seen.push(s.app.calib.as_ref().unwrap().word);
+        let c = s.app.calib.as_mut().unwrap();
+        assert!(seen.is_sorted() && seen[seen.len() / 2] > 10, "{lost}: {seen:?}");
+        assert_eq!((c.word, c.read.is_some()), (ALL, true), "{lost}: {seen:?}");
+        // With enough of the voice seen it's over half a second on.
+        (c.quiet, c.talk) = (smart::tests::quiet(-70.0), vec![smart::tests::take(-26.0, -20.0, -40.0); ENOUGH]);
+        finish(&mut s);
+        assert!(s.app.calib.is_none() && s.app.ask_save);
     }
-    s.app.calib.as_mut().unwrap().sound = vec![0.0; dsp::SR as usize];
-    s.app.smart_step();
-    let c = s.app.calib.as_mut().unwrap();
-    assert!(seen.is_sorted() && seen[seen.len() / 2] > 10, "{seen:?}");
-    assert_eq!((c.word, c.read.is_some()), (PASSAGE.split_whitespace().count(), true), "{seen:?}");
-    // Read in twelve seconds, with enough of the voice seen: it's over half a second on.
-    c.talk = vec![smart::tests::take(-26.0, -20.0, -40.0); 300];
-    c.start -= Duration::from_secs(12);
-    c.read = c.read.map(|at| at - Duration::from_millis(500));
-    s.app.smart_step();
-    assert!(s.app.calib.as_ref().unwrap().ending.is_some());
 }
 
 /// It asks whether to keep the setup after it worked, also when nothing had to change, and not
@@ -229,7 +513,7 @@ fn smart_setup_asks_once_it_worked() {
     let asks = "Save this setup?";
     let mut s = shot(Page::Tools, [720, 520]);
     for run in ["first", "again", "nothing left"] {
-        read_for(&mut s, 16.0, 300, 0);
+        read_for(&mut s, 300, ALL);
         finish(&mut s);
         assert!(s.app.calib.is_none() && s.app.smart_undo.is_some() && s.find(asks).is_some(), "{run}");
         assert!(!s.app.may_update(), "no update under the question");
@@ -238,11 +522,12 @@ fn smart_setup_asks_once_it_worked() {
         assert!(s.find(asks).is_none() && s.app.saved.presets.iter().all(|p| !p.whole), "{run}");
     }
     let mut s = shot(Page::Overview, [720, 520]);
-    read_for(&mut s, 30.1, 10, 0);
-    finish(&mut s);
+    read_for(&mut s, 10, 0);
+    passes(&mut s, 180);
+    s.run(0.4, vec![]);
     assert!(s.app.calib.is_none() && s.app.smart_report.len() == 1 && s.app.smart_undo.is_none());
     assert!(s.find(asks).is_none() && s.find("Save...").is_none(), "asks after it failed");
-    read_for(&mut s, 5.0, 100, 9);
+    read_for(&mut s, 100, 9);
     s.run(0.2, vec![]);
     s.act("key Escape; wait 0.4");
     assert!(s.app.calib.is_none() && s.find(asks).is_none(), "asks after Cancel");
@@ -253,8 +538,9 @@ fn smart_setup_asks_once_it_worked() {
 fn smart_setup_that_fails_says_only_that() {
     let mut s = shot(Page::Overview, [720, 520]);
     s.state("tuned");
-    read_for(&mut s, 30.1, 10, 0);
-    finish(&mut s);
+    read_for(&mut s, 10, 0);
+    passes(&mut s, 180);
+    s.run(0.4, vec![]);
     assert!(s.app.smart_report.len() == 1 && s.app.smart_undo.is_none());
     assert!(s.find("What Smart setup did").is_none() && s.find("Undo").is_none());
 }
@@ -305,7 +591,8 @@ fn smart_setup_can_be_saved() {
     assert_eq!(s.app.saved.presets.len(), others + 3);
 }
 
-/// The text is there whole and big in every window, at every word, and nothing moves as you read.
+/// The text is there whole and big in every window, at every word, and nothing moves as you read or
+/// as it says something under it.
 #[test]
 fn the_text_to_read_fits() {
     for (size, easy, height) in [([1320, 820], false, 5.0 * 26.0), ([720, 520], false, 5.0 * 26.0), ([440, 620], true, 7.0 * 22.0), ([440, 480], true, 6.0 * 20.0)] {
@@ -318,7 +605,8 @@ fn the_text_to_read_fits() {
         s.app.calib = None;
         let mut before = None;
         for word in 0..=PASSAGE.split_whitespace().count() {
-            read_for(&mut s, 4.0, 0, word);
+            read_for(&mut s, 0, word);
+            s.app.calib.as_mut().unwrap().voice -= Duration::from_secs(8);
             s.run(if word == 0 { 0.4 } else { 0.05 }, vec![]);
             // Shot only lists text that nothing cuts off.
             let text = s.find(PASSAGE).unwrap_or_else(|| panic!("cut off at {size:?}"));
@@ -327,6 +615,22 @@ fn the_text_to_read_fits() {
             assert!(before.get_or_insert(text).expand(6.0).contains_rect(text), "moves at word {word}, {size:?}");
             assert_eq!(s.find("Cancel").unwrap(), cancel, "word {word}, {size:?}");
             assert_eq!(s.find("We can't hear you").is_some(), word == 0, "word {word}, {size:?}");
+        }
+        for (state, says) in [
+            ("voice", "Others hear silence until it's done."),
+            ("tv", "A TV or other people?"),
+            ("deaf", "We can't hear your mic"),
+            ("read0", "We can't hear you yet"),
+            ("read20", "Take your time. It waits"),
+            ("stuck20", "Take your time"),
+            ("faint20", "Your voice is hardly louder"),
+        ] {
+            s.state(state);
+            s.run(0.4, vec![]);
+            let under = s.find(says).unwrap_or_else(|| panic!("no {says} at {size:?}"));
+            assert_eq!(s.find("Cancel").unwrap(), cancel, "{state}, {size:?}");
+            // What's between them: the bar's margin, the dialog's two and the button's.
+            assert!(under.bottom() + 7.0 + 48.0 + 6.0 <= cancel.top(), "{state} is too high for its place at {size:?}: {under:?} over {cancel:?}");
         }
     }
 }

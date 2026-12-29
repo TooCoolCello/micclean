@@ -271,7 +271,6 @@ impl Shot {
             "recording" => a.shared.lock().unwrap().record_progress = Some(0.4),
             "clip" => a.clip = Some(vec![0.0; 100]),
             "playing" => (a.clip, a.plays_cleaned, a.rendering) = (Some(vec![0.0; 100]), true, Some(std::thread::spawn(Vec::new))),
-            "tuning" => a.start_smart(),
             "asks" => (a.smart_undo, a.ask_save) = (Some(Params::default()), true),
             "default_saved" => frame::save_preset(&mut a.saved, MY_DEFAULT, true),
             "default_left" => {
@@ -292,13 +291,33 @@ impl Shot {
                 (self.chain.meters.in_db, self.chain.meters.out_db) = (-120.0, -120.0);
                 (a.raw_hold, a.heard) = (-120.0, Instant::now() - Duration::from_secs(60));
             }
-            // Further into Smart setup: "read20" has read 20 words, "read0" nothing came in for 4 s.
-            _ if name.starts_with("read") => {
+            // Smart setup's room part: quiet, someone talks, a TV never stops, the mic gives nothing.
+            "tuning" | "voice" | "tv" | "deaf" => {
                 a.start_smart();
-                let (word, c) = (name[4..].parse().unwrap(), a.calib.as_mut().unwrap());
-                let past = Duration::from_secs_f32(CALIB_QUIET + 4.0);
-                (c.fake, c.start) = (Some(word), c.start - past);
-                (c.heard, c.moved) = if word == 0 { (c.heard - past, c.moved - past) } else { (Instant::now(), Instant::now()) };
+                let c = a.calib.as_mut().unwrap();
+                (c.part, c.room) = (0.4, vec![(smart::tests::quiet(-70.0)[0], SEC / 30, true); 30]);
+                match name {
+                    "voice" => c.vain = SEC,
+                    "tv" => c.vain = 8 * SEC,
+                    "deaf" => c.alive -= Duration::from_secs(8),
+                    _ => {}
+                }
+            }
+            // Its reading part, at the word in the name: "read20", "read0" with nothing heard for a
+            // while, "stuck20" with no new word, "faint20" with too quiet a voice.
+            _ if ["read", "stuck", "faint"].iter().any(|n| name.starts_with(n)) => {
+                a.start_smart();
+                let word = name.trim_start_matches(char::is_alphabetic).parse().unwrap();
+                let c = a.calib.as_mut().unwrap();
+                c.start_reading(false);
+                c.fake.0 = Some(word);
+                let past = Duration::from_secs(9);
+                match name.trim_end_matches(char::is_numeric) {
+                    "read" if word == 0 => c.voice -= past,
+                    "read" => {}
+                    "stuck" => (c.talk, c.moved) = (vec![smart::tests::take(-26.0, -20.0, -40.0); ENOUGH], c.moved - past),
+                    _ => (c.vain, c.moved) = (10 * SEC, c.moved - past),
+                }
             }
             _ => panic!("no such state: {name}"),
         }

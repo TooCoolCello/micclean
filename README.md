@@ -41,9 +41,9 @@ The Mac version is new and untested so far; it has everything except plugins.
 - Live graphs, most of which you can drag. With Hear myself on Cleaned, hold a button to hear only
   what an effect takes away, adds or listens to (others hear silence meanwhile). Controls that add
   delay show how much
-- Smart setup: 3 seconds of your room and you reading a few lines set the main controls for your voice, then
-  get tried on that recording so your loudest words stay clear of the limiter. Undo, and a
-  Suggest button in each effect
+- Smart setup: it listens to your room, then waits word by word while you read a few lines, as slowly
+  as you like. That sets the main controls for your voice, tried on what you read so your loudest
+  words stay clear of the limiter. Undo, and a Suggest button in each effect
 - Record 10 seconds, then compare the original with the processed version
 - Setup walks you through your mic (and which input of an audio interface it's on), VB-Cable,
   headphones or speakers, then Smart setup. A banner says what to fix when something's off

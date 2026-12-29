@@ -7,15 +7,15 @@ impl App {
         self.trace_out(m);
         self.tool_header(ui, "Record 10 seconds, then hear them as they were and cleaned");
         over_graph(ui, |ui| {
-            let recording = self.record_progress.is_some() && self.calib.is_none();
+            let recording = self.record_progress.is_some();
             // Not while Smart setup listens: the playback would end up in its measurement.
             let has_clip = self.clip.is_some() && !recording && self.calib.is_none();
-            let can_record = self.record_progress.is_none() && self.running();
+            let can_record = !recording && self.calib.is_none() && self.running();
             let rendering = self.rendering.is_some();
             let on = self.saved.devices.monitor.as_deref().unwrap_or("your default output");
             let desc = format!("Plays on {on}. {}", hear::ONLY_YOU);
             let (mut record, mut original, mut cleaned, mut stop) = (false, false, false, false);
-            let progress = self.record_progress.filter(|_| recording);
+            let progress = self.record_progress;
             let control = |ui: &mut egui::Ui| {
                 stop = ui::icon_button(ui, self.playback.is_some() || rendering, icon::STOP, "Stop").clicked();
                 cleaned = ui::icon_button(ui, has_clip && !rendering, icon::PLAY, if rendering { "Cleaning" } else { "Cleaned" }).clicked();
