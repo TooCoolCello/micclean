@@ -50,6 +50,8 @@ pub struct Side {
     /// The glitches Tacet counted so far, and whether it had to start the mic again.
     glitches: u32,
     pub restarted: bool,
+    /// Something came from the mic since the last look.
+    pub heard: bool,
     /// What the last look for a faster way was about, and what it found, or has to say.
     looked: Option<(Job, Vec<String>, Vec<String>)>,
     found: Option<Receiver<Found>>,
@@ -471,6 +473,9 @@ impl App {
         if std::mem::take(&mut self.side.restarted) && self.side.watch.blames(now) {
             return self.fast_failed("The sound stopped, and Tacet had to start it again.".into());
         }
+        if std::mem::take(&mut self.side.heard) {
+            self.side.watch.hears(now);
+        }
         if !self.running() {
             return; // nobody counts gaps now
         }
@@ -587,6 +592,9 @@ mod tests {
 
     fn logic(s: &mut Shot) {
         s.app.next_update_check = Instant::now() + Duration::from_secs(3600); // never asks GitHub
+        let mut sh = s.app.shared.lock().unwrap();
+        sh.channel_peak[0] = 10f32.powf(sh.meters.in_db / 20.0);
+        drop(sh);
         let ctx = s.ctx.clone();
         eframe::App::logic(&mut s.app, &ctx, &mut eframe::Frame::_new_kittest());
     }
@@ -890,6 +898,19 @@ mod tests {
             s.app.next_check = Instant::now();
             assert_eq!(fast(&mut s), pass < 5, "pass {pass}: {:?}", went(&s));
             s.app.side.watch.age(Duration::from_secs(3));
+        }
+    }
+
+    /// A driver that leaves Windows' mic open but silent. A very quiet one isn't that.
+    #[test]
+    fn a_trial_without_a_sound_fails() {
+        for (db, kept) in [(f32::NEG_INFINITY, false), (-110.0, true)] {
+            let mut s = tries(driver());
+            s.app.shared.lock().unwrap().meters.in_db = db;
+            let _on = plays(&mut s);
+            s.app.side.watch.age(LONG);
+            assert_eq!(fast(&mut s), kept, "{db} dB: {:?}", went(&s));
+            assert_eq!(matches!(went(&s), Went::Well { .. }), kept);
         }
     }
 

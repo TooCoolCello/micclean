@@ -1510,6 +1510,8 @@ impl App {
         }
         self.record_progress = sh.record_progress;
         let peaks = std::mem::take(&mut sh.channel_peak);
+        // Even a quiet mic has noise. This is before echo cancellation, which adds some of its own.
+        self.side.heard |= peaks.iter().any(|&p| p > 0.0);
         for (h, p) in self.chan_hold.iter_mut().zip(peaks) {
             *h = (20.0 * p.max(1e-6).log10()).max(*h - fall);
         }
