@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_ContainerId, PKEY_Device_EnumeratorName};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender};
+use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, eCapture, eRender};
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::core::{GUID, w};
@@ -153,7 +153,7 @@ impl Driver {
                 // SAFETY: as above; fills in the one struct.
                 let ok = unsafe { (self.vtbl().channel)(self.0, &mut c) } == 0;
                 let name = c.name.split(|&b| b == 0).next().unwrap_or_default();
-                ok.then(|| (String::from_utf8_lossy(name).into_owned(), c.kind))
+                ok.then(|| (text(name), c.kind))
             };
             (0..n).map(one).collect::<Option<Vec<_>>>()
         };
@@ -183,6 +183,12 @@ impl Drop for Driver {
         // SAFETY: gives back the one reference load() got.
         unsafe { (self.vtbl().release)(self.0) };
     }
+}
+
+/// A driver's text: UTF-8, or the PC's old code page. Most of those agree with Latin-1 on the letters
+/// of western Europe.
+fn text(b: &[u8]) -> String {
+    str::from_utf8(b).map_or_else(|_| b.iter().map(|&b| b as char).collect(), Into::into)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,8 +444,10 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        // A driver can hang while it closes, too: then its thread is left behind as in start().
+        let since = Instant::now();
+        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && since.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -546,8 +554,9 @@ fn start<P: FnMut(&mut [f32]) + Send + 'static>(plan: impl FnOnce() -> Result<Pl
     let thread = std::thread::Builder::new().name("micclean asio".into()).spawn(body).map_err(|e| Busy(e.to_string()))?;
     let mut stream = Stream { shared, thread: Some(thread), going: Going::default() };
     // A driver can sit on a message box of its own. Then nobody waits for it: its thread closes
-    // everything again when it gets that far.
-    match rx.recv_timeout(Duration::from_secs(10)) {
+    // everything again when it gets that far. Tacet gives its helper 10 s, and Windows' way needs
+    // some of them.
+    match rx.recv_timeout(Duration::from_secs(6)) {
         Ok(going) => {
             stream.going = going?;
             Ok(stream)
@@ -574,13 +583,14 @@ fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &S
     let at = to.find(&ins, &outs)?;
     let kinds = [Kind::of(ins[at[0]].1)?, Kind::of(outs[at[1]].1)?, Kind::of(outs[at[2]].1)?];
     let sizes = sizes(allowed, size, rate)?;
-    VOLUME.store(volume().ok_or(Busy(NO_VOLUME.into()))?.to_bits(), Relaxed);
+    let loud = volume().ok_or(Busy(NO_VOLUME.into()))?;
     // It took so long that nobody waits any more.
     if shared.stop.load(Relaxed) {
         return Ok(());
     }
 
     let open = Open::claim(driver)?;
+    VOLUME.store(loud.to_bits(), Relaxed);
     RATE.store(rate, Relaxed);
     let mut buffers = [0, 1, 2].map(|n| Buffer { input: (n == 0) as i32, channel: at[n] as i32, halves: [null_mut(); 2] });
     let size = sizes.into_iter().find(|&n| open.driver.create(&mut buffers, n)).ok_or(Busy("The interface's ASIO driver refused its buffers. Another program may be using it.".into()))?;
@@ -596,6 +606,9 @@ fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &S
     unsafe { *IO.0.get() = Some(io) };
     STATE.store(READY, Release);
 
+    if shared.stop.load(Relaxed) {
+        return Ok(()); // the buffers took their time, too
+    }
     if !open.driver.start() {
         return Err(Busy(NO_START.into()));
     }
@@ -606,18 +619,25 @@ fn run(plan: Plan, process: impl FnOnce(u32) -> Process, room: &Room, shared: &S
         }
         pump(Duration::from_millis(5));
     }
+    let latency = open.driver.latency();
     // One that gives no number has at least a buffer each way.
-    let samples = open.driver.latency().unwrap_or(2 * size);
-    // Some tell of a new delay on every start: that one was just read.
-    let _ = CHANGED.compare_exchange(DELAY, 0, Relaxed, Relaxed);
+    let samples = latency.filter(|&n| n > 0).unwrap_or(2 * size);
     shared.running.store(true, Release);
     let _ = ready.send(Ok(Going { size: size as u16, rate, delay: samples as f32 * 1000.0 / rate as f32 }));
 
     // An interface that's unplugged often just stops calling.
     let (mut calls, mut since) = (0, Instant::now());
-    while !shared.stop.load(Relaxed) && CHANGED.load(Relaxed) == 0 && since.elapsed() < QUIET {
-        if calls != CALLS.load(Relaxed) {
-            (calls, since) = (CALLS.load(Relaxed), Instant::now());
+    while !shared.stop.load(Relaxed) && CHANGED.load(Relaxed) != RESET {
+        // Some tell of a new delay on every start, and it's the one just read.
+        if CHANGED.compare_exchange(DELAY, 0, Relaxed, Relaxed).is_ok() && open.driver.latency() != latency {
+            break;
+        }
+        // The calls first: this thread may itself have been kept waiting.
+        let now = CALLS.load(Relaxed);
+        if now != calls {
+            (calls, since) = (now, Instant::now());
+        } else if since.elapsed() > QUIET {
+            break;
         }
         if let Some(v) = volume() {
             VOLUME.store(v.to_bits(), Relaxed);
@@ -834,14 +854,16 @@ struct End {
     thing: String,
     /// What Windows found it on: "USB", "PCI", or a driver's own like "TUSBAUDIO_ENUM".
     bus: String,
+    /// Headphones, a headset or S/PDIF as Windows sees it, whose name is in its own language.
+    aside: bool,
 }
 
 impl End {
-    fn new(name: &str, container: &str, bus: &str) -> End {
+    fn new(name: &str, container: &str, bus: &str, form: &str) -> End {
         let (label, unit) = split(name).unwrap_or((name, name));
         // This one is the PC itself, with everything that's built in or only made up.
         let known = !container.is_empty() && !container.to_lowercase().contains("0000-0000-ffff-ffffffffffff");
-        End { name: name.into(), label: label.into(), unit: unit.into(), thing: if known { container } else { unit }.into(), bus: bus.to_lowercase() }
+        End { name: name.into(), label: label.into(), unit: unit.into(), thing: if known { container } else { unit }.into(), bus: bus.to_lowercase(), aside: matches!(form, "3" | "5" | "8") }
     }
 
     /// Whether that driver is for the same maker's interface on another bus: some install both.
@@ -887,7 +909,7 @@ fn route(mic: &str, channel: Option<u16>, out: &str, ins: &[End], outs: &[End], 
         return Err(Never(format!("More than one interface could belong to {}.", driver.1)));
     }
     let spot = |e: &End, all: &[End], channel| {
-        let s = Spot { label: e.label.clone(), channel, only: all.iter().filter(|x| x.thing == e.thing).count() == 1 };
+        let s = Spot { label: e.label.clone(), channel, only: all.iter().filter(|x| x.thing == e.thing).count() == 1, aside: e.aside };
         // Neither the only one nor numbered: the driver's own names won't tell either.
         if s.only || numbered(&s.label).1 > 0 { Ok(s) } else { Err(s.unsure()) }
     };
@@ -901,6 +923,7 @@ struct Spot {
     channel: usize,
     /// The interface has no other device in this direction.
     only: bool,
+    aside: bool,
 }
 
 impl Spot {
@@ -920,9 +943,9 @@ impl Spot {
             _ => {}
         }
         // The only device there is starts at the driver's first channel. Unless it's named for
-        // later or for fewer ones, or it's a headphone output beside others.
-        let phones = self.label.to_lowercase().contains("phones") && names.len() > 2;
-        if self.only && first < 2 && (last <= first || n < last) && !phones && n < names.len() { Ok(n) } else { Err(self.unsure()) }
+        // later or for fewer ones, or it's a headphone or digital output beside others.
+        let aside = (self.aside || self.label.to_lowercase().contains("phones")) && names.len() > 2;
+        if self.only && first < 2 && (last <= first || n < last) && !aside && n < names.len() { Ok(n) } else { Err(self.unsure()) }
     }
 }
 
@@ -932,8 +955,8 @@ impl Spot {
 fn numbered(name: &str) -> (String, usize, usize) {
     let (mut what, mut numbers, mut sides) = (String::new(), vec![], vec![]);
     for w in words(name) {
-        match (w.parse(), w.as_str()) {
-            (Ok(n), _) => numbers.push(n),
+        match (w.parse::<u16>(), w.as_str()) {
+            (Ok(n), _) => numbers.push(n as usize),
             (_, "l" | "left") => sides.push(1),
             (_, "r" | "right") => sides.push(2),
             (_, "in" | "inputs") => what += "input",
@@ -1000,7 +1023,7 @@ fn ends(all: &[(String, IMMDevice)]) -> Vec<End> {
         let _ = unsafe { d.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(key)).and_then(|v| PropVariantToString(&v, &mut s)) };
         String::from_utf16_lossy(s.split(|&c| c == 0).next().unwrap_or_default())
     };
-    all.iter().map(|(name, d)| End::new(name, &text(d, &PKEY_Device_ContainerId), &text(d, &PKEY_Device_EnumeratorName))).collect()
+    all.iter().map(|(name, d)| End::new(name, &text(d, &PKEY_Device_ContainerId), &text(d, &PKEY_Device_EnumeratorName), &text(d, &PKEY_AudioEndpoint_FormFactor))).collect()
 }
 
 const NO_VOLUME: &str = "Windows doesn't say how loud the headphones are.";
@@ -1021,7 +1044,7 @@ fn windows_volume(device: &IMMDevice) -> Option<Box<dyn Fn() -> Option<f32>>> {
 mod tests {
     use super::*;
     use crate::dfn::tests::ALLOCATED;
-    use std::sync::atomic::{AtomicPtr, AtomicUsize};
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize};
     use std::sync::{Mutex, MutexGuard};
 
     fn named(all: &[&str]) -> Vec<(String, String)> {
@@ -1031,7 +1054,7 @@ mod tests {
     /// The driver whose name goes with that interface on that bus, if just one does.
     fn picked(unit: &str, bus: &str, drivers: &[&str]) -> Option<String> {
         let (mic, out) = (format!("Mic ({unit})"), format!("Speakers ({unit})"));
-        let end = |name| [End::new(name, "", bus)];
+        let end = |name| [End::new(name, "", bus, "")];
         Some(route(&mic, None, &out, &end(&mic), &end(&out), &named(drivers)).ok()?.0.1)
     }
 
@@ -1105,7 +1128,7 @@ mod tests {
         // A name, and which thing it's on.
         type Names<'a> = &'a [(&'a str, &'a str)];
         let to = |mic: &str, out: &str, ins: Names, outs: Names| {
-            let ends = |all: Names| all.iter().map(|(name, thing)| End::new(name, thing, "USB")).collect::<Vec<_>>();
+            let ends = |all: Names| all.iter().map(|(name, thing)| End::new(name, thing, "USB", "")).collect::<Vec<_>>();
             route(mic, Some(1), out, &ends(ins), &ends(outs), &drivers).map(|(d, m, o)| (d.0, m.channel, m.only, o.channel, o.only))
         };
         let on = |ins: Names, outs: Names| to(ins[0].0, outs[0].0, ins, outs);
@@ -1171,10 +1194,20 @@ mod tests {
             ("Headphones", 0, true, &main, None),
             ("Headphones", 1, true, &["Out 1", "Out 2"], Some(1)),
             ("Line 1/2", 0, true, &["Line 1", "Line 1", "Line 2"], None), // which of the two
+            ("Line 18446744073709551615", 1, false, &["Line"], None),
         ] {
             let names: Vec<_> = names.iter().map(|n| (n.to_string(), 18)).collect();
-            assert_eq!(Spot { label: label.into(), channel, only }.find(&names, 0).ok(), at, "{label} {channel}");
+            assert_eq!(Spot { label: label.into(), channel, only, aside: false }.find(&names, 0).ok(), at, "{label} {channel}");
         }
+        // Headphones in another language, and a digital output: Windows says what they are.
+        let names: Vec<_> = main.iter().map(|n| (n.to_string(), 18)).collect();
+        for (label, form, at) in [("Lautsprecher", "1", Some(0)), ("Kopfhörer", "3", None), ("SPDIF", "8", None)] {
+            let (mic, out) = ("Mic (Maker X)", format!("{label} (Maker X)"));
+            let end = |name, form| [End::new(name, "", "USB", form)];
+            let (_, _, spot) = route(mic, None, &out, &end(mic, "4"), &end(&out, form), &named(&["Maker ASIO"])).unwrap();
+            assert_eq!(spot.find(&names, 0).ok(), at, "{label}");
+        }
+        assert_eq!((text(b"Entr\xe9e 1"), text("Entrée 1".as_bytes())), ("Entrée 1".into(), "Entrée 1".into()));
     }
 
     #[test]
@@ -1230,6 +1263,10 @@ mod tests {
         sizes: [i32; 4],
         takes: fn(i32) -> bool,
         gives: bool,
+        /// What it says its delay is, in samples.
+        delay: AtomicI32,
+        /// Its stop doesn't come back while this is set.
+        hangs: AtomicBool,
         /// What the mic hears on that thread.
         input: Vec<u8>,
         log: Mutex<Vec<String>>,
@@ -1329,14 +1366,17 @@ mod tests {
             t.join().unwrap();
         }
         f.note("stop");
+        while f.hangs.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         0
     }
     unsafe extern "system" fn channels(_: *mut Object, i: *mut i32, o: *mut i32) -> i32 {
         unsafe { (*i, *o) = (2, 4) };
         0
     }
-    unsafe extern "system" fn latencies(_: *mut Object, i: *mut i32, o: *mut i32) -> i32 {
-        unsafe { (*i, *o) = (100, 140) };
+    unsafe extern "system" fn latencies(o: *mut Object, i: *mut i32, out: *mut i32) -> i32 {
+        unsafe { (*i, *out) = (0, me(o).delay.load(Relaxed)) };
         0
     }
     unsafe extern "system" fn fake_sizes(o: *mut Object, a: *mut i32, b: *mut i32, c: *mut i32, d: *mut i32) -> i32 {
@@ -1408,6 +1448,8 @@ mod tests {
                 sizes: [32, 2048, 128, -1],
                 takes: |_| true,
                 gives: true,
+                delay: 240.into(),
+                hangs: false.into(),
                 input: 0.5f32.to_le_bytes().to_vec(),
                 log: Mutex::default(),
                 memory: Mutex::default(),
@@ -1473,7 +1515,7 @@ mod tests {
         }
 
         fn listen(self: &Arc<Self>, volume: &Arc<AtomicU32>, process: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, Refused> {
-            let spot = |label: &str, channel| Spot { label: label.into(), channel, only: false };
+            let spot = |label: &str, channel| Spot { label: label.into(), channel, only: false, aside: false };
             self.open(volume, Where::Named(spot("Line 1/2", 1), spot("Out 3/4", 0)), None, |_| process)
         }
     }
@@ -1651,10 +1693,12 @@ mod tests {
             // What changes nothing doesn't end it.
             let c = fake.callbacks();
             (c.rate_changed)(48000.0);
+            (c.message)(6, 0, null_mut(), null_mut());
             let answers = [(1, 3), (1, 4), (1, 6), (1, 7), (1, 99), (2, 0), (5, 0), (7, 0), (99, 0)].map(|(what, v)| (c.message)(what, v, null_mut(), null_mut()));
             assert_eq!(answers, [1, 1, 1, 0, 0, 2, 0, 0, 0]);
             std::thread::sleep(Duration::from_millis(120));
             assert!(stream.running());
+            fake.delay.store(300, Relaxed);
             ask(c);
             soon("still running", || !stream.running());
             assert_eq!(fake.log(), WHOLE);
@@ -1710,13 +1754,72 @@ mod tests {
     fn a_second_one_leaves_the_first_alone() {
         let _turn = turn();
         let (one, two) = (Fake::new(|_| {}), Fake::new(|_| {}));
-        let stream = one.listen(&at(1.0), |_| {}).unwrap();
+        let stream = one.listen(&at(0.25), |_| {}).unwrap();
         assert!(matches!(two.listen(&at(1.0), |_| {}), Err(Busy(e)) if e.contains("open already")));
         assert_eq!(two.log(), "init, release");
         let ticks = one.ticks.load(Relaxed);
         soon("the first stopped", || one.ticks.load(Relaxed) > ticks + 20);
+        assert!(one.played().iter().all(|x| *x <= 0.125), "the second's volume on the first");
         assert!(stream.running());
         drop(stream);
         drop(two.listen(&at(1.0), |_| {}).unwrap());
+    }
+
+    #[test]
+    fn a_driver_that_hangs_holds_nobody_up() {
+        let _turn = turn();
+        let fake = Fake::new(|f| f.hangs = true.into());
+        let stream = fake.listen(&at(1.0), |_| {}).unwrap();
+        let since = Instant::now();
+        let free = fake.clone();
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            free.hangs.store(false, Relaxed);
+        });
+        drop(stream);
+        assert!(since.elapsed() < Duration::from_secs(3), "waited {:?}", since.elapsed());
+        free.join().unwrap();
+        soon("never closed", || Arc::strong_count(&fake) == 1);
+        assert_eq!(fake.log(), WHOLE);
+    }
+
+    #[test]
+    fn a_wait_of_our_own_isnt_the_drivers_silence() {
+        let _turn = turn();
+        let fake = Fake::new(|_| {});
+        let (me, asked) = (fake.clone(), AtomicUsize::new(0));
+        let slow = move || {
+            if asked.fetch_add(1, Relaxed) == 2 {
+                std::thread::sleep(QUIET + Duration::from_millis(200));
+            }
+            Some(1.0)
+        };
+        let plan = move || Ok(Plan { driver: me.driver(), to: Where::Picked([1, 2, 3]), size: None, volume: Box::new(slow) });
+        let stream = start(plan, |_| |_: &mut [f32]| {}).unwrap();
+        std::thread::sleep(QUIET * 2);
+        assert!(stream.running());
+    }
+
+    #[test]
+    fn nothing_starts_once_nobody_waits() {
+        let _turn = turn();
+        let (fake, shared, room) = (Fake::new(|_| {}), Arc::new(Shared::default()), Room::enter());
+        let plan = Plan { driver: fake.driver(), to: Where::Picked([1, 2, 3]), size: None, volume: Box::new(|| Some(1.0)) };
+        let gone = shared.clone();
+        let make = move |_| -> Process {
+            gone.stop.store(true, Relaxed);
+            Box::new(|_| {})
+        };
+        assert_eq!(run(plan, make, &room, &shared, &std::sync::mpsc::sync_channel(1).0), Ok(()));
+        assert!(!fake.log().contains("start"), "{}", fake.log());
+    }
+
+    #[test]
+    fn a_delay_it_doesnt_know_isnt_shown_as_none() {
+        let _turn = turn();
+        for samples in [0, -48] {
+            let fake = Fake::new(|f| f.delay = samples.into());
+            assert_eq!(fake.listen(&at(1.0), |_| {}).unwrap().delay_ms(), 256.0 / 48.0);
+        }
     }
 }
