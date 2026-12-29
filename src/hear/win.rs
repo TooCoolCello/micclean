@@ -149,8 +149,8 @@ impl Mic {
 /// buffer, and each block goes there the moment it comes.
 pub fn listen(from: Source, out: &str, knobs: &Knobs, say: &mut dyn FnMut(Say)) -> Result<(), String> {
     let _ = wasapi::initialize_mta();
-    // Below 128 frames there's little left to win, and more to miss. The usual way when another
-    // program holds the period where it is.
+    // Fewer than 128 frames would be faster still, but are missed more easily. The usual way when
+    // another program holds the period where it is.
     let ears = open(Direction::Render, out, Some(128)).or_else(|_| open(Direction::Render, out, None))?;
     let render = ears.client.get_audiorenderclient().map_err(wasapi_err)?;
     let clock = ears.client.get_audioclock().map_err(wasapi_err)?;

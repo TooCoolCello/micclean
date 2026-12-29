@@ -316,7 +316,6 @@ impl Drop for Mine {
 #[ignore]
 fn the_helper() {
     let Ok(args) = std::env::var("MC_HELPER") else { return };
-    println!(); // ends the test runner's own line
     let start = std::time::Instant::now();
     side::helper(&args.lines().map(String::from).collect::<Vec<_>>());
     let (t, mut cpu) = (start.elapsed().as_secs_f64(), [0u64; 4]);

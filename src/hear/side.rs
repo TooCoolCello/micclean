@@ -57,15 +57,13 @@ pub struct Side {
     channels: Option<(String, Receiver<Result<Channels, String>>)>,
 }
 
-/// The listening side at work. It ended when `says` does.
+/// The listening side at work. It ended when it says why, or `says` does.
 pub struct Run {
     pub how: How,
     pub says: Receiver<Say>,
     told: Option<Level>,
     start: Instant,
     ready: bool,
-    never: bool,
-    why: Option<String>,
 }
 
 pub enum How {
@@ -75,8 +73,8 @@ pub enum How {
 }
 
 impl Run {
-    fn new(how: How, says: Receiver<Say>, why: Option<String>) -> Self {
-        Self { how, says, told: None, start: Instant::now(), ready: false, never: false, why }
+    fn new(how: How, says: Receiver<Say>) -> Self {
+        Self { how, says, told: None, start: Instant::now(), ready: false }
     }
 
     pub fn start(job: &Job, ear: &Mutex<Option<Feed>>) -> Self {
@@ -84,11 +82,14 @@ impl Run {
         use plain::listen;
         #[cfg(windows)]
         use win::listen;
+        let (tx, says) = channel();
         if job.mic.is_some() {
-            return Self::helper(job).unwrap_or_else(|e| Self::new(How::Thread(Arc::default()), channel().1, Some(e)));
+            return Self::helper(job).unwrap_or_else(|e| {
+                let _ = tx.send(Say::Failed(e));
+                Self::new(How::Thread(Arc::default()), says)
+            });
         }
         let from = feed(ear);
-        let (tx, says) = channel();
         let (knobs, out) = (Arc::new(Knobs::default()), job.out.clone());
         let k = knobs.clone();
         std::thread::spawn(move || {
@@ -99,7 +100,7 @@ impl Run {
             drop(tx);
             crate::wake();
         });
-        Self::new(How::Thread(knobs), says, None)
+        Self::new(How::Thread(knobs), says)
     }
 
     fn helper(job: &Job) -> Result<Self, String> {
@@ -111,7 +112,7 @@ impl Run {
             drop(tx);
             crate::wake();
         });
-        Ok(Self::new(How::Helper(child, stdin), says, None))
+        Ok(Self::new(How::Helper(child, stdin), says))
     }
 
     /// Passes a new level on.
@@ -155,13 +156,14 @@ fn spawn(args: &[&str]) -> Result<Child, String> {
 
 /// What it says, one JSON value a line. A line that's none (a driver's own chatter) counts for nothing.
 fn lines<T: serde::de::DeserializeOwned>(from: impl std::io::Read) -> impl Iterator<Item = T> {
-    std::io::BufReader::new(from).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str(&l).ok())
+    std::io::BufReader::new(from).split(b'\n').map_while(Result::ok).filter_map(|l| serde_json::from_slice(&l).ok())
 }
 
 fn print(what: &impl Serialize) {
     let mut out = std::io::stdout().lock();
     if let Ok(l) = serde_json::to_string(what) {
-        let _ = writeln!(out, "{l}").and_then(|()| out.flush());
+        // A driver's chatter may not have ended its line.
+        let _ = writeln!(out, "\n{l}").and_then(|()| out.flush());
     }
 }
 
@@ -300,7 +302,10 @@ impl Side {
                 if since.elapsed() > Duration::from_secs(3) {
                     let _ = child.kill();
                 }
-                return false;
+                // One stuck in its driver can't be killed. Nothing more to do about it, and Tacet has to end.
+                if since.elapsed() < Duration::from_secs(4) {
+                    return false;
+                }
             }
             self.ending = None;
         }
@@ -348,10 +353,11 @@ impl App {
         let Some(job) = self.side.job.clone() else { return };
 
         let level = self.hear_level();
-        let (mut howled, mut ended) = (false, None);
+        // Why, if it said so, and whether it can't work at all.
+        let (mut howled, mut ended) = (false, None::<(Option<String>, bool)>);
         if let Some(run) = &mut self.side.run {
             run.turn(level);
-            loop {
+            while ended.is_none() {
                 match run.says.try_recv() {
                     Ok(Say::Ready { goes, bluetooth }) => {
                         run.ready = true;
@@ -364,21 +370,19 @@ impl App {
                     Ok(Say::Delay(ms)) => self.side.delay = Some(ms),
                     Ok(Say::Howl) => howled = true,
                     Ok(Say::Log(what)) => logfile::line(&format!("Hear myself: {what}")),
-                    Ok(Say::Never(why)) => (run.never, run.why) = (true, Some(why)),
-                    Ok(Say::Failed(why)) => run.why = Some(why),
+                    // Not when its process ends: a driver can hang there.
+                    Ok(Say::Never(why)) => ended = Some((Some(why), true)),
+                    Ok(Say::Failed(why)) => ended = Some((Some(why), false)),
                     Err(TryRecvError::Empty) => {
                         // A driver may take its time, and says so itself after 6 s.
                         let limit = if job.fast.is_some() { 15 } else { 10 };
                         if !run.ready && run.start.elapsed() > Duration::from_secs(limit) {
                             let why = job.fast.is_none().then(|| format!("{} didn't answer", job.out));
-                            ended = Some((why, run.never, run.ready, false));
+                            ended = Some((why, false));
                         }
                         break;
                     }
-                    Err(TryRecvError::Disconnected) => {
-                        ended = Some((run.why.take(), run.never, run.ready, run.ready && run.start.elapsed() > Duration::from_secs(60)));
-                        break;
-                    }
+                    Err(TryRecvError::Disconnected) => ended = Some((None, false)),
                 }
             }
         }
@@ -389,10 +393,12 @@ impl App {
             logfile::line("Hear myself howled, turned it off");
             return;
         }
-        if let Some((why, never, ready, held)) = ended {
+        if let (Some((why, never)), Some(run)) = (ended, &self.side.run) {
+            let (ready, held) = (run.ready, run.ready && run.start.elapsed() > Duration::from_secs(60));
+            let why = why.map(|w| format!("{}.", w.trim_end_matches('.')));
             self.stop_hearing();
             self.refresh_devices(); // is it still there?
-            logfile::line(&format!("Hear myself ended: {}", why.as_deref().unwrap_or("it stopped by itself")));
+            logfile::line(&format!("Hear myself ended: {}", why.as_deref().unwrap_or("it stopped by itself.")));
             if job.fast.is_some() {
                 if self.hear_gone(&job).is_none() {
                     self.fast_ended(why, never, ready);
@@ -400,12 +406,12 @@ impl App {
                 }
                 return; // the next look takes it from here
             }
-            let why = why.unwrap_or("it stopped by itself".into());
+            let why = why.unwrap_or("it stopped by itself.".into());
             self.side.tries = if held { 0 } else { self.side.tries };
             self.side.next = WAITS.get(self.side.tries).map(|&s| now + Duration::from_secs(s));
             self.side.tries += 1;
             let then = if self.side.next.is_some() { "Tacet is trying again" } else { "Turn it off and on to try again" };
-            self.hearing.note = Some(format!("It can't play: {why}. {then}."));
+            self.hearing.note = Some(format!("It can't play: {why} {then}."));
         }
 
         if raw {
@@ -416,7 +422,7 @@ impl App {
             if gone.is_some() {
                 // The watchdog looks for it. Once it's back it starts afresh, the faster way too.
                 self.side.waits.take_if(|w| !w.1);
-                (self.side.missing, self.side.next, self.side.tries, self.hearing.note) = (gone, Some(now), 0, None);
+                (self.side.missing, self.side.next, self.side.tries, self.side.restarts, self.hearing.note) = (gone, Some(now), 0, 0, None);
             } else if self.side.next.is_some_and(|t| now >= t) {
                 self.side.missing = None;
                 if job.fast.is_some() && !self.start_fast(now) {
@@ -451,7 +457,10 @@ impl App {
         }
         let restarted = std::mem::take(&mut self.side.restarted);
         if restarted && self.side.watch.on() {
-            return self.fast_failed("Your mic stopped, and Tacet had to start it again.".into());
+            return self.fast_failed("The sound stopped, and Tacet had to start it again.".into());
+        }
+        if !self.running() {
+            return; // nobody counts gaps now
         }
         match self.side.watch.look(now) {
             Some(Went::Badly(why)) => self.fast_failed(why),
@@ -572,8 +581,79 @@ mod tests {
     fn says(s: &mut Shot, what: Vec<Say>, ends: bool) -> Option<std::sync::mpsc::Sender<Say>> {
         let (tx, rx) = channel();
         what.into_iter().for_each(|w| tx.send(w).unwrap());
-        s.app.side.run = Some(Run::new(How::Thread(Arc::default()), rx, None));
+        s.app.side.run = Some(Run::new(How::Thread(Arc::default()), rx));
         (!ends).then_some(tx)
+    }
+
+    /// A driver's chatter in whatever encoding, and one that doesn't end its line.
+    #[test]
+    fn chatter_between_the_lines_counts_for_nothing() {
+        let said = [&b"Treiber l\xe4dt\n\"Howl\"\nno end of line"[..], b"\n{\"Delay\":3.0}\r\n"].concat();
+        assert_eq!(lines(&said[..]).collect::<Vec<Say>>(), [Say::Howl, Say::Delay(3.0)]);
+    }
+
+    /// A driver can hang while its process ends: it ended when it says so.
+    #[test]
+    fn it_ends_when_it_says_so() {
+        for before in [vec![], vec![Say::Ready { goes: USUAL, bluetooth: false }]] {
+            let mut s = tries(driver());
+            let n = before.len();
+            let _hangs = says(&mut s, before.into_iter().chain([Say::Failed("Another program has it.".into())]).collect(), false);
+            logic(&mut s);
+            assert!(s.app.side.run.is_none(), "{n}");
+            assert_eq!((went(&s), fast(&mut s)), (Went::Trying, n == 1));
+        }
+    }
+
+    /// Tacet's end waits for the helper, but not forever: one stuck in a driver can't even be killed.
+    #[cfg(windows)]
+    #[test]
+    fn it_gives_up_on_a_helper_that_stays() {
+        let mut side = Side::default();
+        let child = Command::new("cmd").args(["/c", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        side.ending = Some((child, Instant::now() - Duration::from_secs(5)));
+        assert!(side.free() && !side.busy());
+    }
+
+    /// Pulled out twice, while the list of devices still had it: that's not the driver's doing.
+    #[test]
+    fn unplugged_isnt_stopped_by_itself() {
+        let mut s = tries(driver());
+        for n in 0..3 {
+            assert!(fast(&mut s), "time {n}");
+            says(&mut s, vec![Say::Ready { goes: USUAL, bluetooth: false }, Say::Failed("It stopped.".into())], true);
+            logic(&mut s);
+            let was = std::mem::take(&mut s.app.outputs);
+            logic(&mut s);
+            assert_eq!(s.app.side.missing.as_deref(), Some("Headphones"));
+            s.app.outputs = was;
+        }
+        assert_eq!(went(&s), Went::Trying);
+    }
+
+    /// Without Tacet's engine nobody counts gaps, so the trial waits for it.
+    #[test]
+    fn no_trial_without_the_engine() {
+        let mut s = tries(driver());
+        let _on = plays(&mut s);
+        (s.app.needs_restart, s.app.next_check) = (true, Instant::now() + Duration::from_secs(3600));
+        s.app.side.watch.age(LONG);
+        logic(&mut s);
+        assert_eq!(went(&s), Went::Trying);
+    }
+
+    /// Whole sentences, however the reason came.
+    #[test]
+    fn one_period_each() {
+        for why in ["It's taken", "It's taken."] {
+            let mut s = tries(driver());
+            says(&mut s, vec![Say::Failed(why.into())], true);
+            logic(&mut s);
+            windows_with(&mut s, "It's taken. So it goes through Windows this time.");
+            says(&mut s, vec![Say::Failed(why.into())], true);
+            logic(&mut s);
+            assert_eq!(s.app.hearing.note.as_deref(), Some("It can't play: It's taken. Tacet is trying again."));
+        }
     }
 
     /// Whatever changes about Hear myself, the engine isn't restarted: that would empty its stats.
@@ -854,7 +934,7 @@ mod tests {
             s.app.side.watch.age(Duration::from_secs(5));
         }
         assert_eq!(went(&s), Went::Well { blip: false });
-        let note = "Your mic had 3 gaps within a minute. So it goes through Windows until Tacet starts again.";
+        let note = "The sound had 3 gaps within a minute. So it goes through Windows until Tacet starts again.";
         windows_with(&mut s, note);
         s.app.set_hear(false);
         logic(&mut s);

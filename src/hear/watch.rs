@@ -1,4 +1,4 @@
-//! Whether a faster way for Hear myself disturbs the mic the others hear: judged by the gaps Tacet
+//! Whether a faster way for Hear myself disturbs what the others hear: judged by the gaps Tacet
 //! counts in it anyway. No device and no clock in here, so all of it is tested without one.
 
 use super::Went;
@@ -12,11 +12,15 @@ const START: Duration = Duration::from_secs(2);
 /// Losses closer together than this are one gap.
 const ONE: Duration = Duration::from_millis(500);
 const MINUTE: Duration = Duration::from_secs(60);
+/// Longer between two looks than Tacet ever takes, hidden or not.
+const AWAY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct Watch {
-    /// The mic's gaps, of the last minute, whatever plays.
+    /// The gaps of the last minute without a faster way: what's usual here.
     gaps: VecDeque<Instant>,
+    /// The last one, whatever played.
+    last: Option<Instant>,
     way: Option<Way>,
 }
 
@@ -25,6 +29,8 @@ struct Way {
     trial: bool,
     /// Since when it plays.
     plays: Option<Instant>,
+    /// When it was last looked at.
+    seen: Instant,
     /// Gaps in the minute before it: this PC has those without it.
     usual: usize,
     /// The one while it started.
@@ -43,7 +49,7 @@ fn last_minute(gaps: &mut VecDeque<Instant>, now: Instant) -> usize {
 impl Watch {
     /// The faster way is about to be opened.
     pub fn start(&mut self, now: Instant, trial: bool) {
-        self.way = Some(Way { trial, plays: None, usual: last_minute(&mut self.gaps, now), blip: false, gaps: VecDeque::new() });
+        self.way = Some(Way { trial, plays: None, seen: now, usual: last_minute(&mut self.gaps, now), blip: false, gaps: VecDeque::new() });
     }
 
     /// It plays: from here on the trial counts.
@@ -65,18 +71,18 @@ impl Watch {
         self.way.as_ref().is_some_and(|w| w.trial)
     }
 
-    /// The mic lost something.
+    /// Something of the sound was lost.
     pub fn gap(&mut self, now: Instant) {
-        if self.gaps.back().is_some_and(|&t| now.duration_since(t) < ONE) {
+        if self.last.is_some_and(|t| now.duration_since(t) < ONE) {
             return;
         }
-        last_minute(&mut self.gaps, now);
-        self.gaps.push_back(now);
-        if let Some(w) = &mut self.way {
-            if !w.blip && w.plays.is_none_or(|t| now.duration_since(t) < START) {
-                w.blip = true;
-            } else {
-                w.gaps.push_back(now);
+        self.last = Some(now);
+        match &mut self.way {
+            Some(w) if !w.blip && w.plays.is_none_or(|t| now.duration_since(t) < START) => w.blip = true,
+            Some(w) => w.gaps.push_back(now),
+            None => {
+                last_minute(&mut self.gaps, now);
+                self.gaps.push_back(now);
             }
         }
     }
@@ -85,17 +91,21 @@ impl Watch {
     pub fn look(&mut self, now: Instant) -> Option<Went> {
         let w = self.way.as_mut()?;
         let gaps = last_minute(&mut w.gaps, now);
+        // The PC slept, or Tacet's engine was off: nobody watched, so the trial starts over.
+        if now.duration_since(std::mem::replace(&mut w.seen, now)) > AWAY {
+            w.plays = w.plays.map(|_| now);
+        }
         if w.trial {
             // A trial is half a minute.
             if gaps > w.usual.div_ceil(2) {
-                return Some(Went::Badly("Your mic had a gap while Tacet tried it.".into()));
+                return Some(Went::Badly("The sound had a gap while Tacet tried it.".into()));
             }
             if w.plays.is_some_and(|t| now.duration_since(t) >= TRIAL) {
                 w.trial = false;
                 return Some(Went::Well { blip: w.blip });
             }
         } else if gaps >= 3 + w.usual {
-            return Some(Went::Badly(format!("Your mic had {gaps} gaps within a minute.")));
+            return Some(Went::Badly(format!("The sound had {gaps} gaps within a minute.")));
         }
         None
     }
@@ -106,7 +116,7 @@ impl Watch {
     /// As if `by` had passed since all of it.
     pub fn age(&mut self, by: Duration) {
         let way = self.way.iter_mut().flat_map(|w| w.gaps.iter_mut().chain(&mut w.plays));
-        self.gaps.iter_mut().chain(way).for_each(|t| *t -= by);
+        self.gaps.iter_mut().chain(&mut self.last).chain(way).for_each(|t| *t -= by);
     }
 }
 
@@ -155,6 +165,38 @@ mod tests {
         assert_eq!(badly(&run(true, &[], &[0.5, 0.6, 0.7, 0.8, 0.9, 1.25], 40.0)), Some(1.2), "a long one is no blip");
         assert_eq!(badly(&run(true, &[], &[3.5], 40.0)), Some(3.5), "any later");
         assert_eq!(badly(&run(true, &[], &[30.5], 40.0)), Some(30.5), "to its end");
+    }
+
+    /// What it did itself is no excuse for it when it's tried again.
+    #[test]
+    fn its_own_gaps_dont_count_as_usual() {
+        let zero = Instant::now();
+        let at = |s: u64| zero + Duration::from_secs(s);
+        let mut w = Watch::default();
+        w.start(at(0), true);
+        w.plays(at(0));
+        w.gap(at(10));
+        assert!(matches!(w.look(at(10)), Some(Went::Badly(_))));
+        w.stop();
+        w.start(at(20), true);
+        w.plays(at(20));
+        w.gap(at(30));
+        assert!(matches!(w.look(at(30)), Some(Went::Badly(_))), "the second time as well");
+    }
+
+    /// The PC slept, or Tacet's engine was off: that's no time without a gap.
+    #[test]
+    fn only_a_minute_that_was_watched_counts() {
+        let zero = Instant::now();
+        let at = |s: u64| zero + Duration::from_secs(s);
+        let mut w = Watch::default();
+        w.start(at(0), true);
+        w.plays(at(0));
+        assert_eq!((w.look(at(1)), w.look(at(100))), (None, None));
+        for s in 101..130 {
+            assert_eq!(w.look(at(s)), None, "{s}");
+        }
+        assert_eq!(w.look(at(130)), Some(Went::Well { blip: false }));
     }
 
     #[test]
