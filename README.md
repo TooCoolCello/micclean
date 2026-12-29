@@ -154,6 +154,8 @@ Both noise removal engines are written in this repo (`src/rnn.rs`, `src/dfn.rs`)
 weights, in `assets`. Only the tests use the original libraries (nnnoiseless, and deep_filter from
 DeepFilterNet's GitHub repo), to compare with. `tools/dfn3/pack.py` writes `assets/dfn3.bin` from
 DeepFilterNet's model; you only need it (Python, numpy and onnx) to change that file.
+`tools/follow/make.py` trains `assets/follow.bin`, which follows you reading Smart setup's text, on
+synthetic voices.
 
 `licenses.ps1` rewrites `THIRD-PARTY-NOTICES.txt` (shown in Settings) from the license files of every
 library in the exe, and of the two the noise removal weights come from. `build-installer.ps1` runs it;
