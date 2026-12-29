@@ -1120,6 +1120,8 @@ struct Loaded {
     editor_error: Option<String>,
     plug: Plug,
     editor: Option<Editor>,
+    /// How long making its window took (seconds).
+    editor_took: f32,
     // Last: unloaded after everything above is gone.
     _lib: Arc<Lib>,
 }
@@ -1145,7 +1147,8 @@ enum Plug {
 
 impl Loaded {
     /// Loads and switches on a plugin, with its saved settings (if any). GUI thread.
-    fn load(info: &Info, state: &[u8]) -> Result<Loaded, String> {
+    /// `state` is asked for once the plugin is made, and may take its time.
+    fn load(info: &Info, state: impl FnOnce() -> Vec<u8>) -> Result<Loaded, String> {
         let lib = Lib::open(&info.path, info.format)?;
         // SAFETY: the library is loaded and matches the format; everything runs on the GUI
         // thread, which both formats require for these calls.
@@ -1180,7 +1183,7 @@ impl Loaded {
             }
             Run::Vst2 { .. } => {}
         }
-        Ok(Loaded { info: info.clone(), local: Arc::new(Mutex::new(proc)), editor_error: None, plug, editor: None, _lib: lib })
+        Ok(Loaded { info: info.clone(), local: Arc::new(Mutex::new(proc)), editor_error: None, plug, editor: None, editor_took: 0.0, _lib: lib })
     }
 
     /// The plugin's settings, to save. GUI thread.
@@ -1236,6 +1239,23 @@ impl Loaded {
         }
     }
 
+    /// Has its window ready, still hidden if it's new. False if it couldn't be made.
+    fn make_editor(&mut self, dpi: u32, dark: bool) -> bool {
+        if self.editor.is_none() {
+            let start = Instant::now();
+            match self.new_editor(dpi) {
+                Ok(e) => {
+                    crate::ui::setup_window(e.hwnd as isize, dark);
+                    self.editor = Some(e);
+                    self.editor_error = None;
+                    self.editor_took = start.elapsed().as_secs_f32();
+                }
+                Err(why) => self.editor_error = Some(why),
+            }
+        }
+        self.editor.is_some()
+    }
+
     fn editor_open(&self) -> bool {
         self.editor.is_some()
     }
@@ -1248,7 +1268,9 @@ impl Loaded {
     /// not one owned by Tacet's: that would tie the two processes' input together, and a hung plugin
     /// would hang Tacet's window with it.
     fn open_editor(&mut self, dpi: u32, dark: bool) {
-        if let Some(e) = &mut self.editor {
+        if self.make_editor(dpi, dark)
+            && let Some(e) = &mut self.editor
+        {
             if e.docked {
                 e.docked = false;
                 let st = style(e.resizable);
@@ -1274,36 +1296,13 @@ impl Loaded {
                 wm::ShowWindow(e.hwnd, wm::SW_SHOW);
                 wm::SetForegroundWindow(e.hwnd);
             }
-            return;
-        }
-        match self.new_editor(dpi) {
-            Ok(e) => {
-                crate::ui::setup_window(e.hwnd as isize, dark);
-                unsafe {
-                    wm::ShowWindow(e.hwnd, wm::SW_SHOW);
-                    wm::SetForegroundWindow(e.hwnd);
-                }
-                self.editor = Some(e);
-                self.editor_error = None;
-            }
-            Err(why) => self.editor_error = Some(why),
         }
     }
 
     /// Docks the plugin editor as an unowned borderless window positioned inside Tacet's detail pane.
     fn dock_editor(&mut self, x: i32, y: i32, w: i32, h: i32, dpi: u32, dark: bool) {
-        if self.editor.is_none() {
-            match self.new_editor(dpi) {
-                Ok(e) => {
-                    crate::ui::setup_window(e.hwnd as isize, dark);
-                    self.editor = Some(e);
-                    self.editor_error = None;
-                }
-                Err(why) => {
-                    self.editor_error = Some(why);
-                    return;
-                }
-            }
+        if !self.make_editor(dpi, dark) {
+            return;
         }
         let Some(e) = &mut self.editor else { return };
         if !e.docked {
@@ -1466,7 +1465,7 @@ impl Drop for Loaded {
 
 /// # Safety
 /// GUI thread; `lib` is a loaded VST3 module.
-unsafe fn load_vst3(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
+unsafe fn load_vst3(lib: &Arc<Lib>, info: &Info, state: impl FnOnce() -> Vec<u8>) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
     let factory = unsafe { vst3_factory(lib)? };
     let cid = parse_uid(&info.uid)?;
     let host = ComWrapper::new(HostApp);
@@ -1500,7 +1499,8 @@ unsafe fn load_vst3(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, 
     unsafe { ctrl.setComponentHandler(handler.as_com_ref::<IComponentHandler>().expect("listed").as_ptr()) };
 
     // Saved settings (else the plugin's own defaults) go to the controller too.
-    let (cs, ks) = split_state(state);
+    let state = state();
+    let (cs, ks) = split_state(&state);
     unsafe {
         if !cs.is_empty() {
             comp.setState(stream_ptr(&Stream::new(cs)));
@@ -1580,7 +1580,7 @@ unsafe fn load_vst3(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, 
 
 /// # Safety
 /// GUI thread; `lib` is a loaded, initialised CLAP library.
-unsafe fn load_clap(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
+unsafe fn load_clap(lib: &Arc<Lib>, info: &Info, state: impl FnOnce() -> Vec<u8>) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
     let factory = unsafe { clap_factory(lib)? };
     let host = ClapHost::new();
     let id = CString::new(info.uid.clone()).map_err(|_| "Bad plugin ID")?;
@@ -1597,10 +1597,11 @@ unsafe fn load_clap(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, 
         if !(*plugin).init.is_some_and(|f| f(plugin)) {
             return fail("The plugin didn't start");
         }
+        let state = state();
         if !state.is_empty()
             && let Some(load) = ext::<clap_plugin_state>(plugin, CLAP_EXT_STATE).and_then(|s| s.load)
         {
-            let mut r = (state, 0usize);
+            let mut r = (&state[..], 0usize);
             let is = clap_istream { ctx: &mut r as *mut (&[u8], usize) as *mut c_void, read: Some(read_bytes) };
             load(plugin, &is);
         }
@@ -1631,13 +1632,14 @@ unsafe fn load_clap(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, 
 
 /// # Safety
 /// GUI thread; `lib` is a loaded VST2 library.
-unsafe fn load_vst2(lib: &Arc<Lib>, info: &Info, state: &[u8]) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
+unsafe fn load_vst2(lib: &Arc<Lib>, info: &Info, state: impl FnOnce() -> Vec<u8>) -> Result<(Plug, Run, Vec<usize>, Vec<usize>), String> {
     let effect = unsafe { vst2::make(lib, &info.uid)? };
     let close = |e: &vst2::Effect| unsafe { e.call(vst2::CLOSE, 0, 0, null_mut(), 0.0) };
     if let Err(why) = vst2::usable(effect.get()) {
         close(&effect);
         return Err(why);
     }
+    let state = state();
     let a = effect.get();
     unsafe {
         effect.call(vst2::SET_SAMPLE_RATE, 0, 0, null_mut(), SR);
@@ -1880,13 +1882,20 @@ unsafe fn open_clap_editor(plugin: *const clap_plugin, host: &ClapHost, title: &
 // thread its sound). Tacet talks to it in JSON lines on its stdin and stdout, and hands it
 // the sound one frame at a time through shared memory `name` and two events. A plugin that
 // crashes or hangs takes only its own process down: Tacet's audio goes on without it.
+//
+// What can be done ahead is: a spare process waits for the next plugin, and one whose plugin
+// leaves the rack makes it new and sleeps for a while, in case it comes back.
 
 /// What Tacet asks of a plugin process.
 #[derive(Serialize, Deserialize)]
 enum Cmd {
-    /// The first line: which plugin, with its saved settings (hex).
+    /// The first line, and the one after a Rest: which plugin, with its saved settings (hex).
     Load { info: Info, state: String },
     State,
+    /// The plugin is out of the rack: make it new, and sleep until the next Load.
+    Rest,
+    /// Make its window, still hidden, so it's there when it's wanted.
+    MakeEditor { dpi: u32, dark: bool },
     /// Open its window at this DPI (Tacet's window's), dark or light.
     OpenEditor { dpi: u32, dark: bool },
     /// Dock its borderless window over Tacet's detail pane rect in physical screen coords.
@@ -1900,11 +1909,12 @@ enum Cmd {
 /// What a plugin process tells Tacet.
 #[derive(Serialize, Deserialize)]
 enum Msg {
-    Ready,
+    /// Loaded, and how long its file and the plugin itself took (seconds).
+    Ready { file: f32, start: f32 },
     Failed(String),
     State(String),
-    /// Its window is open (or not), and why it didn't open.
-    Editor { open: bool, error: Option<String> },
+    /// Its window is there (or not), why not, and how long making it took (seconds).
+    Editor { open: bool, error: Option<String>, took: f32 },
 }
 
 /// The memory a plugin's sound goes through. Tacet writes a frame and its number in
@@ -1929,6 +1939,7 @@ struct Link {
 // SAFETY: handles and a mapping, usable from any thread; who touches the buffer when is
 // settled by the frame numbers (see Shm).
 unsafe impl Send for Link {}
+unsafe impl Sync for Link {}
 
 impl Link {
     /// Tacet's side: makes them.
@@ -2075,13 +2086,13 @@ impl Drop for Proc {
 }
 
 /// The plugin process's sound thread: each frame Tacet hands over goes through the
-/// plugin and back, until `quit`.
+/// plugin and back, until `quit` (and a last `go`, to see it).
 fn serve(link: &Link, local: &Mutex<Local>, quit: &AtomicBool) {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{INFINITE, SetEvent, WaitForSingleObject};
     let shm = link.shm();
     while !quit.load(Relaxed) {
-        if unsafe { WaitForSingleObject(link.go, 100) } != WAIT_OBJECT_0 {
+        if unsafe { WaitForSingleObject(link.go, INFINITE) } != WAIT_OBJECT_0 {
             continue;
         }
         let n = shm.sent.load(Acquire);
@@ -2118,8 +2129,9 @@ pub(crate) fn job() -> HANDLE {
 /// What happened to a plugin process since the last look.
 enum Status {
     Running,
-    /// Loaded: its sound can go to the audio thread.
-    Ready,
+    /// Loaded: its sound can go to the audio thread. How long its file and the plugin itself
+    /// took (seconds).
+    Ready { file: f32, start: f32 },
     /// It couldn't load the plugin, and said why.
     Failed(String),
     /// It crashed or hung (and was ended).
@@ -2141,21 +2153,27 @@ pub struct Instance {
     popped_out: bool,
     dock_visible: bool,
     last_dock: Option<(i32, i32, i32, i32)>,
-    /// Its settings as it last reported them (to start with, as it was loaded with).
-    state: Vec<u8>,
+    /// Its window was asked for ahead.
+    ahead: bool,
+    /// The plugins it was asked for the settings of, not answered yet: more than one when it
+    /// has been taken over since.
+    asked: std::collections::VecDeque<u32>,
+    /// It slept before this plugin.
+    woken: bool,
+    /// When it was last told to load, rest or quit.
+    since: Instant,
 }
 
 impl Instance {
-    /// Starts its process (`exe --plugin-host`) and asks it to load the plugin. Returns at
-    /// once; `poll` says when it's ready.
-    fn spawn(exe: &Path, key: u32, info: &Info, state: &[u8]) -> Result<Instance, String> {
+    /// Starts a process (`exe --plugin-host`), which then waits for its plugin.
+    fn start(exe: &Path) -> Result<Instance, String> {
         use std::io::BufRead;
         use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
         static N: AtomicU32 = AtomicU32::new(0);
-        let name = format!("MicClean-{}-{key}-{}", std::process::id(), N.fetch_add(1, Relaxed));
+        let name = format!("MicClean-{}-{}", std::process::id(), N.fetch_add(1, Relaxed));
         let link = Link::create(&name)?;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut child = Command::new(exe)
@@ -2188,8 +2206,8 @@ impl Instance {
         let health = Arc::new(Health::default());
         let proc = Arc::new(Mutex::new(Proc { link, process, sent: 0, health: health.clone() }));
         let stdin = child.stdin.take();
-        let mut inst = Instance {
-            info: info.clone(),
+        Ok(Instance {
+            info: Info::default(),
             editor_error: None,
             proc,
             health,
@@ -2201,10 +2219,51 @@ impl Instance {
             popped_out: false,
             dock_visible: false,
             last_dock: None,
-            state: state.to_vec(),
-        };
-        inst.send(&Cmd::Load { info: info.clone(), state: to_hex(state) });
-        Ok(inst)
+            ahead: false,
+            asked: Default::default(),
+            woken: false,
+            since: Instant::now(),
+        })
+    }
+
+    /// Asks it to load the plugin, with its saved settings (hex). Returns at once; `poll` says
+    /// when it's ready.
+    fn load(&mut self, info: &Info, state: &str) {
+        self.info = info.clone();
+        self.since = Instant::now();
+        self.health.late.store(0, Relaxed);
+        self.send(&Cmd::Load { info: info.clone(), state: state.into() });
+    }
+
+    /// Asks for its settings now; the answer goes to the entry `key` (see `poll`).
+    fn ask_state(&mut self, key: u32) {
+        if self.ready && self.send(&Cmd::State) {
+            self.asked.push_back(key);
+        }
+    }
+
+    /// Puts it to sleep, its plugin as if just made.
+    fn rest(&mut self) {
+        self.send(&Cmd::Rest);
+        (self.ready, self.popped_out, self.dock_visible, self.ahead, self.last_dock) = (false, false, false, false, None);
+        (self.woken, self.since) = (true, Instant::now());
+    }
+
+    /// Whether it runs this plugin (or did, before its rest).
+    fn is(&self, info: &Info) -> bool {
+        (self.info.format, &self.info.path, &self.info.uid) == (info.format, &info.path, &info.uid)
+    }
+
+    /// Whether its process still runs.
+    fn runs(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Whether its process has ended, or had 2 s to.
+    fn gone(&mut self, entries: &mut [Entry]) -> bool {
+        let gone = !self.runs() || self.since.elapsed() > Duration::from_secs(2);
+        self.poll(entries); // its last settings
+        gone
     }
 
     fn send(&mut self, c: &Cmd) -> bool {
@@ -2214,26 +2273,19 @@ impl Instance {
     }
 
     /// What the process said since the last look, and whether it's alive and keeping up.
-    fn poll(&mut self) -> Status {
+    fn poll(&mut self, entries: &mut [Entry]) -> Status {
+        let end = self.child.try_wait().ok().flatten();
+        // Its last words may still be on their way: "couldn't load" isn't a crash.
+        let wait = Duration::from_millis(if end.is_some() { 200 } else { 0 });
         let mut status = Status::Running;
-        while let Ok(m) = self.msgs.try_recv() {
-            match m {
-                Msg::Ready => {
-                    self.ready = true;
-                    status = Status::Ready;
-                }
-                Msg::Failed(why) => return Status::Failed(why),
-                Msg::State(h) => self.state = from_hex(&h),
-                Msg::Editor { open, error } => (self.editor, self.editor_error) = (open, error),
+        while let Ok(m) = self.msgs.recv_timeout(wait) {
+            match self.hear(m, entries) {
+                Status::Running => {}
+                Status::Failed(why) => return Status::Failed(why),
+                news => status = news,
             }
         }
-        if let Ok(Some(end)) = self.child.try_wait() {
-            // Its last words may still be on their way: "couldn't load" isn't a crash.
-            while let Ok(m) = self.msgs.recv_timeout(Duration::from_millis(200)) {
-                if let Msg::Failed(why) = m {
-                    return Status::Failed(why);
-                }
-            }
+        if let Some(end) = end {
             return Status::Died(match end.code() {
                 Some(0) => "it closed by itself".into(),
                 Some(c) => format!("it crashed (error {:#010x})", c as u32),
@@ -2247,6 +2299,30 @@ impl Instance {
         status
     }
 
+    fn hear(&mut self, m: Msg, entries: &mut [Entry]) -> Status {
+        match m {
+            Msg::Ready { file, start } => {
+                (self.ready, self.editor, self.editor_error) = (true, false, None);
+                return Status::Ready { file, start };
+            }
+            Msg::Failed(why) => return Status::Failed(why),
+            Msg::State(h) => {
+                let key = self.asked.pop_front();
+                // A key goes to another plugin once nothing uses it.
+                if let Some(e) = entries.iter_mut().find(|e| Some(e.key) == key && self.is(&e.info)) {
+                    e.state = h;
+                }
+            }
+            Msg::Editor { open, error, took } => {
+                if open && !self.editor {
+                    crate::logfile::line(&format!("The window of plugin {} took {took:.2} s", self.info.name));
+                }
+                (self.editor, self.editor_error) = (open, error);
+            }
+        }
+        Status::Running
+    }
+
     #[allow(dead_code)]
     pub fn editor_open(&self) -> bool {
         self.editor
@@ -2258,7 +2334,7 @@ impl Instance {
 
     /// Opens or pops out the plugin's window as a normal movable window.
     pub fn open_editor(&mut self, owner: Option<isize>, dark: bool) {
-        let dpi = owner.map_or(96, |o| unsafe { GetDpiForWindow(o as HWND) }).max(96);
+        let dpi = dpi_of(owner);
         // The click that asked for it was ours, so its window may come to the front.
         unsafe { wm::AllowSetForegroundWindow(self.child.id()) };
         self.editor_error = None;
@@ -2278,7 +2354,7 @@ impl Instance {
         if !self.popped_out && self.dock_visible && self.last_dock == Some(rect) {
             return;
         }
-        let dpi = owner.map_or(96, |o| unsafe { GetDpiForWindow(o as HWND) }).max(96);
+        let dpi = dpi_of(owner);
         self.editor_error = None;
         self.popped_out = false;
         self.dock_visible = true;
@@ -2302,39 +2378,16 @@ impl Instance {
         self.send(&Cmd::CloseEditor);
     }
 
-    /// Its settings now (asked for, waiting up to a second), or as it last said.
-    fn state(&mut self) -> Vec<u8> {
-        if self.ready && self.send(&Cmd::State) {
-            let end = Instant::now() + Duration::from_secs(1);
-            while let Ok(m) = self.msgs.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                match m {
-                    Msg::State(h) => {
-                        self.state = from_hex(&h);
-                        break;
-                    }
-                    Msg::Editor { open, error } => (self.editor, self.editor_error) = (open, error),
-                    Msg::Ready | Msg::Failed(_) => {}
-                }
-            }
-        }
-        self.state.clone()
-    }
-
     /// Asks the process to unload the plugin and end (closing its input says the same).
     fn quit(&mut self) {
         self.send(&Cmd::Quit);
         self.stdin = None;
+        self.since = Instant::now();
     }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        self.quit();
-        // 2 s to shut the plugin down, then its process is ended.
-        let end = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -2344,51 +2397,121 @@ impl Drop for Instance {
 #[derive(Default)]
 pub struct Host {
     loaded: Vec<(u32, Result<Instance, String>)>,
-    /// Out of the rack (or dead), waiting for the audio thread to let go of their Proc.
+    /// Out of the rack, asleep in case their plugin comes back. The oldest first.
+    kept: Vec<Instance>,
+    /// On their way to `loaded`.
+    starting: Vec<(u32, Starting)>,
+    /// A process that waits for the next plugin, and when to start one.
+    spare: Option<Starting>,
+    spare_at: Option<Instant>,
+    /// Told to end (or dead): their last settings may still come, the audio thread has to let
+    /// go of their Proc, and then they go.
     closing: Vec<Instance>,
     /// The audio thread needs the list again: it changed, or audio restarted.
     pub resend: bool,
     /// The exe the plugin processes run: this one, unless a test says otherwise.
     exe: Option<PathBuf>,
+    /// The plugin file read ahead last.
+    read: PathBuf,
 }
 
+/// A process being started, on a thread: Windows can take a while over it.
+type Starting = std::thread::JoinHandle<Result<Instance, String>>;
+
+/// How many plugins out of the rack stay loaded, and how long.
+const KEPT: usize = 3;
+const KEPT_FOR: Duration = Duration::from_secs(300);
+
 impl Host {
-    /// Starts what the rack gained, stops what it lost (its settings saved first). Returns the
-    /// list for the audio thread when it changed.
+    /// Starts what the rack gained, puts away what it lost (its settings saved first). Returns
+    /// the list for the audio thread when it changed.
     pub fn sync(&mut self, wanted: &[u32], entries: &mut [Entry]) -> Option<Procs> {
-        let keep = |key: u32, entries: &[Entry]| wanted.contains(&key) && entries.iter().any(|e| e.key == key && !e.crashed);
+        let keep = |key: u32| wanted.contains(&key) && entries.iter().any(|e| e.key == key && !e.crashed);
         let mut i = 0;
         while i < self.loaded.len() {
-            let key = self.loaded[i].0;
-            if keep(key, entries) {
+            if keep(self.loaded[i].0) {
                 i += 1;
                 continue;
             }
-            if let (_, Ok(mut inst)) = self.loaded.remove(i) {
-                if let Some(e) = entries.iter_mut().find(|e| e.key == key) {
-                    e.state = to_hex(&inst.state());
+            if let (key, Ok(mut inst)) = self.loaded.remove(i) {
+                inst.ask_state(key);
+                if inst.ready && inst.health.late.load(Relaxed) == 0 {
+                    inst.rest();
+                    self.kept.push(inst);
+                } else {
+                    self.close(inst);
                 }
-                inst.quit();
-                self.closing.push(inst);
             }
             self.resend = true;
         }
         for &key in wanted {
-            if self.loaded.iter().any(|(k, _)| *k == key) {
+            // One whose settings are still on their way from its last process waits for them.
+            let there = self.loaded.iter().any(|(k, _)| *k == key) || self.starting.iter().any(|(k, _)| *k == key);
+            if there || self.kept.iter().chain(&self.closing).any(|i| i.asked.contains(&key)) {
                 continue;
             }
             let Some(e) = entries.iter().find(|e| e.key == key && !e.crashed) else { continue };
-            let exe = self.exe.clone().or_else(|| std::env::current_exe().ok()).ok_or("Tacet can't find its own exe".to_string());
-            let r = exe.and_then(|exe| Instance::spawn(&exe, key, &e.info, &from_hex(&e.state)));
-            if let Err(why) = &r {
-                crate::logfile::line(&format!("Plugin {} didn't load: {why}", e.info.name));
+            let kept = self.kept.iter().rposition(|i| i.is(&e.info)).map(|i| self.kept.remove(i));
+            let spare = || self.spare.take_if(|s| s.is_finished())?.join().ok()?.ok();
+            if let Some(mut inst) = kept.or_else(spare).and_then(|mut i| i.runs().then_some(i)) {
+                inst.load(&e.info, &e.state);
+                self.loaded.push((key, Ok(inst)));
+                continue;
             }
-            self.loaded.push((key, r));
+            let (exe, info, state, asked) = (self.exe(), e.info.clone(), e.state.clone(), Instant::now());
+            self.starting.push((key, std::thread::spawn(move || {
+                let mut inst = Instance::start(&exe?)?;
+                inst.load(&info, &state);
+                inst.since = asked;
+                Ok(inst)
+            })));
         }
-        // Dropped once the audio thread's list no longer has them.
-        self.closing.retain(|i| Arc::strong_count(&i.proc) > 1);
         let ready = self.loaded.iter().filter_map(|(k, r)| Some((*k, r.as_ref().ok().filter(|i| i.ready)?.proc.clone())));
         std::mem::take(&mut self.resend).then(|| ready.collect())
+    }
+
+    fn exe(&self) -> Result<PathBuf, String> {
+        self.exe.clone().or_else(|| std::env::current_exe().ok()).ok_or("Tacet can't find its own exe".into())
+    }
+
+    /// Has a plugin process end, without waiting for it.
+    fn close(&mut self, mut inst: Instance) {
+        inst.quit();
+        self.closing.push(inst);
+    }
+
+    /// Gets ready for plugins a while after Tacet's start: a spare process, and these files (of
+    /// plugins not in the rack) read once.
+    pub fn warm_up(&mut self, files: std::collections::HashSet<PathBuf>) {
+        const WAIT: Duration = Duration::from_secs(5);
+        self.spare_at = Some(Instant::now() + WAIT);
+        std::thread::spawn(move || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+            std::thread::sleep(WAIT);
+            // SAFETY: this thread's own priority: it and its reading give way to everything else.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+            files.iter().for_each(|f| read_through(f));
+        });
+    }
+
+    /// Reads the file of a plugin that may be added next.
+    pub fn read_ahead(&mut self, file: &Path) {
+        if self.read != file {
+            self.read = file.into();
+            let file = self.read.clone();
+            std::thread::spawn(move || read_through(&file));
+        }
+    }
+
+    /// Has a plugin's window made, still hidden, so it's there when it's wanted.
+    pub fn window_ahead(&mut self, key: u32, owner: Option<isize>, dark: bool) {
+        if let Some((_, Ok(inst))) = self.loaded.iter_mut().find(|(k, _)| *k == key)
+            && !inst.ahead
+            && !inst.editor
+        {
+            inst.ahead = true;
+            inst.send(&Cmd::MakeEditor { dpi: dpi_of(owner), dark });
+        }
     }
 
     /// A plugin that's running, or why it couldn't; None while its process starts.
@@ -2403,9 +2526,9 @@ impl Host {
     /// For tests of the window: this plugin runs (as a hidden process that only waits), or why not.
     #[cfg(test)]
     pub fn pretend(&mut self, key: u32, info: &Info, runs: Result<(), &str>) {
-        let inst = runs.map_err(String::from).and_then(|()| Instance::spawn(Path::new("cmd.exe"), key, info, &[]));
+        let inst = runs.map_err(String::from).and_then(|()| Instance::start(Path::new("cmd.exe")));
         self.loaded.push((key, inst.map(|mut i| {
-            (i.ready, i.editor) = (true, true);
+            (i.info, i.ready, i.editor) = (info.clone(), true, true);
             i
         })));
     }
@@ -2429,36 +2552,72 @@ impl Host {
     /// Hears from every plugin process, each frame. Returns the plugins whose process crashed
     /// or hung, and how: they're out of the list now (Tacet marks them crashed, which keeps
     /// them out until "Try again").
-    pub fn idle(&mut self) -> Vec<(u32, String)> {
+    pub fn idle(&mut self, entries: &mut [Entry]) -> Vec<(u32, String)> {
+        for (key, t) in self.starting.extract_if(.., |(_, t)| t.is_finished()) {
+            let r = t.join().unwrap_or_else(|_| Err("Its process didn't start".into()));
+            if let Err(why) = &r {
+                let name = entries.iter().find(|e| e.key == key).map_or("", |e| &e.info.name);
+                crate::logfile::line(&format!("Plugin {name} didn't load: {why}"));
+            }
+            self.loaded.push((key, r));
+        }
         let mut dead = Vec::new();
         for i in (0..self.loaded.len()).rev() {
             let key = self.loaded[i].0;
-            let (status, name) = match &mut self.loaded[i].1 {
-                Ok(inst) => (inst.poll(), inst.info.name.clone()),
-                Err(_) => continue,
-            };
+            let Ok(inst) = &mut self.loaded[i].1 else { continue };
+            let (status, name, secs) = (inst.poll(entries), inst.info.name.clone(), inst.since.elapsed().as_secs_f32());
+            // One that slept and doesn't wake up isn't a crash: it loads in a new process.
+            if inst.woken && !inst.ready && (secs > 5.0 || !matches!(status, Status::Running)) {
+                crate::logfile::line(&format!("Plugin {name} didn't wake up, so it loads again"));
+                if let (_, Ok(inst)) = self.loaded.remove(i) {
+                    self.close(inst);
+                }
+                continue;
+            }
             match status {
                 Status::Running => {}
-                Status::Ready => {
-                    crate::logfile::line(&format!("Loaded plugin {name} in its own process"));
+                Status::Ready { file, start } => {
+                    let how = if inst.woken { "Woke" } else { "Loaded" };
+                    crate::logfile::line(&format!("{how} plugin {name} in {secs:.2} s (file {file:.2}, start {start:.2})"));
                     self.resend = true;
                 }
                 Status::Failed(why) => {
                     crate::logfile::line(&format!("Plugin {name} didn't load: {why}"));
                     if let Ok(inst) = std::mem::replace(&mut self.loaded[i].1, Err(why)) {
-                        self.closing.push(inst);
+                        self.close(inst);
                     }
                     self.resend = true;
                 }
                 Status::Died(why) => {
                     crate::logfile::line(&format!("Plugin {name} ended: {why}. Tacet carries on without it"));
                     if let (_, Ok(inst)) = self.loaded.remove(i) {
-                        self.closing.push(inst);
+                        self.close(inst);
                     }
                     dead.push((key, why));
                     self.resend = true;
                 }
             }
+        }
+        for i in (0..self.kept.len()).rev() {
+            let inst = &mut self.kept[i];
+            let (ok, age) = (matches!(inst.poll(entries), Status::Running), inst.since.elapsed());
+            let stuck = !inst.asked.is_empty() && age > Duration::from_secs(2);
+            if !ok || stuck || age > KEPT_FOR || i + KEPT < self.kept.len() {
+                let inst = self.kept.remove(i);
+                self.close(inst);
+            }
+        }
+        // Dropped once the audio thread's list no longer has them.
+        self.closing.retain_mut(|i| !i.gone(entries) || Arc::strong_count(&i.proc) > 1);
+        // The next spare starts once nothing loads.
+        let now = Instant::now();
+        if !self.starting.is_empty() || self.loaded.iter().any(|(_, r)| r.as_ref().is_ok_and(|i| !i.ready)) {
+            self.spare_at = Some(now + Duration::from_secs(1));
+        } else if self.spare_at.take_if(|at| *at <= now).is_some()
+            && self.spare.is_none()
+        {
+            let exe = self.exe();
+            self.spare = Some(std::thread::spawn(move || Instance::start(&exe?)));
         }
         dead
     }
@@ -2468,23 +2627,47 @@ impl Host {
         self.resend || !self.closing.is_empty()
     }
 
-    /// Every running plugin's settings into its entry, for saving.
-    pub fn store(&mut self, entries: &mut [Entry]) {
+    /// Every running plugin's settings into its entry, for saving. One that takes longer than
+    /// `wait` (all together) to say them has them saved the next time.
+    pub fn store(&mut self, entries: &mut [Entry], wait: Duration) {
         for (key, r) in &mut self.loaded {
-            if let (Ok(inst), Some(e)) = (r, entries.iter_mut().find(|e| e.key == *key)) {
-                e.state = to_hex(&inst.state());
+            if let Ok(inst) = r {
+                inst.ask_state(*key);
+            }
+        }
+        let end = Instant::now() + wait;
+        for inst in self.loaded.iter_mut().filter_map(|(_, r)| r.as_mut().ok()).chain(&mut self.kept).chain(&mut self.closing) {
+            // Before its answer there is no other news than of its window.
+            while !inst.asked.is_empty()
+                && let Ok(m) = inst.msgs.recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                inst.hear(m, entries);
             }
         }
     }
 
     /// Ends every plugin process, all at once. Only once the audio has stopped.
     pub fn shutdown(&mut self) {
-        for inst in self.loaded.iter_mut().filter_map(|(_, r)| r.as_mut().ok()).chain(&mut self.closing) {
-            inst.quit();
+        let mut all: Vec<Instance> = self.loaded.drain(..).filter_map(|(_, r)| r.ok()).collect();
+        let starting = self.starting.drain(..).map(|(_, t)| t).chain(self.spare.take());
+        all.extend(starting.filter_map(|t| t.join().ok()?.ok()).chain(self.kept.drain(..)).chain(self.closing.drain(..)));
+        all.iter_mut().for_each(Instance::quit);
+        // 2 s to shut the plugins down, then their processes are ended.
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && all.iter_mut().any(Instance::runs) {
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.loaded.clear();
-        self.closing.clear();
     }
+}
+
+/// Reads a file once: Windows then has it in memory, and its virus scan is done with it.
+fn read_through(file: &Path) {
+    let _ = std::fs::File::open(file).and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()));
+}
+
+/// The DPI of Tacet's window.
+fn dpi_of(owner: Option<isize>) -> u32 {
+    owner.map_or(96, |o| unsafe { GetDpiForWindow(o as HWND) }).max(96)
 }
 
 /// `micclean --plugin-host <name>`: runs one plugin for Tacet (see above).
@@ -2504,27 +2687,6 @@ pub fn host_main(args: &[String]) {
         let _ = serde_json::to_string(m).map(|l| writeln!(o, "{l}").and_then(|()| o.flush()));
     };
     let Some(name) = args.first() else { return };
-    let mut first = String::new();
-    let _ = std::io::stdin().read_line(&mut first);
-    let Ok(Cmd::Load { info, state }) = serde_json::from_str(&first) else { return };
-    let link = match Link::open(name) {
-        Ok(l) => l,
-        Err(e) => return say(&Msg::Failed(e)),
-    };
-    let mut plugin = match Loaded::load(&info, &from_hex(&state)) {
-        Ok(p) => p,
-        Err(e) => return say(&Msg::Failed(e)),
-    };
-    say(&Msg::Ready);
-
-    let quit = Arc::new(AtomicBool::new(false));
-    let audio = {
-        let (local, quit) = (plugin.local.clone(), quit.clone());
-        std::thread::spawn(move || {
-            crate::audio::pro_audio_priority();
-            serve(&link, &local, &quit);
-        })
-    };
     // Commands arrive on their own thread, which wakes this one for each.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2540,23 +2702,88 @@ pub fn host_main(args: &[String]) {
         let _ = tx.send(Cmd::Quit);
         wake_main();
     });
-    let mut told = (false, None);
-    'run: loop {
-        // Only a window on screen needs its chores often; all else arrives as a message.
-        let wait = if plugin.editor_visible() { 15 } else { 1000 };
-        // SAFETY: this thread's own message loop.
-        unsafe {
-            wm::MsgWaitForMultipleObjects(0, null(), 0, wait, wm::QS_ALLINPUT);
-            let mut msg: wm::MSG = std::mem::zeroed();
-            while wm::PeekMessageW(&mut msg, null_mut(), 0, 0, wm::PM_REMOVE) != 0 {
-                wm::TranslateMessage(&msg);
-                wm::DispatchMessageW(&msg);
+    // A spare sleeps here until there's a plugin for it.
+    let Ok(Cmd::Load { info, state }) = rx.recv() else { return };
+    let mut asked = Instant::now();
+    // The file stays loaded while its plugin rests.
+    let (link, _lib) = match Link::open(name).and_then(|link| Ok((link, Lib::open(&info.path, info.format)?))) {
+        Ok(both) => both,
+        Err(e) => return say(&Msg::Failed(e)),
+    };
+    let mut file = asked.elapsed().as_secs_f32();
+    let (mut state, mut quit) = (Some(state), false);
+    let mut old: Option<Loaded> = None;
+    loop {
+        // After a rest the plugin is made anew, so nothing of its last use is left in it, and
+        // waits here for its settings. The old one goes as soon as nobody waits for the new one.
+        let made = Loaded::load(&info, || {
+            let mut look = (Instant::now(), cpu_secs());
+            loop {
+                if let Some(s) = state.take() {
+                    return from_hex(&s);
+                }
+                match rx.try_recv() {
+                    Ok(Cmd::Load { state: s, .. }) => (state, asked, file) = (Some(s), Instant::now(), 0.0),
+                    Ok(Cmd::Quit) => {
+                        quit = true;
+                        return Vec::new();
+                    }
+                    Ok(_) => {}
+                    Err(_) if old.take().is_some() => look = (Instant::now(), cpu_secs()),
+                    // Some plugins never keep still (dearVR PRO 2 takes a whole core): not kept.
+                    Err(_) if look.0.elapsed() > Duration::from_secs(3) => {
+                        if cpu_secs() - look.1 > 0.15 {
+                            quit = true;
+                            return Vec::new();
+                        }
+                        look = (Instant::now(), cpu_secs());
+                    }
+                    Err(_) => messages(1000),
+                }
             }
+        });
+        let mut plugin = match made {
+            Ok(p) => p,
+            Err(e) => return say(&Msg::Failed(e)),
+        };
+        if quit {
+            return;
         }
+        // A frame left over from before the rest isn't this plugin's.
+        link.shm().done.store(link.shm().sent.load(Acquire), Release);
+        say(&Msg::Ready { file, start: asked.elapsed().as_secs_f32() - file });
+        let (local, stop) = (plugin.local.clone(), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                crate::audio::pro_audio_priority();
+                serve(&link, &local, &stop);
+            });
+            old = None;
+            quit = run(&mut plugin, &rx, say);
+            stop.store(true, Relaxed);
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(link.go) };
+        });
+        if quit {
+            return;
+        }
+        plugin.close_editor();
+        old = Some(plugin);
+    }
+}
+
+/// The plugin process's GUI thread while its plugin is in the rack. True when the process
+/// should end, false when it only rests.
+fn run(plugin: &mut Loaded, rx: &std::sync::mpsc::Receiver<Cmd>, say: impl Fn(&Msg)) -> bool {
+    let mut told = (false, None);
+    loop {
         let mut asked = false;
         while let Ok(c) = rx.try_recv() {
             match c {
                 Cmd::State => say(&Msg::State(to_hex(&plugin.state()))),
+                Cmd::MakeEditor { dpi, dark } => {
+                    plugin.make_editor(dpi, dark);
+                    asked = true;
+                }
                 Cmd::OpenEditor { dpi, dark } => {
                     plugin.open_editor(dpi, dark);
                     asked = true;
@@ -2567,20 +2794,48 @@ pub fn host_main(args: &[String]) {
                 }
                 Cmd::HideEditor => plugin.hide_editor(),
                 Cmd::CloseEditor => plugin.close_editor(),
-                Cmd::Quit => break 'run,
+                Cmd::Rest => return false,
+                Cmd::Quit => return true,
                 Cmd::Load { .. } => {}
             }
         }
         plugin.idle();
         let now = (plugin.editor_open(), plugin.editor_error.clone());
         if now != told || asked {
-            say(&Msg::Editor { open: now.0, error: now.1.clone() });
+            say(&Msg::Editor { open: now.0, error: now.1.clone(), took: plugin.editor_took });
             told = now;
         }
+        // Only a window on screen needs its chores often; all else arrives as a message.
+        messages(if plugin.editor_visible() { 15 } else { 1000 });
     }
-    quit.store(true, Relaxed);
-    let _ = audio.join();
-    drop(plugin);
+}
+
+/// How much of the processor this process has used (seconds).
+fn cpu_secs() -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // SAFETY: fills in four times of our own process: started, ended, in Windows, in its code.
+    let [_, _, a, b] = unsafe {
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [start, end, kernel, user] = &mut t;
+        GetProcessTimes(GetCurrentProcess(), start, end, kernel, user);
+        t.map(|t| (t.dwHighDateTime as f64 * 4_294_967_296.0 + t.dwLowDateTime as f64) / 1e7)
+    };
+    a + b
+}
+
+/// Handles this thread's window messages, once there are some, or wake_main() was called, or
+/// `ms` are over.
+fn messages(ms: u32) {
+    // SAFETY: this thread's own message loop.
+    unsafe {
+        wm::MsgWaitForMultipleObjects(1, &wake_event(), 0, ms, wm::QS_ALLINPUT);
+        let mut msg: wm::MSG = std::mem::zeroed();
+        while wm::PeekMessageW(&mut msg, null_mut(), 0, 0, wm::PM_REMOVE) != 0 {
+            wm::TranslateMessage(&msg);
+            wm::DispatchMessageW(&msg);
+        }
+    }
 }
 
 /// The plugin process's main thread (its plugin's GUI thread), for CLAP's thread check.
@@ -2592,7 +2847,14 @@ fn tid() -> u32 {
 
 /// Has host_main's loop look at once, from any thread.
 fn wake_main() {
-    unsafe { wm::PostThreadMessageW(MAIN_TID.load(Relaxed), wm::WM_APP, 0, 0) };
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(wake_event()) };
+}
+
+/// Not a message to the thread: a plugin with a message loop of its own would swallow it.
+fn wake_event() -> HANDLE {
+    static EVENT: OnceLock<usize> = OnceLock::new();
+    // SAFETY: a nameless event, there for as long as the process.
+    *EVENT.get_or_init(|| unsafe { windows_sys::Win32::System::Threading::CreateEventW(null(), 0, 0, null()) as usize }) as HANDLE
 }
 
 fn on_main_thread() -> bool {
@@ -2675,6 +2937,52 @@ mod tests {
         fake.join().unwrap();
     }
 
+    /// A plugin out of the rack sleeps, and coming back, also under another key, takes its
+    /// process over. Its last settings still go to the entry they are from, which waits for
+    /// them. One that was late isn't kept, nor a fourth. cmd.exe stands in for the plugin
+    /// processes: it only waits, and the test says what a plugin would.
+    #[test]
+    fn a_plugin_that_comes_back_takes_its_process_over() {
+        fn load(host: &mut Host, entries: &mut [Entry], key: u32) -> std::sync::mpsc::Sender<Msg> {
+            host.sync(&[key], entries);
+            while !host.starting.is_empty() {
+                host.idle(entries);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            host.loaded[0].1.as_mut().unwrap().msgs = rx;
+            tx.send(Msg::Ready { file: 0.0, start: 0.0 }).unwrap();
+            assert!(host.idle(entries).is_empty() && host.get(key).is_some());
+            tx
+        }
+        let entry = |(key, file): (u32, &str)| Entry { key, info: Info { path: file.into(), ..Info::default() }, state: String::new(), crashed: false };
+        let mut entries: Vec<Entry> = [(0, "a"), (1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")].map(entry).into();
+        let mut host = Host { exe: Some("cmd.exe".into()), ..Host::default() };
+        let id = |host: &Host| host.loaded[0].1.as_ref().unwrap().child.id();
+
+        let says = load(&mut host, &mut entries, 0);
+        let first = id(&host);
+        host.sync(&[1], &mut entries);
+        assert!(id(&host) == first && host.get(1).is_none(), "the same process, not ready yet");
+        says.send(Msg::State("aa".into())).unwrap();
+        says.send(Msg::Ready { file: 0.0, start: 0.0 }).unwrap();
+        host.idle(&mut entries);
+        assert!(host.get(1).is_some() && entries[0].state == "aa" && entries[1].state.is_empty());
+
+        host.loaded[0].1.as_ref().unwrap().health.late.store(1, Relaxed);
+        host.sync(&[], &mut entries);
+        assert!(host.kept.is_empty() && host.closing.len() == 1, "late: not kept");
+
+        for key in 2..6 {
+            load(&mut host, &mut entries, key);
+        }
+        host.sync(&[], &mut entries);
+        host.idle(&mut entries);
+        assert!(host.kept.len() == KEPT && host.kept[0].info.path == Path::new("c"), "the oldest went");
+        host.sync(&[5], &mut entries);
+        assert!(host.loaded.is_empty() && host.starting.is_empty(), "its settings are still on their way");
+        host.shutdown();
+    }
+
     /// The plugin MICCLEAN_PLUGIN="<path to the DLL>|<uid>|vst3, vst2 or clap" names.
     fn test_plugin() -> Info {
         let v = std::env::var("MICCLEAN_PLUGIN").expect("MICCLEAN_PLUGIN not set");
@@ -2731,7 +3039,7 @@ mod tests {
     fn plugin_loads_processes_and_keeps_its_settings() {
         let info = test_plugin();
         MAIN_TID.store(tid(), Relaxed);
-        let mut plugin = Loaded::load(&info, &[]).unwrap();
+        let mut plugin = Loaded::load(&info, Vec::new).unwrap();
         let state = plugin.state();
         println!("{}: state {} bytes", info.name, state.len());
         let mut x = [0.0f32; FRAME];
@@ -2757,7 +3065,7 @@ mod tests {
             pump(&mut plugin, 200);
         }
         drop(plugin);
-        let again = Loaded::load(&info, &state).unwrap();
+        let again = Loaded::load(&info, || state.clone()).unwrap();
         assert!(!again.state().is_empty() || state.is_empty());
     }
 
@@ -2775,7 +3083,7 @@ mod tests {
         let mut procs = None;
         while procs.is_none() && t.elapsed() < Duration::from_secs(30) {
             procs = host.sync(&[1], &mut entries).filter(|p| !p.is_empty());
-            assert!(host.idle().is_empty(), "died while loading");
+            assert!(host.idle(&mut entries).is_empty(), "died while loading");
             std::thread::sleep(Duration::from_millis(20));
         }
         let procs = procs.expect("never got ready");
@@ -2789,14 +3097,14 @@ mod tests {
         }
         println!("300 frames in {:?}, energy out {:.2}, late {}", t.elapsed(), x.iter().map(|s| s * s).sum::<f32>(), p.lock().unwrap().health.late.load(Relaxed));
         assert!(x.iter().all(|s| s.is_finite()));
-        host.store(&mut entries);
+        host.store(&mut entries, Duration::from_secs(1));
         println!("settings: {} bytes", entries[0].state.len() / 2);
         // Its window, from its own process, for MICCLEAN_PLUGIN_WINDOW ms.
         if let Some(ms) = std::env::var("MICCLEAN_PLUGIN_WINDOW").ok().and_then(|v| v.parse::<u64>().ok()) {
-            let wait = |host: &mut Host, open: bool| {
+            let mut wait = |host: &mut Host, open: bool| {
                 let t = Instant::now();
                 while t.elapsed() < Duration::from_secs(5) {
-                    assert!(host.idle().is_empty());
+                    assert!(host.idle(&mut entries).is_empty());
                     if let Some(Ok(i)) = host.get(1)
                         && (i.editor_open() == open || i.editor_error.is_some())
                     {
@@ -2825,7 +3133,7 @@ mod tests {
         let mut dead = Vec::new();
         while dead.is_empty() && t.elapsed() < Duration::from_secs(5) {
             p.lock().unwrap().process(&mut x);
-            dead = host.idle();
+            dead = host.idle(&mut entries);
             std::thread::sleep(Duration::from_millis(10));
         }
         println!("noticed in {:?}: {dead:?}", t.elapsed());

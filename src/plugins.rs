@@ -23,8 +23,9 @@ pub use none::*;
 /// Whether this build can search for and run plugins.
 pub const SUPPORTED: bool = cfg!(windows);
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 pub enum Format {
+    #[default]
     Vst3,
     Clap,
     /// 64-bit only. Settings that hold one can't be read by builds before VST2 support.
@@ -49,7 +50,7 @@ impl Format {
 }
 
 /// One effect in a plugin file, as a search found it.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Info {
     pub format: Format,
     /// The DLL itself (inside a .vst3 bundle, the one for this machine).
@@ -135,13 +136,16 @@ mod none {
         }
         pub fn hide_all_docked_except(&mut self, _: Option<u32>) {}
         pub fn retry(&mut self, _: u32) {}
-        pub fn idle(&mut self) -> Vec<(u32, String)> {
+        pub fn warm_up(&mut self, _: std::collections::HashSet<PathBuf>) {}
+        pub fn read_ahead(&mut self, _: &std::path::Path) {}
+        pub fn window_ahead(&mut self, _: u32, _: Option<isize>, _: bool) {}
+        pub fn idle(&mut self, _: &mut [Entry]) -> Vec<(u32, String)> {
             Vec::new()
         }
         pub fn settling(&self) -> bool {
             false
         }
-        pub fn store(&mut self, _: &mut [Entry]) {}
+        pub fn store(&mut self, _: &mut [Entry], _: std::time::Duration) {}
         pub fn shutdown(&mut self) {}
     }
 
