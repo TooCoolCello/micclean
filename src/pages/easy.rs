@@ -3,7 +3,7 @@
 //! finds your settings as it left them.
 
 use super::*;
-use hear::{CLEANED, RAW};
+use hear::{CLEANED, Faster, RAW};
 use ui::{Btn, Severity};
 
 /// How much of the noise each choice removes.
@@ -57,10 +57,18 @@ impl App {
         let bar = |panel: egui::Panel| panel.exact_size(TITLE_H).resizable(false).show_separator_line(false).frame(bare);
         bar(egui::Panel::top("easy title")).show(ui, easy_title);
         let leave = bar(egui::Panel::bottom("easy foot")).show(ui, |ui| easy_foot(ui, !self.occupied())).inner;
+        let step = self.first_step();
+        if step.is_none() {
+            let hear = egui::Panel::bottom("easy hear").resizable(false).show_separator_line(false);
+            hear.frame(bare.inner_margin(egui::Margin::symmetric(16, 6))).show(ui, |ui| {
+                let r = ui.max_rect();
+                ui.painter().hline(r.x_range().expand(16.0), r.top() - 5.5, egui::Stroke::new(1.0, p.divider));
+                self.easy_hear(ui);
+            });
+        }
         egui::CentralPanel::default().frame(bare.fill(p.layer)).show(ui, |ui| {
             let r = ui.max_rect();
             ui.painter().hline(r.x_range(), r.top() + 0.5, egui::Stroke::new(1.0, p.card_stroke));
-            let step = self.first_step();
             let r = r - egui::Margin { left: 16, right: 16, top: if step.is_some() { 20 } else { 6 }, bottom: 0 };
             // Its own id, so a step doesn't start where the last one was scrolled to.
             ui.scope_builder(egui::UiBuilder::new().id_salt(step).max_rect(r), |ui| {
@@ -141,9 +149,24 @@ impl App {
         {
             self.pick_preset(i);
         }
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+    }
+
+    /// Hear myself, under the page and always in view: what it has to say comes and goes, and moves
+    /// nothing you were about to press.
+    fn easy_hear(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut way = self.hears().then_some(self.saved.hear.raw);
-        if pair(ui, "Hear myself", |ui| ui::choice_with(ui, &mut way, &[(None, "Off", ""), (Some(true), "Raw", RAW), (Some(false), "Cleaned", CLEANED)], false)) {
+        let delay = self.hear_delay();
+        let changed = pair(ui, "Hear myself", |ui| {
+            let changed = ui::choice_with(ui, &mut way, &[(None, "Off", ""), (Some(true), "Raw", RAW), (Some(false), "Cleaned", CLEANED)], false);
+            if let Some(delay) = delay {
+                ui.add_space(4.0);
+                ui::caption_line(ui, format!("{delay} delay"));
+            }
+            changed
+        });
+        if changed {
             self.set_hear(way.is_some());
             if let Some(raw) = way {
                 self.saved.hear.raw = raw;
@@ -154,9 +177,19 @@ impl App {
                 ui::reading(ui, 64.0, self.hear_volume().text());
                 self.hear_volume().width(160.0).bare(ui).changed()
             });
-            if let Some(note) = &self.hearing.note {
-                ui::caption(ui, note);
-            }
+        }
+        if let Some(note) = self.hear_note() {
+            ui::caption(ui, note);
+        }
+        if let Some(Faster { title, about, button }) = self.faster(true) {
+            ui.add_space(4.0);
+            ui::header(ui, "", title, &about, |ui| {
+                if let Some((label, way)) = button
+                    && ui::button(ui, true, label).clicked()
+                {
+                    self.press_faster(way);
+                }
+            });
         }
     }
 
@@ -602,6 +635,7 @@ fn action(ui: &mut egui::Ui, enabled: bool, accent: bool, icon: &str, title: &st
 mod tests {
     use super::*;
     use crate::shot::{Shot, full_rack};
+    use hear::{Fast, Went};
 
     /// What Easy view has no words for on purpose: it keeps the problem to itself, for the whole
     /// window to tell. Your mic works all the same.
@@ -699,9 +733,9 @@ mod tests {
     #[test]
     fn the_keyboard_scrolls_to_what_it_reaches() {
         let mut s = easy([440, 480], true, "good");
-        assert!(!shows(&s, "Your volume"));
+        assert!(!shows(&s, "Tune to my voice"));
         s.act("hold shift; key Tab; hold none; wait 0.5");
-        assert!(shows(&s, "Your volume"));
+        assert!(shows(&s, "Tune to my voice"));
     }
 
     /// Each control sets what it names, once more changes nothing, and nothing else moves.
@@ -903,7 +937,7 @@ mod tests {
     #[test]
     fn a_tuning_can_be_kept_or_undone() {
         let tuned = |states| {
-            let mut s = easy([440, 620], true, states);
+            let mut s = easy([440, 760], true, states);
             s.app.saved.params.output_gain_db = 7.0;
             s
         };
@@ -933,7 +967,7 @@ mod tests {
         s.act("key Enter; wait 0.6");
         assert!(shows(&s, "Saved as Smart setup."));
 
-        let mut s = easy([440, 620], true, "tuning_failed");
+        let mut s = easy([440, 668], true, "tuning_failed");
         click(&mut s, "Try again");
         assert!(s.app.calib.is_some());
     }
@@ -1041,6 +1075,34 @@ mod tests {
         assert!(!s.app.may_update(), "not while you talk");
     }
 
+    /// What a faster way has to say is in view on a low window too, whole, and its button does it.
+    #[test]
+    fn a_faster_way_needs_no_scrolling() {
+        let why = "The driver of your interface stopped answering, and your mic had gaps 12 seconds after it started.";
+        for size in [[440, 620], [440, 480]] {
+            for (state, title, button) in [("offer", "There may be a faster way", "Try the faster way"), ("trying", "Trying it for 30 s", "Stop"), ("failed", "The faster way is off", "Try again"), ("waits", "The faster way has to wait", "Try again")] {
+                let mut s = easy(size, true, "good");
+                s.hear(state);
+                if let Some(Fast { went: Went::Badly(told), .. }) = &mut s.app.saved.hear.fast {
+                    *told = why.into();
+                }
+                s.run(0.2, vec![]);
+                assert!(shows(&s, title) && shows(&s, "Your volume"), "{state} at {size:?}");
+                assert_eq!(shows(&s, why), state == "failed");
+                assert!(s.texts().any(|t| t.0.ends_with("ms delay")));
+                assert!(s.texts().all(|t| t.1.left() >= 0.0 && t.1.right() <= 440.0));
+                click(&mut s, button);
+                let went = &s.app.fast_here().expect("nothing came of it").went;
+                assert!(if state == "trying" { matches!(went, Went::Badly(_)) } else { *went == Went::Trying }, "{state}: {went:?}");
+            }
+            // Only for raw.
+            let mut s = easy(size, true, "good");
+            s.hear("offer");
+            click(&mut s, "Cleaned");
+            assert!(!shows(&s, "There may be a faster way"));
+        }
+    }
+
     /// Nothing lies on anything else in any state, and on a low screen all of it scrolls into view.
     /// A good day needs no scrolling.
     #[test]
@@ -1048,18 +1110,13 @@ mod tests {
         for size in [[440, 668], [440, 480]] {
             for (i, state) in ["", "nomic", "gone", "nocable", "output_gone", "stopped", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuned default_saved", "default_left", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
                 let mut s = easy(size, i % 2 == 0, state);
-                let last = match state.split(' ').next() {
-                    Some("first1") => "Open-back headphones count as speakers.",
-                    Some("first2") => "Do this later",
-                    Some("first3") => "Done",
-                    _ => "Your volume",
-                };
-                assert!(size[1] == 480 || *state != "good" || shows(&s, last), "it doesn't fit");
+                let mut unseen: Vec<String> = easy([440, 1000], true, state).texts().map(|t| t.0.clone()).collect();
                 for low in [false, true] {
                     if low {
-                        s.act("scroll 220,300 -40; wait 0.5");
-                        assert!(shows(&s, last), "{state} at {size:?} doesn't scroll to its end");
+                        s.act("scroll 220,200 -40; wait 0.5");
                     }
+                    unseen.retain(|t| !shows(&s, t));
+                    assert!(unseen.is_empty() || !low && (size[1] == 480 || *state != "good"), "{state} at {size:?}: {unseen:?} can't be seen");
                     let texts: Vec<_> = s.texts().filter(|(t, _)| !t.trim().is_empty()).collect();
                     for (i, (a, at)) in texts.iter().enumerate() {
                         let over = texts[i + 1..].iter().find(|(_, other)| other.shrink(1.0).intersects(at.shrink(1.0)));

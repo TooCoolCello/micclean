@@ -11,8 +11,8 @@
 //!          first1, first2 or first3 for its first steps
 //! MC_STATE what [Shot::state] does once the recording has played, ' ' between several: "muted tuned"
 //! MC_SIZE  1320x820 (Easy view 440x668), in points; MC_SCALE=1.5 paints that many pixels per point
-//! MC_LIGHT=1 for the light theme; MC_ACCENT=blue, graphite or windows; MC_HEAR=clean or raw turns Hear myself on;
-//!          MC_NOTE is what it has to say
+//! MC_LIGHT=1 for the light theme; MC_ACCENT=blue, graphite or windows; MC_HEAR=clean or raw turns Hear myself on,
+//!          or one of the other states of [Shot::hear]; MC_NOTE is what it has to say
 //! MC_DO    mouse and keys once the recording has played, in window points, ';' between them:
 //!          "move 700,400; click 700,400; rclick 700,400; dclick 700,400; drag 700,400 760,350;
 //!          press 700,400; release 700,400; scroll 700,400 -3; key Escape; type 1200; wait 0.5"
@@ -302,6 +302,39 @@ impl Shot {
         }
     }
 
+    /// Turns Hear myself on, in a state by a short name.
+    pub fn hear(&mut self, name: &str) {
+        use hear::{Channels, Fast, Goes, Hear, Hearing, Way, Went};
+        let a = &mut self.app;
+        let d = &mut a.saved.devices;
+        d.monitor = Some("Headphones".into());
+        let driver = |picks| Way::Driver { id: "{1}".into(), name: "Interface USB ASIO Driver".into(), picks, size: None };
+        let fast = |way, went| Some(Fast { mic: d.input.clone(), channel: d.input_channel, out: "Headphones".into(), way, went });
+        let by_driver = Some(Goes::Driver { name: "Interface USB ASIO Driver".into(), size: 64, rate: 48000 });
+        let windows = |step, fixed| Some(Goes::Windows { step, fixed });
+        let names = |what: &str, n| (1..=n).map(|i| format!("{what} {i}")).collect();
+        let has = Channels { ins: names("Analogue", 4), outs: names("Output", 4), sizes: vec![32, 64, 128, 256] };
+        // The way kept, how it goes, how late, an offer, a note, the driver's channels.
+        let (fast, goes, delay, offer, note, channels) = match name {
+            "clean" => (None, windows(10.0, false), 36.0, None, None, None),
+            "raw" => (None, windows(2.7, false), 3.4, None, None, None),
+            "offer" => (None, windows(10.0, false), 24.0, Some(driver(None)), None, None),
+            "offer_steps" => (None, windows(10.0, false), 24.0, Some(Way::Steps), None, None),
+            "trying" => (fast(driver(None), Went::Trying), by_driver, 9.0, None, None, None),
+            "well" => (fast(driver(None), Went::Well { blip: false }), by_driver, 9.0, None, None, None),
+            "blip" => (fast(driver(None), Went::Well { blip: true }), by_driver, 9.0, None, None, None),
+            "failed" => (fast(driver(None), Went::Badly("Your mic had gaps 12 seconds after it started.".into())), windows(10.0, false), 24.0, None, None, None),
+            "waits" => (fast(driver(None), Went::Well { blip: false }), windows(10.0, false), 24.0, None, Some("Another program is using your interface's driver.".into()), None),
+            "steps" => (None, windows(10.0, true), 24.0, None, None, None),
+            "apart" => (None, windows(10.0, false), 24.0, None, Some("Your mic and headphones are on different devices.".into()), None),
+            "hand" => (fast(driver(Some([1, 2, 3])), Went::Well { blip: false }), by_driver, 9.0, None, None, Some(("{1}".into(), Ok(has)))),
+            "refused" => (fast(driver(Some([1, 2, 3])), Went::Well { blip: false }), by_driver, 9.0, None, None, Some(("{1}".into(), Err("The driver didn't start.".into())))),
+            _ => panic!("no such state of Hear myself: {name}"),
+        };
+        a.hearing = Hearing { delay: Some(delay), note, goes, offer, channels };
+        a.saved.hear = Hear { raw: name != "clean", fast, ..Default::default() };
+    }
+
     /// Where the first text that starts or (after an icon) ends with this is, on the page if it's
     /// there. Texts cut off by the page don't count.
     pub fn find(&self, text: &str) -> Option<Rect> {
@@ -403,10 +436,8 @@ fn screenshot() {
     let size = var("MC_SIZE").unwrap_or(if easy { "440x668" } else { "1320x820" }.into());
     let (w, h) = size.split_once('x').expect("MC_SIZE=1320x820");
     let clip = dsp::tests::read_wav(&var("MC_WAV").unwrap_or("tests/fixtures/pink.wav".into()));
-    let mut devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Default::default() };
-    devices.monitor = var("MC_HEAR").map(|_| "Headphones".into());
-    let hear = hear::Hear { raw: var("MC_HEAR").as_deref() == Some("raw"), ..Default::default() };
-    let saved = Saved { params, devices, hear, ..Default::default() };
+    let devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), ..Default::default() };
+    let saved = Saved { params, devices, ..Default::default() };
     let mut s = Shot::new(saved, clip, [w.parse().unwrap(), h.parse().unwrap()], var("MC_LIGHT").is_none());
     s.app.saved.accent_color = match var("MC_ACCENT").as_deref() {
         None | Some("mint") => ui::Accent::Mint,
@@ -415,8 +446,8 @@ fn screenshot() {
         Some("graphite") => ui::Accent::Graphite,
         Some(a) => panic!("no such accent: {a}"),
     };
-    s.app.hearing.delay = var("MC_HEAR").map(|h| if h == "raw" { 3.4 } else { 36.0 });
-    s.app.hearing.note = var("MC_NOTE");
+    var("MC_HEAR").iter().for_each(|name| s.hear(name));
+    s.app.hearing.note = var("MC_NOTE").or(s.app.hearing.note.take());
     s.zoom(var("MC_SCALE").map_or(1.0, |s| s.parse().unwrap()));
     s.app.saved.easy = easy;
     if easy {

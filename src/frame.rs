@@ -971,7 +971,8 @@ impl App {
         arrow.rect = arrow.rect.union(main.rect);
         arrow.interact_rect = arrow.rect;
         ui::flyout(&arrow, 320.0, |ui| {
-            egui::Frame::new().inner_margin(12).show(ui, |ui| self.hear_panel(ui));
+            ui.set_max_height(arrow.rect.top() - 24.0);
+            egui::ScrollArea::vertical().show(ui, |ui| egui::Frame::new().inner_margin(12).show(ui, |ui| self.hear_panel(ui)));
         });
     }
 

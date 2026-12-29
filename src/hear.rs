@@ -307,6 +307,87 @@ impl App {
         self.saved.devices.monitor.as_ref().or(self.saved.hear.device.as_ref().filter(|d| self.outputs.contains(d)))
     }
 
+    /// Which way it goes, once it plays.
+    pub fn hear_through(&self) -> Option<String> {
+        self.hearing.goes.as_ref().filter(|_| self.hears()).map(|goes| match goes {
+            Goes::Windows { .. } => "Through Windows".into(),
+            Goes::Driver { name, .. } => format!("Through its own driver ({name})"),
+            Goes::Mac => "Through macOS".into(),
+        })
+    }
+
+    /// The faster way kept for the mic and headphones picked now.
+    pub fn fast_here(&self) -> Option<&Fast> {
+        let d = &self.saved.devices;
+        self.saved.hear.fast.as_ref().filter(|f| f.mic == d.input && f.channel == d.input_channel && Some(&f.out) == d.monitor.as_ref())
+    }
+
+    /// What there is to say or do about a faster way for raw. Short leaves out what it is.
+    pub fn faster(&self, short: bool) -> Option<Faster> {
+        if !self.hears() || !self.saved.hear.raw {
+            return None;
+        }
+        let Some(fast) = self.fast_here() else {
+            let way = self.hearing.offer.clone()?;
+            let what = match &way {
+                _ if short => String::new(),
+                Way::Steps => "Windows can take your mic in smaller steps. ".into(),
+                // Without the end of "Name USB ASIO Driver".
+                Way::Driver { name, .. } => format!("{}'s own driver skips Windows' mixer. ", name.split(" ASIO").next().unwrap_or(name)),
+            };
+            let about = format!("{what}Tacet watches your mic while it tries it, and goes back if anything goes wrong.");
+            return Some(Faster { title: "There may be a faster way", about, button: Some(("Try the faster way", Some(way))) });
+        };
+        let again = Some(("Try again", Some(fast.way.clone())));
+        // Its driver was asked for, and Windows is what plays: the note says why.
+        let waits = matches!((&fast.way, &self.hearing.goes), (Way::Driver { .. }, Some(Goes::Windows { .. })));
+        match (&fast.went, &self.hearing.note) {
+            (Went::Badly(why), _) => Some(Faster { title: "The faster way is off", about: why.clone(), button: again }),
+            (_, Some(note)) if waits => Some(Faster { title: "The faster way has to wait", about: note.clone(), button: again }),
+            (Went::Trying, _) => Some(Faster { title: "Trying it for 30 s", about: "Tacet watches your mic meanwhile.".into(), button: Some(("Stop", None)) }),
+            (Went::Well { .. }, _) => None,
+        }
+    }
+
+    /// What [Self::faster]'s button does: takes this way, or none.
+    pub fn press_faster(&mut self, way: Option<Way>) {
+        match way {
+            Some(way) => self.try_fast(way),
+            None => self.stop_fast(),
+        }
+    }
+
+    /// Windows from now on, without an offer.
+    pub fn stay_with_windows(&mut self) {
+        if self.fast_here().is_none() {
+            // Nothing to stay away from.
+            let (Some(way), Some(out)) = (self.hearing.offer.take(), self.saved.devices.monitor.clone()) else { return };
+            let d = &self.saved.devices;
+            self.saved.hear.fast = Some(Fast { mic: d.input.clone(), channel: d.input_channel, out, way, went: Went::Trying });
+        }
+        self.stop_fast();
+    }
+
+    /// The note, unless [Self::faster] says the same.
+    pub fn hear_note(&self) -> Option<&str> {
+        self.hearing.note.as_deref().filter(|note| self.faster(true).is_none_or(|f| f.about != *note))
+    }
+
+    /// The note and what else is worth knowing about the way it goes, a sentence each.
+    pub fn hear_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.hear_note().map(Into::into).into_iter().collect();
+        let faster = self.faster(true);
+        if let Some(Goes::Windows { step, fixed: true }) = self.hearing.goes
+            && self.hears() && self.saved.hear.raw && faster.is_none() && lines.is_empty()
+        {
+            lines.push(format!("This device's Windows driver works in {} ms steps.", (step * 10.0).round() / 10.0));
+        }
+        if self.saved.hear.raw && faster.is_none() && self.fast_here().is_some_and(|f| f.went == Went::Well { blip: true }) {
+            lines.push("The faster way interrupts your mic for a moment when it starts. The others hear that.".into());
+        }
+        lines
+    }
+
     /// All of it, for a flyout.
     pub fn hear_panel(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -337,8 +418,25 @@ impl App {
                 ui::flash(ui.ctx(), "Hear myself on");
             }
         });
-        if let Some(note) = &self.hearing.note {
-            ui::caption(ui, note);
+        for line in self.hear_through().into_iter().chain(self.hear_lines()) {
+            ui::caption(ui, line);
+        }
+        if let Some(Faster { title, about, button }) = self.faster(true) {
+            ui::menu_line(ui);
+            ui::heading(ui, title);
+            ui::caption(ui, about);
+            if let Some((label, way)) = button
+                && ui::button(ui, true, label).clicked()
+            {
+                self.press_faster(way);
+            }
         }
     }
+}
+
+/// The faster way, for the window: what about it, and a button with the way it takes (none: back).
+pub struct Faster {
+    pub title: &'static str,
+    pub about: String,
+    pub button: Option<(&'static str, Option<Way>)>,
 }

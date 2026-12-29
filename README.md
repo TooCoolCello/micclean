@@ -34,7 +34,9 @@ The Mac version is new and untested so far; it has everything except plugins.
   true peak
 - Hear myself plays your own voice to you: raw, straight from the mic for the shortest delay, or
   cleaned, as the others get it. It has its own volume, which only you hear, and says how late you
-  hear yourself
+  hear yourself. If there may be a faster way for your mic and headphones (smaller steps in Windows,
+  or your interface's own ASIO driver), Tacet offers it, tries it for 30 seconds only when you say
+  so, and goes back if your mic suffers. Output → Set it up by hand picks the way, channels and size
 - Live graphs, most of which you can drag. With Hear myself on Cleaned, hold a button to hear only
   what an effect takes away, adds or listens to (others hear silence meanwhile). Controls that add
   delay show how much
