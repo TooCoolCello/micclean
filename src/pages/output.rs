@@ -31,6 +31,8 @@ impl Pick {
 /// What "Set it up by hand" has picked, before it's used.
 #[derive(Default)]
 pub struct ByHand {
+    /// The mic, its channel and the headphones it's for.
+    pair: (String, Option<u16>, Option<String>),
     /// None: as it is now.
     pick: Option<Pick>,
     /// The input and the two outputs.
@@ -100,13 +102,7 @@ impl App {
             ui::reading(ui, 120.0, self.hear_delay().unwrap_or(unknown.into()));
         });
         if let Some(Faster { title, about, button }) = self.faster(false) {
-            ui::setting(ui, icon::INFO, title, &about, |ui| {
-                if let Some((label, way)) = button
-                    && ui::button(ui, true, label).clicked()
-                {
-                    self.press_faster(way);
-                }
-            });
+            ui::setting(ui, icon::INFO, title, &about, |ui| self.faster_button(ui, button));
         }
         if cfg!(windows) {
             ui::expander(ui, icon::SETTINGS, "Set it up by hand", "How Raw goes, for when Tacet can't tell by the names of your devices", |_| {}, |ui| self.by_hand(ui));
@@ -133,10 +129,17 @@ impl App {
             ui::caption(ui, "Turn on Hear myself and pick Raw first.");
             return;
         }
+        let d = &self.saved.devices;
+        let pair = (d.input.clone(), d.input_channel, d.monitor.clone());
         let mut hand = std::mem::take(&mut self.by_hand);
+        if hand.pair != pair {
+            hand = ByHand { pair, ..Default::default() };
+        }
         let fast = self.fast_here();
         let uses = fast.filter(|f| !matches!(f.went, Went::Badly(_))).map(|f| f.way.clone());
-        let pick = hand.pick.clone().unwrap_or_else(|| match (&uses, fast) {
+        // Windows is only as picked until there's something to stay away from.
+        let chosen = hand.pick.clone().filter(|pick| *pick != Pick::Windows || fast.is_none() && self.hearing.offer.is_none());
+        let pick = chosen.unwrap_or_else(|| match (&uses, fast) {
             (Some(Way::Driver { id, name, picks: Some(picks), size }), _) => {
                 (hand.picks, hand.size) = (*picks, *size);
                 Pick::Driver(id.clone(), name.clone())
@@ -217,9 +220,11 @@ impl App {
             }
         }
         if let Some(way) = picked.filter(|way| *way != pick) {
-            hand = ByHand { picks: [0, 0, 1], ..Default::default() };
+            hand = ByHand { pair: hand.pair, picks: [0, 0, 1], ..Default::default() };
             match &way {
-                Pick::Auto => self.saved.hear.fast = None,
+                // What's kept for another mic or other headphones stays.
+                Pick::Auto if self.fast_here().is_some() => self.saved.hear.fast = None,
+                Pick::Auto => {}
                 Pick::Windows => self.stay_with_windows(),
                 Pick::Driver(id, _) => {
                     // What it had the last time.

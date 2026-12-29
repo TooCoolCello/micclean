@@ -231,7 +231,9 @@ impl Shot {
                 if let egui::Shape::Text(t) = &s.shape
                     && s.clip_rect.contains_rect(t.visual_bounding_rect())
                 {
-                    self.texts.push((t.galley.text().into(), t.visual_bounding_rect()));
+                    // The galley's text is the whole one, also when it was cut to fit.
+                    let cut = if t.galley.elided { "…" } else { "" };
+                    self.texts.push((format!("{}{cut}", t.galley.text()), t.visual_bounding_rect()));
                 }
             }
             self.sent.extend(out.viewport_output.get(&egui::ViewportId::ROOT).iter().flat_map(|v| v.commands.iter().cloned()));

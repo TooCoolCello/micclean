@@ -59,12 +59,17 @@ impl App {
         let leave = bar(egui::Panel::bottom("easy foot")).show(ui, |ui| easy_foot(ui, !self.occupied())).inner;
         let step = self.first_step();
         if step.is_none() {
+            let bottom = ui.available_rect_before_wrap().bottom();
             let hear = egui::Panel::bottom("easy hear").resizable(false).show_separator_line(false);
-            hear.frame(bare.inner_margin(egui::Margin::symmetric(16, 6))).show(ui, |ui| {
+            let hear = hear.frame(bare.inner_margin(egui::Margin::symmetric(16, 6))).show(ui, |ui| {
                 let r = ui.max_rect();
                 ui.painter().hline(r.x_range().expand(16.0), r.top() - 5.5, egui::Stroke::new(1.0, p.divider));
                 self.easy_hear(ui);
             });
+            // It starts as high as it was last: drawn again, or the choice jumps for a frame.
+            if (hear.response.rect.bottom() - bottom).abs() > 0.5 {
+                ui.ctx().request_discard("Hear myself has another height");
+            }
         }
         egui::CentralPanel::default().frame(bare.fill(p.layer)).show(ui, |ui| {
             let r = ui.max_rect();
@@ -152,10 +157,23 @@ impl App {
         ui.add_space(4.0);
     }
 
-    /// Hear myself, under the page and always in view: what it has to say comes and goes, and moves
-    /// nothing you were about to press.
+    /// Hear myself, under the page and always in view. It grows upwards, so what comes and goes is
+    /// above: the choice stays where it is, and a second click there does nothing else.
     fn easy_hear(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
+        if let Some(Faster { title, about, button }) = self.faster(true) {
+            ui::header(ui, "", title, &about, |ui| self.faster_button(ui, button));
+            ui.add_space(4.0);
+        }
+        if let Some(note) = self.hear_note() {
+            ui::caption(ui, note);
+        }
+        if self.hears() {
+            pair(ui, "Your volume", |ui| {
+                ui::reading(ui, 64.0, self.hear_volume().text());
+                self.hear_volume().width(160.0).bare(ui).changed()
+            });
+        }
         let mut way = self.hears().then_some(self.saved.hear.raw);
         let delay = self.hear_delay();
         let changed = pair(ui, "Hear myself", |ui| {
@@ -171,25 +189,6 @@ impl App {
             if let Some(raw) = way {
                 self.saved.hear.raw = raw;
             }
-        }
-        if self.hears() {
-            pair(ui, "Your volume", |ui| {
-                ui::reading(ui, 64.0, self.hear_volume().text());
-                self.hear_volume().width(160.0).bare(ui).changed()
-            });
-        }
-        if let Some(note) = self.hear_note() {
-            ui::caption(ui, note);
-        }
-        if let Some(Faster { title, about, button }) = self.faster(true) {
-            ui.add_space(4.0);
-            ui::header(ui, "", title, &about, |ui| {
-                if let Some((label, way)) = button
-                    && ui::button(ui, true, label).clicked()
-                {
-                    self.press_faster(way);
-                }
-            });
         }
     }
 
@@ -1075,6 +1074,28 @@ mod tests {
         assert!(!s.app.may_update(), "not while you talk");
     }
 
+    /// A second click at the same place does no more than the first: it takes no faster way and
+    /// turns nothing up, whatever the first one brought into view.
+    #[test]
+    fn a_choice_stays_under_the_pointer() {
+        for size in [[440, 620], [440, 480]] {
+            for state in ["raw", "offer", "failed", "apart", "clean"] {
+                for from in ["Off", "Raw", "Cleaned"] {
+                    for to in ["Off", "Raw", "Cleaned"] {
+                        let mut s = easy(size, true, "good");
+                        s.hear(state);
+                        click(&mut s, from);
+                        let (at, fast) = (s.find(to).unwrap(), s.app.saved.hear.fast.clone());
+                        s.act(&format!("dclick {},{}; wait 0.6", at.center().x, at.center().y));
+                        let h = &s.app.saved.hear;
+                        assert!(h.fast == fast && (h.raw_db, h.clean_db) == (0.0, 0.0), "{state}, {from} to {to} at {size:?}: {:?}, {} dB, {} dB", h.fast, h.raw_db, h.clean_db);
+                        assert_eq!(s.find(to), Some(at), "{state}, {from} to {to} at {size:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// What a faster way has to say is in view on a low window too, whole, and its button does it.
     #[test]
     fn a_faster_way_needs_no_scrolling() {
@@ -1090,7 +1111,7 @@ mod tests {
                 assert!(shows(&s, title) && shows(&s, "Your volume"), "{state} at {size:?}");
                 assert_eq!(shows(&s, why), state == "failed");
                 assert!(s.texts().any(|t| t.0.ends_with("ms delay")));
-                assert!(s.texts().all(|t| t.1.left() >= 0.0 && t.1.right() <= 440.0));
+                assert!(s.texts().all(|t| t.1.left() >= 0.0 && t.1.right() <= 440.0 && !t.0.ends_with('…')));
                 click(&mut s, button);
                 let went = &s.app.fast_here().expect("nothing came of it").went;
                 assert!(if state == "trying" { matches!(went, Went::Badly(_)) } else { *went == Went::Trying }, "{state}: {went:?}");

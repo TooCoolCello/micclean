@@ -555,6 +555,16 @@ fn the_faster_way_takes_a_click() {
     }
 }
 
+/// Stop pressed twice in a hurry stops it: the second press isn't a try again.
+#[test]
+fn a_double_click_on_stop_stops() {
+    let mut s = hearing("trying", [1320, 1000]);
+    reach(&mut s, "Stop");
+    let at = s.find("Stop").unwrap().center();
+    s.act(&format!("dclick {},{}; wait 0.4", at.x, at.y));
+    assert!(matches!(s.app.fast_here().unwrap().went, hear::Went::Badly(_)));
+}
+
 /// By hand, Raw takes the way that was picked, only after Use this, and gives it up again.
 #[test]
 fn the_way_raw_goes_by_hand() {
@@ -593,6 +603,45 @@ fn the_way_raw_goes_by_hand() {
     let mut s = hearing("clean", [1320, 820]);
     press(&mut s, OPEN);
     reach(&mut s, "Turn on Hear myself and pick Raw first.");
+}
+
+/// The box says how it goes now: not what was picked before it changed.
+#[test]
+fn by_hand_says_how_it_goes_now() {
+    use hear::Went;
+    const WINDOWS: &str = "Works with every device.";
+    const AUTO: &str = "Tacet looks for a faster way and asks before it takes one.";
+    let pick = |s: &mut Shot, now: &str, then: &str| {
+        // The other box called Automatic is further down.
+        reach(s, "Way");
+        let y = s.find("Way").unwrap().center().y;
+        let at = s.texts().find(|t| t.0 == now && (t.1.center().y - y).abs() < 4.0).unwrap_or_else(|| panic!("the way isn't {now}")).1.center();
+        s.act(&format!("click {},{}; wait 0.4", at.x, at.y));
+        click(s, then);
+    };
+    // Windows, then the faster way after all: the box follows, and Windows can be picked again.
+    let mut s = hearing("offer", [1320, 1000]);
+    press(&mut s, "Set it up by hand");
+    pick(&mut s, "Automatic", "Windows");
+    assert!(s.find(WINDOWS).is_some());
+    click(&mut s, "Try again");
+    assert_eq!(s.app.fast_here().unwrap().went, Went::Trying);
+    assert!(s.find(WINDOWS).is_none(), "it says Windows while the driver is tried");
+    pick(&mut s, "Automatic", "Windows");
+    assert!(matches!(s.app.fast_here().unwrap().went, Went::Badly(_)));
+
+    // Another mic: the driver and channels of the last one aren't how this one goes. Its way is
+    // kept for when it comes back.
+    let mut s = hearing("hand", [1320, 1000]);
+    press(&mut s, "Set it up by hand");
+    reach(&mut s, "2: Analogue 2");
+    let kept = s.app.saved.hear.fast.clone();
+    s.app.saved.devices.input = "Another".into();
+    s.run(0.3, vec![]);
+    reach(&mut s, AUTO);
+    pick(&mut s, "Automatic", "Windows");
+    pick(&mut s, "Windows", "Automatic");
+    assert!(s.app.saved.hear.fast == kept, "the other mic's way is gone");
 }
 
 /// What Hear myself has to say fits the page and the flyout in every state, down to the end.

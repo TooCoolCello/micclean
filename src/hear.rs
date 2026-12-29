@@ -336,24 +336,27 @@ impl App {
                 Way::Driver { name, .. } => format!("{}'s own driver skips Windows' mixer. ", name.split(" ASIO").next().unwrap_or(name)),
             };
             let about = format!("{what}Tacet watches your mic while it tries it, and goes back if anything goes wrong.");
-            return Some(Faster { title: "There may be a faster way", about, button: Some(("Try the faster way", Some(way))) });
+            return Some(Faster { title: "There may be a faster way", about, button: ("Try the faster way", Some(way)) });
         };
-        let again = Some(("Try again", Some(fast.way.clone())));
+        let again = ("Try again", Some(fast.way.clone()));
         // Its driver was asked for, and Windows is what plays: the note says why.
         let waits = matches!((&fast.way, &self.hearing.goes), (Way::Driver { .. }, Some(Goes::Windows { .. })));
         match (&fast.went, &self.hearing.note) {
             (Went::Badly(why), _) => Some(Faster { title: "The faster way is off", about: why.clone(), button: again }),
             (_, Some(note)) if waits => Some(Faster { title: "The faster way has to wait", about: note.clone(), button: again }),
-            (Went::Trying, _) => Some(Faster { title: "Trying it for 30 s", about: "Tacet watches your mic meanwhile.".into(), button: Some(("Stop", None)) }),
+            (Went::Trying, _) => Some(Faster { title: "Trying it for 30 s", about: "Tacet watches your mic meanwhile.".into(), button: ("Stop", None) }),
             (Went::Well { .. }, _) => None,
         }
     }
 
-    /// What [Self::faster]'s button does: takes this way, or none.
-    pub fn press_faster(&mut self, way: Option<Way>) {
-        match way {
-            Some(way) => self.try_fast(way),
-            None => self.stop_fast(),
+    /// [Self::faster]'s button. A double click counts once: what it says next does the opposite.
+    pub fn faster_button(&mut self, ui: &mut egui::Ui, (label, way): (&str, Option<Way>)) {
+        let press = ui::button(ui, true, label);
+        if press.clicked() && !press.double_clicked() {
+            match way {
+                Some(way) => self.try_fast(way),
+                None => self.stop_fast(),
+            }
         }
     }
 
@@ -425,18 +428,14 @@ impl App {
             ui::menu_line(ui);
             ui::heading(ui, title);
             ui::caption(ui, about);
-            if let Some((label, way)) = button
-                && ui::button(ui, true, label).clicked()
-            {
-                self.press_faster(way);
-            }
+            self.faster_button(ui, button);
         }
     }
 }
 
-/// The faster way, for the window: what about it, and a button with the way it takes (none: back).
+/// The faster way, for the window: what about it, and its button with the way it takes (none: back).
 pub struct Faster {
     pub title: &'static str,
     pub about: String,
-    pub button: Option<(&'static str, Option<Way>)>,
+    pub button: (&'static str, Option<Way>),
 }
