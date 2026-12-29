@@ -78,6 +78,8 @@ $out = [Text.StringBuilder]::new()
 [void]$out.Append("Tacet is built with the libraries below. Each license text appears once, after`nthe libraries it covers.`n")
 # vpk adds Velopack's own installer and updater programs; they come under the velopack crate's license.
 [void]$out.Append("`nThe installer and updater (Setup, Update.exe, UpdateMac) are Velopack's`n(velopack.io), under the same license as the velopack library below.`n")
+# assets\follow.bin is weights too, learned from these voices (tools\follow\make.py).
+[void]$out.Append("`nTacet follows you reading Smart setup's text with a small network of its own. It`nlearned what speech sounds like from synthetic voices only, no recording is part of`nTacet: Piper's libritts and vctk voices (github.com/rhasspy/piper), which were trained`non LibriTTS (Heiga Zen and others, 2019), the VCTK Corpus (Christophe Veaux, Junichi`nYamagishi and others, University of Edinburgh) and Hi-Fi TTS (Evelina Bakhturina and`nothers, 2021), all under CC BY 4.0 (creativecommons.org/licenses/by/4.0).`n")
 foreach ($e in $texts.GetEnumerator()) {
     [void]$out.Append("`n$rule`n$($e.Value -join ', ')`n$rule`n`n$($e.Key)`n")
 }
