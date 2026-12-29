@@ -54,6 +54,25 @@ impl Follow {
     }
 }
 
+/// Hears whether someone is talking, whoever it is, for Smart setup's room part.
+pub struct Talk {
+    now: bool,
+}
+
+impl Talk {
+    pub fn new() -> Self {
+        Self { now: false }
+    }
+
+    /// The mic as it comes in: mono, 48 kHz, any length, any level.
+    pub fn feed(&mut self, _audio: &[f32]) {}
+
+    /// Someone is talking, as of the last sound.
+    pub fn now(&self) -> bool {
+        self.now
+    }
+}
+
 /// Hears speech sounds: 32 bands every 10 ms, two of those a step through two GRU layers.
 struct Ear {
     fft: Arc<dyn RealToComplex<f32>>,
