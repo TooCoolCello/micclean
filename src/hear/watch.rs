@@ -80,8 +80,13 @@ impl Watch {
 
     /// The mic had to be started again: whether that's the faster way's fault.
     pub fn blames(&mut self, now: Instant) -> bool {
+        !self.waking(now) && self.on()
+    }
+
+    /// The PC slept, and its devices may still be coming back.
+    pub fn waking(&mut self, now: Instant) -> bool {
         self.slept(now);
-        self.on() && self.wakes.is_none_or(|t| now >= t)
+        self.wakes.is_some_and(|t| now < t)
     }
 
     pub fn stop(&mut self) {

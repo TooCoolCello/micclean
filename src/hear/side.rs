@@ -416,8 +416,12 @@ impl App {
             logfile::line(&format!("Hear myself ended: {}", why.as_deref().unwrap_or("it stopped by itself.")));
             if job.fast.is_some() {
                 if self.hear_gone(&job).is_none() {
-                    self.fast_ended(why, never, ready);
-                    self.side.next = Some(now);
+                    // While the PC wakes it gets another start, whatever it says.
+                    let waking = self.side.watch.waking(now);
+                    if !waking {
+                        self.fast_ended(why, never, ready);
+                    }
+                    self.side.next = Some(now + Duration::from_secs(waking as u64));
                 }
                 return; // the next look takes it from here
             }
@@ -911,6 +915,31 @@ mod tests {
             s.app.side.watch.age(LONG);
             assert_eq!(fast(&mut s), kept, "{db} dB: {:?}", went(&s));
             assert_eq!(matches!(went(&s), Went::Well { .. }), kept);
+        }
+    }
+
+    /// Its interface comes back bit by bit after a sleep: only what it says later counts.
+    #[test]
+    fn a_driver_may_stop_while_the_pc_wakes() {
+        let stop = || Say::Failed("The driver stopped.".into());
+        let ready = || Say::Ready { goes: USUAL, bluetooth: false };
+        for ends in [|r, s| vec![r, s], |_, s| vec![s], |_, _| vec![Say::Never("It has no outputs.".into())]] {
+            for was in [Went::Trying, Went::Well { blip: false }] {
+                let mut s = tries(driver());
+                s.app.hear_fast().unwrap().went = was.clone();
+                let _on = plays(&mut s);
+                s.app.side.watch.sleep();
+                for n in 0..3 {
+                    says(&mut s, ends(ready(), stop()), true);
+                    assert!(fast(&mut s) && went(&s) == was, "stop {n}: {:?}, {:?}", went(&s), s.app.side.waits);
+                }
+                s.app.side.watch.age(Duration::from_secs(16));
+                for _ in 0..2 {
+                    says(&mut s, ends(ready(), stop()), true);
+                    logic(&mut s);
+                }
+                assert!(!fast(&mut s), "awake");
+            }
         }
     }
 
