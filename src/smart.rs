@@ -122,9 +122,23 @@ fn power_avg<'a>(frames: impl Iterator<Item = &'a [f32; NB]> + Clone) -> [f32; N
 /// says "voice" to everything: this drops the pauses.
 pub const OVER_ROOM: f32 = 10.0;
 
+/// The room without its loudest half in a row: a cough or a knock isn't part of it, and noise that
+/// goes on is in the other half too.
+fn usual(quiet: &[Quiet]) -> Vec<Quiet> {
+    let half = quiet.len() / 2;
+    let (mut at, mut over, mut most) = (0, 0.0, 0.0);
+    for end in half..quiet.len() {
+        over += quiet[end].peak - quiet[end - half].peak;
+        if over > most {
+            (at, most) = (end + 1 - half, over);
+        }
+    }
+    [&quiet[..at], &quiet[at + half..]].concat()
+}
+
 /// The room's level, so far.
 pub fn room(quiet: &[Quiet]) -> f32 {
-    let mut levels: Vec<f32> = quiet.iter().map(|q| q.level).collect();
+    let mut levels: Vec<f32> = usual(quiet).iter().map(|q| q.level).collect();
     if levels.is_empty() { -120.0 } else { pct(&mut levels, 0.9) }
 }
 
@@ -135,8 +149,8 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
         return Err(TOO_LITTLE.into());
     }
     let mut notes = Vec::new();
-    let mut room_peak: Vec<f32> = quiet.iter().map(|q| q.peak).collect();
-    let (noise, room_peak) = (room(quiet), pct(&mut room_peak, 0.9));
+    let (noise, quiet) = (room(quiet), usual(quiet));
+    let room_peak = pct(&mut quiet.iter().map(|q| q.peak).collect::<Vec<f32>>(), 0.9);
     let talk: Vec<Take> = talk.iter().filter(|t| t.level >= noise + OVER_ROOM).copied().collect();
     if talk.len() < 60 {
         return Err(TOO_LITTLE.into());
@@ -462,6 +476,25 @@ pub(crate) mod tests {
         assert!(o.notes.iter().any(|n| n.contains("close to the room noise")));
 
         assert!(analyse(&Params::default(), &quiet(-70.0), &vec![take(-34.0, -20.0, -40.0); 20]).is_err());
+    }
+
+    /// A cough of a second in the 2.5 s of room changes nothing, wherever it is. Keys all the time do.
+    #[test]
+    fn one_short_sound_is_not_the_room() {
+        let talk = vec![take(-26.0, -20.0, -40.0); 200];
+        let with = |loud: &dyn Fn(usize) -> bool| {
+            let mut room = [quiet(-70.0), quiet(-70.0)].concat();
+            for (_, q) in room.iter_mut().enumerate().filter(|(i, _)| loud(*i)) {
+                *q = Quiet { level: -45.0, peak: -30.0, bands: [-40.0; NB] };
+            }
+            analyse(&Params::default(), &room, &talk).unwrap().params
+        };
+        let none = with(&|_| false);
+        for from in [0, 40, 90] {
+            assert!(with(&|i| (from..from + 30).contains(&i)) == none, "from look {from} on");
+        }
+        let keys = with(&|i| i % 6 == 0);
+        assert!(keys.gate_threshold_db > none.gate_threshold_db && keys.denoise_strength > none.denoise_strength);
     }
 
     #[test]

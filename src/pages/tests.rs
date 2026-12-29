@@ -123,12 +123,16 @@ fn smart_setup_leads_through_and_cancels() {
 /// Smart setup gets `secs` of sound, 30 times a second as the window does it, with a voice in it or
 /// not. No time goes by on the clock.
 fn hears(s: &mut Shot, secs: f32, voice: bool) {
+    hears_at(s, secs, voice.then_some(-26.0));
+}
+
+fn hears_at(s: &mut Shot, secs: f32, voice: Option<f32>) {
     for _ in 0..(secs * 30.0).round() as usize {
         let Some(c) = &mut s.app.calib else { return };
-        (c.sound, c.fake.1) = (vec![0.01; SEC / 30], Some(voice));
+        (c.sound, c.fake.1) = (vec![0.01; SEC / 30], Some(voice.is_some()));
         let m = &mut s.app.meters;
         m.frames += 3;
-        (m.vad, m.gate_level_db) = if voice { (1.0, -26.0) } else { (0.0, -70.0) };
+        (m.vad, m.gate_level_db) = voice.map_or((0.0, -70.0), |level| (1.0, level));
         s.app.smart_step();
     }
 }
@@ -427,6 +431,44 @@ fn smart_setup_ends_when_you_have_read_it() {
             hears(&mut s, 2.0, true);
             assert!(s.app.calib.is_none(), "still not enough");
         }
+    }
+    // Still talking half a second on, maybe the last word itself: it waits for the end of that.
+    let mut s = shot(Page::Overview, [720, 520]);
+    read_for(&mut s, 200, ALL);
+    let c = s.app.calib.as_mut().unwrap();
+    c.read = c.read.map(|at| at - Duration::from_millis(500));
+    hears(&mut s, 0.1, true);
+    assert!(s.app.calib.is_some(), "you're still talking");
+    finish(&mut s);
+    assert!(s.app.calib.is_none());
+    // Or it makes do with less: five seconds after the last word, but never with too little.
+    for (looks, ends) in [(60, true), (59, false)] {
+        let mut s = shot(Page::Overview, [720, 520]);
+        read_for(&mut s, looks, ALL);
+        passes(&mut s, 4);
+        assert!(s.app.calib.is_some());
+        passes(&mut s, 1);
+        assert_eq!(s.app.calib.is_none(), ends, "{looks} looks");
+    }
+}
+
+/// "Go on anyway" after your own talking: once you've read, the room is what was heard between the
+/// words, not you. A TV you're clearly louder than stays part of it.
+#[test]
+fn your_own_voice_is_not_the_room() {
+    for (voice, room) in [(-26.0, -70.0), (-10.0, -26.0)] {
+        let mut s = shot(Page::Overview, [720, 520]);
+        s.app.start_smart();
+        hears(&mut s, 8.1, true);
+        s.app.calib.as_mut().unwrap().start_reading(true);
+        for word in 1..=ALL {
+            s.app.calib.as_mut().unwrap().fake.0 = Some(word);
+            hears_at(&mut s, 0.3, Some(voice));
+        }
+        hears(&mut s, 2.0, false);
+        assert!(calib(&s).talk.len() >= 200 && smart::room(&calib(&s).quiet) == room, "a voice at {voice} dB");
+        finish(&mut s);
+        assert!(s.app.calib.is_none(), "a voice at {voice} dB never ends");
     }
 }
 
