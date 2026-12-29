@@ -111,6 +111,22 @@ fn smart_setup_leads_through_and_cancels() {
     assert!(s.app.calib.is_none() && s.app.shared.lock().unwrap().record.as_ref().is_some_and(Vec::is_empty));
 }
 
+/// A click beside its window isn't Cancel: not the second one of a double-click on Start, and not
+/// one on the title bar. Escape is.
+#[test]
+fn smart_setup_outlives_a_click_beside_it() {
+    let mut s = shot(Page::Tools, [1320, 820]);
+    let at = s.find("Start").unwrap().center();
+    s.act(&format!("click {},{}; wait 0.1; click {},{}; wait 0.4", at.x, at.y, at.x, at.y));
+    assert!(s.app.calib.is_some(), "the second click of Start ended it");
+    for (x, y) in [(600, 16), (60, 400), (1300, 700)] {
+        s.act(&format!("click {x},{y}; wait 0.4"));
+        assert!(s.app.calib.is_some() && s.find("Cancel").is_some(), "a click at {x},{y} ended it");
+    }
+    s.act("key Escape; wait 0.4");
+    assert!(s.app.calib.is_none());
+}
+
 /// Smart setup as it stands once you've read for `reading` seconds and it saw `looks` of your voice.
 fn read_for(s: &mut Shot, reading: f32, looks: usize, word: usize) {
     s.app.start_smart();
@@ -586,13 +602,8 @@ fn the_faster_way_takes_a_click() {
                 let mut s = hearing(state, size);
                 let before = s.app.saved.hear.fast.clone();
                 if flyout {
-                    let opens = if size[0] == 720 { icon::MORE } else { icon::CHEVRON_DOWN };
-                    let at = s.texts().find(|t| t.0.ends_with(opens) && t.1.top() > size[1] as f32 - 64.0).expect("no arrow").1.center();
-                    s.act(&format!("click {},{}; wait 0.3", at.x, at.y));
-                    // In sight at once in a usual window; a low one scrolls.
-                    if size[0] == 720 {
-                        s.act(&format!("scroll {},300 -20; wait 0.4", at.x));
-                    }
+                    // In sight at once, also in a low window.
+                    open_hear(&mut s, size);
                     assert!(s.app.saved.hear.fast == before, "taken without a click");
                     click(&mut s, button);
                 } else {
@@ -601,6 +612,37 @@ fn the_faster_way_takes_a_click() {
                 let fast = s.app.fast_here().unwrap_or_else(|| panic!("{state}, {size:?}, flyout {flyout}: nothing came of it"));
                 assert!(if state == "trying" { matches!(fast.went, Went::Badly(_)) } else { fast.went == Went::Trying }, "{state}: {:?}", fast.went);
                 assert_eq!(fast.way == Way::Steps, state == "offer_steps");
+            }
+        }
+    }
+}
+
+/// Opens the bar's flyout with Hear myself in it.
+fn open_hear(s: &mut Shot, size: [usize; 2]) {
+    let opens = if size[0] == 720 { icon::MORE } else { icon::CHEVRON_DOWN };
+    let at = s.texts().find(|t| t.0.ends_with(opens) && t.1.top() > size[1] as f32 - 64.0).expect("no arrow").1.center();
+    s.act(&format!("click {},{}; wait 0.3", at.x, at.y));
+}
+
+/// Hear myself's switch in the bar's flyout stays under the pointer: a second click at the same
+/// place turns it off again, whatever the first one brought into view.
+#[test]
+fn the_flyouts_switch_stays_under_the_pointer() {
+    // In a low window an offer doesn't fit above it, and the flyout scrolls.
+    for (size, states) in [([1320, 820], &["clean", "raw", "offer", "failed", "blip", "well", "apart"][..]), ([720, 520], &["clean", "raw"])] {
+        for state in states {
+            let mut s = hearing(state, size);
+            s.app.set_hear(false);
+            s.run(0.2, vec![]);
+            open_hear(&mut s, size);
+            // The flyout is painted last.
+            let last = |s: &Shot, text: &str| s.texts().filter(|t| t.0 == text).last().unwrap().1;
+            let (at, raw) = (last(&s, "Hear myself"), s.app.saved.hear.raw);
+            let x = last(&s, "Change").center().x;
+            for on in [true, false] {
+                s.act(&format!("click {x},{}; wait 0.6", at.center().y));
+                assert_eq!((s.app.hears(), s.app.saved.hear.raw), (on, raw), "{state} at {size:?}");
+                assert_eq!(last(&s, "Hear myself"), at, "{state} at {size:?}, on: {on}");
             }
         }
     }

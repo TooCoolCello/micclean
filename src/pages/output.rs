@@ -108,7 +108,7 @@ impl App {
             ui::expander(ui, icon::SETTINGS, "Set it up by hand", "How Raw goes, for when Tacet can't tell by the names of your devices", |_| {}, |ui| self.by_hand(ui));
         }
         let on = self.saved.devices.monitor.as_deref().unwrap_or("your default output");
-        let desc = format!("1 kHz at −18 dB, on {on}. The others don't hear it.");
+        let desc = format!("1 kHz at −18 dB, on {on}. {ONLY_YOU}");
         let playing = self.playback.is_some();
         let mut press = false;
         ui::setting(ui, icon::MUSIC, "Test tone", &desc, |ui| {

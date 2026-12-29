@@ -1883,7 +1883,8 @@ pub fn text_box(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Respo
 }
 
 /// A dialog over the smoked window: title, body, then one button per name side by side, the first
-/// in accent. The number of the button pressed; Escape or a click outside is the last one.
+/// in accent. The number of the button pressed; Escape or a click outside is the last one. With
+/// Cancel alone something is running: a click outside doesn't end it.
 pub fn dialog(ctx: &egui::Context, id: &str, title: &str, buttons: &[&str], body: impl FnOnce(&mut Ui)) -> Option<usize> {
     dialog_when(ctx, id, title, buttons, |ui| {
         body(ui);
@@ -1935,7 +1936,8 @@ pub fn dialog_sized(ctx: &egui::Context, id: &str, title: RichText, buttons: &[&
             }).inner
         }).inner
     });
-    let left = shown.should_close().then(|| buttons.len() - 1);
+    let missed = buttons.len() == 1 && shown.backdrop_response.clicked();
+    let left = (!missed && shown.should_close()).then(|| buttons.len() - 1);
     shown.inner.or(left)
 }
 

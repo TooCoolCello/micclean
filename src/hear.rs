@@ -436,9 +436,19 @@ impl App {
         lines
     }
 
-    /// All of it, for a flyout.
+    /// All of it, for a flyout. That grows upwards: what comes and goes is above the switch, or
+    /// turning it on would move it away from under the pointer.
     pub fn hear_panel(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 8.0;
+        if let Some(Faster { title, about, button }) = self.faster(true) {
+            ui::heading(ui, title);
+            ui::caption(ui, about);
+            self.faster_button(ui, button);
+            ui::menu_line(ui);
+        }
+        for line in self.hear_through().into_iter().chain(self.hear_lines()) {
+            ui::caption(ui, line);
+        }
         let mut on = self.hears();
         let head = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 36.0));
         ui::line_at(ui, head, Align2::LEFT_CENTER, "Hear myself", ui::semibold(14.0), ui::pal(ui).text);
@@ -466,15 +476,6 @@ impl App {
                 ui::flash(ui.ctx(), "Hear myself on");
             }
         });
-        for line in self.hear_through().into_iter().chain(self.hear_lines()) {
-            ui::caption(ui, line);
-        }
-        if let Some(Faster { title, about, button }) = self.faster(true) {
-            ui::menu_line(ui);
-            ui::heading(ui, title);
-            ui::caption(ui, about);
-            self.faster_button(ui, button);
-        }
     }
 }
 
