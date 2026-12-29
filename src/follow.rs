@@ -1,12 +1,13 @@
-//! Follows someone reading Smart setup's text aloud: which word they are at. It only listens for
-//! that; nothing is kept or sent anywhere.
+//! Hears whether someone is talking, and follows someone reading Smart setup's text aloud: which word
+//! they are at. It only listens for that; nothing is kept or sent anywhere.
 //!
 //! 50 times a second a small network says how likely each speech sound is right now (assets/follow.bin,
 //! made by tools/follow/make.py from synthetic voices). The text is a row of such sounds, and [Track]
-//! keeps the chance of each place in it: people read on, pause, say something else for a while, skip
-//! or repeat. Both work on the sound's shape alone, so the voice, its level and a steady noise don't
-//! matter much.
+//! keeps the chance of each place in it: people read on, pause for as long as they like, say something
+//! else for a while, skip or repeat. Only the text's own words move it on. Both work on the sound's
+//! shape alone, so the voice, its level and a steady noise don't matter much.
 
+use crate::rnn::Rnn;
 use realfft::num_complex::Complex32;
 use realfft::{RealFftPlanner, RealToComplex};
 use std::sync::Arc;
@@ -14,9 +15,11 @@ use std::sync::Arc;
 /// What the network tells apart, silence first. A diphthong is two of them.
 const SOUNDS: &str = " iɪɛæaɑɔʌɜʊupbtdkgfvθðszʃʒhmnŋlɹwj";
 const KINDS: usize = 34;
+/// The word "a", said as in "about" or, by many who read word by word, like the letter.
+const A: usize = KINDS + 1;
 /// [crate::PASSAGE] in these sounds, word by word.
 const SPOKEN: &str = "sʌm dɛɪz stɑɹt slɔʊli aɪ sɪp maɪ kɔfi tʃɛk ðʌ skɛdʒul ænd si wʌts wɛɪdɪŋ fɔɹ ʌs \
-    sɪks mɛsɪdʒɪz ʌ mɪst kɔl ænd ʌ sɔŋ stʌk ɪn maɪ hɛd sɪns sʌndɛɪ \
+    sɪks mɛsɪdʒɪz A mɪst kɔl ænd A sɔŋ stʌk ɪn maɪ hɛd sɪns sʌndɛɪ \
     sɔʊ lɛts gɛt stɑɹdɪd sɛɪ hʌlɔʊ ʃɛɹ ðʌ plæn ænd kip ɪt sɪmpʌl";
 
 /// 10 and 32 ms.
@@ -56,16 +59,36 @@ impl Follow {
 
 /// Hears whether someone is talking, whoever it is, for Smart setup's room part.
 pub struct Talk {
+    ear: Ear,
+    rnn: Rnn,
+    /// Not yet used.
+    audio: Vec<f32>,
+    /// How much it sounded like talking lately.
+    talk: f32,
     now: bool,
 }
 
 impl Talk {
     pub fn new() -> Self {
-        Self { now: false }
+        Self { ear: Ear::new(), rnn: Rnn::new(), audio: Vec::new(), talk: 0.0, now: false }
     }
 
     /// The mic as it comes in: mono, 48 kHz, any length, any level.
-    pub fn feed(&mut self, _audio: &[f32]) {}
+    pub fn feed(&mut self, audio: &[f32]) {
+        self.audio.extend(audio);
+        let (hops, rest) = self.audio.as_chunks();
+        for hop in hops {
+            // Each takes some noises for a voice, but seldom the same ones.
+            let voice = self.rnn.voice(hop);
+            self.ear.feed(hop, |sounds| {
+                self.talk += (sounds[KINDS].exp() * voice - self.talk) * 0.17;
+                // A clear voice gets to 1.28. It counts from half of that on, and until it has gone
+                // almost, or it would come and go with every word.
+                self.now = self.talk > if self.now { 0.13 } else { 0.64 };
+            });
+        }
+        self.audio = rest.to_vec();
+    }
 
     /// Someone is talking, as of the last sound.
     pub fn now(&self) -> bool {
@@ -87,6 +110,8 @@ struct Ear {
     /// Not yet used.
     audio: Vec<f32>,
     hops: usize,
+    /// Steps since it last heard talking.
+    quiet: usize,
     mean: [f32; BANDS],
     input: [f32; 2 * BANDS],
 }
@@ -126,6 +151,7 @@ impl Ear {
             usual,
             audio: Vec::new(),
             hops: 0,
+            quiet: 0,
             mean: [0.0; BANDS],
             input: [0.0; 2 * BANDS],
         }
@@ -144,7 +170,9 @@ impl Ear {
             self.fft.process(&mut now, &mut spectrum).unwrap();
             let half = self.hops % 2 * BANDS;
             self.hops += 1;
-            let settle = 1.0 / self.hops.min(SETTLE) as f32;
+            // After 2 s without a voice it stays where it is. Else it sinks to the room's own level, and
+            // the first word after a long pause sounds like nothing the network knows.
+            let settle = if self.quiet < 100 { 1.0 / self.hops.min(SETTLE) as f32 } else { 0.0 };
             for (b, (first, weights)) in self.bands.iter().enumerate() {
                 let power: f32 = spectrum[*first..].iter().zip(weights).map(|(c, w)| c.norm_sqr() * w).sum();
                 let level = (power / (WINDOW / 2).pow(2) as f32 + 1e-12).ln();
@@ -162,6 +190,7 @@ impl Ear {
                 }
                 // nearly certain silence is still not quite certain
                 heard[KINDS] = ((1.0 - (y[0] - all).exp()).max(0.001) / (1.0 - self.usual[0].exp())).ln();
+                self.quiet = if heard[KINDS] > 0.0 { 0 } else { self.quiet + 1 };
                 step(&heard);
             }
         }
@@ -213,44 +242,45 @@ impl Gru {
 }
 
 /// How much one step's hearing counts: neighbouring steps hear much the same.
-const TRUST: f32 = 0.23;
+const TRUST: f32 = 0.219;
 /// The share of steps that go another way than the usual sound: an accent, a slip of the tongue.
-const SLIP: f32 = 0.078;
-/// Chances per step of 20 ms, tuned on open recordings of 40 people and on other synthetic voices.
-const STAY: f32 = 0.54; // in a sound
-const SKIP: f32 = 0.0049; // of a sound, when it goes on
-const PAUSE: f32 = 0.29; // after a word
-const RESUME: f32 = 0.031; // after a pause
-const STRAY: f32 = 0.0037; // saying something else after a word or a pause
-const BACK: f32 = 0.02; // to the text from that
-const DRIFT: f32 = 0.01; // one word on while saying something else, not tuned: 2 s a word
-const HUSH: f32 = 0.04; // a pause after that
-const AGAIN: f32 = 0.0034; // starting the word again
-const MISS: f32 = 0.0026; // leaving out a word
-const JUMP: f32 = 0.00025; // to any word at all
-const OVER: f32 = 0.004; // the pause was the one after the last word, not before it, not tuned
+const SLIP: f32 = 0.00024;
+/// Chances per step of 20 ms, tuned on open recordings of about 200 people, many with an accent, on
+/// others saying single words and on other synthetic voices, slow to fast: read straight through and
+/// word by word, with pauses, slips, noise, coughs, other talk and TV.
+const STAY: f32 = 0.585; // in half a sound
+const SKIP: f32 = 0.2; // of half a sound, when it goes on
+const PAUSE: f32 = 0.35; // after a word
+const RESUME: f32 = 0.019; // after a pause
+const STRAY: f32 = 0.024; // saying something else after a pause
+const HUSH: f32 = 0.0002; // a pause after that, the only way back to the text
+const AGAIN: f32 = 0.0044; // starting the word again
+const MISS: f32 = 0.0028; // leaving out a word
+
+/// Which sound this is in [SPOKEN].
+fn kind(sound: char) -> usize {
+    if sound == 'A' { A } else { SOUNDS.chars().position(|s| s == sound).unwrap() }
+}
 
 /// Where in the text the reader is: how likely each place is, step by step.
 struct Track {
     words: usize,
-    /// The word each place comes before or is in, and what is heard there: one of the sounds, or
-    /// [KINDS] for any talking.
+    /// The word each place comes before or is in, and what is heard there: one of the sounds, [KINDS]
+    /// for any talking or [A].
     places: Vec<(usize, usize)>,
     /// From place to place, with its chance.
     ways: Vec<(usize, usize, f32)>,
-    /// The places of each word's first sound.
-    starts: Vec<usize>,
     at: Vec<f32>,
     word: usize,
 }
 
 impl Track {
     fn new(spoken: &str) -> Self {
-        let words: Vec<Vec<usize>> = spoken
-            .split_whitespace()
-            .map(|w| w.chars().map(|c| SOUNDS.chars().position(|s| s == c).unwrap()).collect())
-            .collect();
-        // a pause and other talk before each word, its sounds, and the two again after the last word
+        // each sound in two halves, so that other talk doesn't rush through a word on a step or two
+        // that happen to fit
+        let words: Vec<Vec<usize>> =
+            spoken.split_whitespace().map(|w| w.chars().flat_map(|c| [kind(c); 2]).collect()).collect();
+        // a pause and other talk before each word, its sounds, and a pause after the last word
         let mut places = Vec::new();
         let mut starts = Vec::new();
         for (w, sounds) in words.iter().enumerate() {
@@ -259,21 +289,20 @@ impl Track {
             places.extend(sounds.iter().map(|s| (w, *s)));
         }
         let end = places.len();
-        places.extend([(words.len(), 0), (words.len(), KINDS)]);
+        places.push((words.len(), 0));
 
         let mut ways = Vec::new();
         for (w, sounds) in words.iter().enumerate() {
             let start = starts[w];
             let (pause, other) = (start - 2, start - 1);
-            // into this word, or right past its first sound
+            // into this word, or right past its first half sound
             let mut enter = |from: usize, chance: f32| {
                 ways.push((from, start, chance * (1.0 - SKIP)));
-                ways.push((from, if sounds.len() > 1 { start + 1 } else { start }, chance * SKIP));
+                ways.push((from, start + 1, chance * SKIP));
             };
             enter(pause, RESUME);
-            enter(other, BACK);
             if w > 0 {
-                enter(start - 3, (1.0 - STAY) * (1.0 - PAUSE - STRAY - AGAIN - MISS));
+                enter(start - 3, (1.0 - STAY) * (1.0 - PAUSE - AGAIN - MISS));
             }
             if w > 1 {
                 enter(starts[w - 1] - 3, (1.0 - STAY) * MISS);
@@ -281,33 +310,28 @@ impl Track {
             }
             ways.push((pause, pause, 1.0 - RESUME - STRAY));
             ways.push((pause, other, STRAY));
-            ways.push((other, other, 1.0 - BACK - DRIFT - HUSH));
+            ways.push((other, other, 1.0 - HUSH));
             ways.push((other, pause, HUSH));
             let next = start + sounds.len();
-            if w + 1 < words.len() {
-                ways.push((other, next + 1, DRIFT));
-            }
             for s in start..next {
                 ways.push((s, s, STAY));
                 if s + 1 < next {
-                    // skipping the last sound ends the word
+                    // skipping the last half sound ends the word
                     ways.push((s, s + 1, (1.0 - STAY) * (1.0 - AGAIN) * (1.0 - SKIP)));
                     ways.push((s, s + 2, (1.0 - STAY) * (1.0 - AGAIN) * SKIP));
                     ways.push((s, pause, (1.0 - STAY) * AGAIN));
                 }
             }
             ways.push((next - 1, next, (1.0 - STAY) * PAUSE));
-            ways.push((next - 1, next + 1, (1.0 - STAY) * STRAY));
             ways.push((next - 1, start, (1.0 - STAY) * AGAIN));
             ways.push((next, start, RESUME * AGAIN));
         }
         // no likelier to last than any other pause, or a long silence would lead here
-        ways.extend([(end, end, 1.0 - RESUME - STRAY), (end + 1, end, 0.5), (end + 1, end + 1, 0.5)]);
-        ways.push((starts[words.len() - 1] - 2, end, OVER));
+        ways.push((end, end, 1.0 - RESUME - STRAY));
 
         let mut at = vec![0.0; places.len()];
         at[0] = 1.0;
-        Self { words: words.len(), places, ways, starts, at, word: 0 }
+        Self { words: words.len(), places, ways, at, word: 0 }
     }
 
     fn step(&mut self, sounds: &[f32; KINDS + 1]) {
@@ -315,16 +339,14 @@ impl Track {
         for (from, to, chance) in &self.ways {
             at[*to] += self.at[*from] * chance;
         }
-        for start in &self.starts {
-            at[*start] += JUMP / self.words as f32;
-        }
         let mut fits = sounds.map(f32::exp);
         for i in 1..KINDS {
             fits[i] = (1.0 - SLIP) * fits[i] + SLIP * fits[KINDS];
         }
         let fits = fits.map(|f| f.powf(TRUST));
+        let a = "ʌɛɪ".chars().map(|c| fits[kind(c)]).fold(0.0, f32::max);
         for (at, (_, heard)) in at.iter_mut().zip(&self.places) {
-            *at *= fits[*heard];
+            *at *= if *heard == A { a } else { fits[*heard] };
         }
         let all: f32 = at.iter().sum();
         at.iter_mut().for_each(|p| *p /= all);
@@ -406,16 +428,91 @@ mod tests {
         for audio in [noisy(&audio), audio] {
             let mut f = Follow::new();
             assert_eq!(hear(&mut f, &audio[..30 * 48000]), 0);
-            let word = hear(&mut f, &audio[30 * 48000..]);
-            assert!((16..=18).contains(&word), "{word}");
+            assert_eq!(hear(&mut f, &audio[30 * 48000..]), 17);
         }
     }
 
     #[test]
-    fn something_else_does_not_reach_the_end() {
+    fn waits_for_the_next_word() {
+        // read on for a word or a few, then nothing for 5 s
+        let parts = [(3.19, 17), (4.01, 19), (4.38, 21), (6.5, 31), (6.98, 33), (7.65, 35), (9.03, 40), (10.05, 44)];
+        let reading = reading();
         let mut f = Follow::new();
-        let backwards: Vec<f32> = reading().into_iter().rev().collect();
-        let word = hear(&mut f, &noisy(&backwards.repeat(3)));
-        assert!(word < 30, "{word}");
+        let mut from = 0;
+        for (seconds, words) in parts {
+            let to = (seconds * 48000.0) as usize;
+            let audio = noisy(&[&reading[from..to], &silence(5)].concat());
+            from = to;
+            let soon = audio.len() - 9 * 24000; // half a second into the pause
+            assert_eq!(hear(&mut f, &audio[..soon]), words);
+            assert_eq!(hear(&mut f, &audio[soon..]), words);
+        }
+        assert!(f.done());
+    }
+
+    #[test]
+    fn other_talk_does_not_move_it() {
+        let reading = reading();
+        let backwards: Vec<f32> = reading.iter().rev().copied().collect();
+        let (first, rest) = reading.split_at((3.19 * 48000.0) as usize);
+        let mut f = Follow::new();
+        let word = hear(&mut f, &noisy(&[first, &silence(1), &backwards, &backwards, &silence(1)].concat()));
+        assert!((17..=18).contains(&word), "{word}");
+        hear(&mut f, &noisy(&[rest, &silence(1)].concat()));
+        assert!(f.done(), "{}", f.word());
+
+        let word = hear(&mut Follow::new(), &noisy(&backwards.repeat(3)));
+        assert!(word < 3, "{word}");
+    }
+
+    #[test]
+    fn gets_over_words_read_twice_or_left_out() {
+        let reading = reading();
+        let part = |from: f32, to: f32| &reading[(from * 48000.0) as usize..(to * 48000.0) as usize];
+        let mut f = Follow::new();
+        // "six messages, six messages, call and": the marker may wait one word further on
+        let word = hear(&mut f, &noisy(&[part(0.0, 4.01), part(3.19, 4.01), &silence(1)].concat()));
+        assert!((19..=20).contains(&word), "{word}");
+        hear(&mut f, &noisy(&[part(4.38, 10.05), &silence(1)].concat()));
+        assert!(f.done(), "{}", f.word());
+    }
+
+    /// Whether [Talk] says someone is talking, every 10 ms.
+    fn talking(audio: &[f32]) -> Vec<bool> {
+        let mut t = Talk::new();
+        let now = |hop| {
+            t.feed(hop);
+            t.now()
+        };
+        audio.chunks(480).map(now).collect()
+    }
+
+    #[test]
+    fn hears_a_voice_start_and_end() {
+        let sentence = &reading()[..(3.19 * 48000.0) as usize];
+        for lead in [0, 3] {
+            let audio = noisy(&[&silence(lead), sentence, &silence(2)].concat());
+            // -60, -50 and -10 dBFS at its loudest
+            for gain in [0.3, 1.0, 100.0] {
+                let talking = talking(&audio.iter().map(|s| s * gain).collect::<Vec<_>>());
+                let on = talking.iter().position(|t| *t).unwrap();
+                let off = talking.iter().rposition(|t| *t).unwrap();
+                assert!((lead * 100..lead * 100 + 50).contains(&on), "{on}");
+                assert!((lead * 100 + 300..lead * 100 + 319 + 40).contains(&off), "{off}");
+                assert!(talking[on..off].iter().all(|t| *t));
+            }
+        }
+    }
+
+    #[test]
+    fn takes_no_noise_for_a_voice() {
+        let hum = |i: usize| (1..9).map(|n| (i as f32 * n as f32 * 50.0 / 48000.0 * std::f32::consts::TAU).sin() / n as f32).sum::<f32>();
+        let hum: Vec<f32> = (0..3 * 48000).map(|i| hum(i) * 0.01).collect();
+        let hiss = |gain: f32| -> Vec<f32> { noisy(&silence(3)).iter().map(|s| s * gain).collect() };
+        // a key every 0.15 s
+        let click = |i: usize| (-((i % 7200) as f32) / 200.0).exp() * 300.0;
+        let keys: Vec<f32> = hiss(1.0).iter().enumerate().map(|(i, s)| s * (1.0 + click(i))).collect();
+        let audio = [hiss(1.0), hiss(30.0), silence(3), hiss(1000.0), hum, silence(3), keys, hiss(1.0)].concat();
+        assert_eq!(talking(&audio).iter().position(|t| *t), None);
     }
 }
