@@ -82,7 +82,8 @@ fn open_at(dir: Direction, name: &str, least: Option<u32>) -> Result<Dev, wasapi
     } else {
         let (period, _) = client.get_device_period()?;
         client.initialize_client(&fmt, &dir, &StreamMode::EventsShared { autoconvert: false, buffer_duration_hns: period })?;
-        (period * rate as i64 / 10_000_000) as usize
+        // Rounded: 448 frames at 44.1 kHz are 101587.3 of these, and one frame short counts each step as two.
+        ((period * rate as i64 + 5_000_000) / 10_000_000) as usize
     };
     let event = client.set_get_eventhandle()?;
     let (ch, width) = (fmt.get_nchannels() as usize, fmt.get_bitspersample() as usize / 8);
