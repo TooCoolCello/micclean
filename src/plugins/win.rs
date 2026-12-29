@@ -1913,6 +1913,8 @@ enum Msg {
     Ready { file: f32, start: f32 },
     Failed(String),
     State(String),
+    /// Its plugin is made new after a Rest, and the old one is gone.
+    Asleep,
     /// Its window is there (or not), why not, and how long making it took (seconds).
     Editor { open: bool, error: Option<String>, took: f32 },
 }
@@ -2158,10 +2160,14 @@ pub struct Instance {
     /// The plugins it was asked for the settings of, not answered yet: more than one when it
     /// has been taken over since.
     asked: std::collections::VecDeque<u32>,
-    /// It slept before this plugin.
-    woken: bool,
+    /// How often it has been told to rest.
+    rests: u32,
     /// When it was last told to load, rest or quit.
     since: Instant,
+    /// How long its plugin took to load the first time.
+    took: Duration,
+    /// While it sleeps: when it was last looked at, and the processor time it had used by then.
+    asleep: Option<(Instant, f64)>,
 }
 
 impl Instance {
@@ -2221,8 +2227,10 @@ impl Instance {
             last_dock: None,
             ahead: false,
             asked: Default::default(),
-            woken: false,
+            rests: 0,
             since: Instant::now(),
+            took: Duration::ZERO,
+            asleep: None,
         })
     }
 
@@ -2246,7 +2254,26 @@ impl Instance {
     fn rest(&mut self) {
         self.send(&Cmd::Rest);
         (self.ready, self.popped_out, self.dock_visible, self.ahead, self.last_dock) = (false, false, false, false, None);
-        (self.woken, self.since) = (true, Instant::now());
+        (self.since, self.asleep) = (Instant::now(), None);
+        self.rests += 1;
+    }
+
+    /// Whether making its plugin new, or waking it, takes this much longer than its first load.
+    fn late(&self, secs: u64) -> bool {
+        self.since.elapsed() > self.took + Duration::from_secs(secs)
+    }
+
+    /// Whether it sleeps as it should: its plugin made new in time, and hardly any work since.
+    /// Some never keep still (dearVR PRO 2 takes a whole core).
+    fn sleeps(&mut self) -> bool {
+        let Some((at, used)) = self.asleep else { return !self.late(5) };
+        let secs = at.elapsed().as_secs_f64();
+        if secs < 3.0 {
+            return true;
+        }
+        let now = cpu_secs(&self.child);
+        self.asleep = Some((Instant::now(), now));
+        now - used < 0.05 * secs
     }
 
     /// Whether it runs this plugin (or did, before its rest).
@@ -2303,9 +2330,13 @@ impl Instance {
         match m {
             Msg::Ready { file, start } => {
                 (self.ready, self.editor, self.editor_error) = (true, false, None);
+                if self.rests == 0 {
+                    self.took = self.since.elapsed();
+                }
                 return Status::Ready { file, start };
             }
             Msg::Failed(why) => return Status::Failed(why),
+            Msg::Asleep => self.asleep = Some((Instant::now(), cpu_secs(&self.child))),
             Msg::State(h) => {
                 let key = self.asked.pop_front();
                 // A key goes to another plugin once nothing uses it.
@@ -2421,6 +2452,8 @@ type Starting = std::thread::JoinHandle<Result<Instance, String>>;
 /// How many plugins out of the rack stay loaded, and how long.
 const KEPT: usize = 3;
 const KEPT_FOR: Duration = Duration::from_secs(300);
+/// How often one process may rest: some plugins leave memory behind each time they're made.
+const RESTS: u32 = 10;
 
 impl Host {
     /// Starts what the rack gained, puts away what it lost (its settings saved first). Returns
@@ -2435,7 +2468,7 @@ impl Host {
             }
             if let (key, Ok(mut inst)) = self.loaded.remove(i) {
                 inst.ask_state(key);
-                if inst.ready && inst.health.late.load(Relaxed) == 0 {
+                if inst.ready && inst.health.late.load(Relaxed) == 0 && inst.rests < RESTS {
                     inst.rest();
                     self.kept.push(inst);
                 } else {
@@ -2447,11 +2480,13 @@ impl Host {
         for &key in wanted {
             // One whose settings are still on their way from its last process waits for them.
             let there = self.loaded.iter().any(|(k, _)| *k == key) || self.starting.iter().any(|(k, _)| *k == key);
-            if there || self.kept.iter().chain(&self.closing).any(|i| i.asked.contains(&key)) {
+            let mut all = self.loaded.iter().filter_map(|(_, r)| r.as_ref().ok()).chain(&self.kept).chain(&self.closing);
+            if there || all.any(|i| i.asked.contains(&key)) {
                 continue;
             }
             let Some(e) = entries.iter().find(|e| e.key == key && !e.crashed) else { continue };
-            let kept = self.kept.iter().rposition(|i| i.is(&e.info)).map(|i| self.kept.remove(i));
+            // One that isn't done going to sleep by now may hang: a new process is surer.
+            let kept = self.kept.iter().rposition(|i| i.is(&e.info) && (i.asleep.is_some() || !i.late(1))).map(|i| self.kept.remove(i));
             let spare = || self.spare.take_if(|s| s.is_finished())?.join().ok()?.ok();
             if let Some(mut inst) = kept.or_else(spare).and_then(|mut i| i.runs().then_some(i)) {
                 inst.load(&e.info, &e.state);
@@ -2567,7 +2602,7 @@ impl Host {
             let Ok(inst) = &mut self.loaded[i].1 else { continue };
             let (status, name, secs) = (inst.poll(entries), inst.info.name.clone(), inst.since.elapsed().as_secs_f32());
             // One that slept and doesn't wake up isn't a crash: it loads in a new process.
-            if inst.woken && !inst.ready && (secs > 5.0 || !matches!(status, Status::Running)) {
+            if inst.rests > 0 && !inst.ready && (inst.late(5) || !matches!(status, Status::Running)) {
                 crate::logfile::line(&format!("Plugin {name} didn't wake up, so it loads again"));
                 if let (_, Ok(inst)) = self.loaded.remove(i) {
                     self.close(inst);
@@ -2577,7 +2612,7 @@ impl Host {
             match status {
                 Status::Running => {}
                 Status::Ready { file, start } => {
-                    let how = if inst.woken { "Woke" } else { "Loaded" };
+                    let how = if inst.rests > 0 { "Woke" } else { "Loaded" };
                     crate::logfile::line(&format!("{how} plugin {name} in {secs:.2} s (file {file:.2}, start {start:.2})"));
                     self.resend = true;
                 }
@@ -2602,7 +2637,7 @@ impl Host {
             let inst = &mut self.kept[i];
             let (ok, age) = (matches!(inst.poll(entries), Status::Running), inst.since.elapsed());
             let stuck = !inst.asked.is_empty() && age > Duration::from_secs(2);
-            if !ok || stuck || age > KEPT_FOR || i + KEPT < self.kept.len() {
+            if !ok || stuck || !inst.sleeps() || age > KEPT_FOR || i + KEPT < self.kept.len() {
                 let inst = self.kept.remove(i);
                 self.close(inst);
             }
@@ -2716,30 +2751,19 @@ pub fn host_main(args: &[String]) {
     loop {
         // After a rest the plugin is made anew, so nothing of its last use is left in it, and
         // waits here for its settings. The old one goes as soon as nobody waits for the new one.
-        let made = Loaded::load(&info, || {
-            let mut look = (Instant::now(), cpu_secs());
-            loop {
-                if let Some(s) = state.take() {
-                    return from_hex(&s);
+        let made = Loaded::load(&info, || loop {
+            if let Some(s) = state.take() {
+                return from_hex(&s);
+            }
+            match rx.try_recv() {
+                Ok(Cmd::Load { state: s, .. }) => (state, asked, file) = (Some(s), Instant::now(), 0.0),
+                Ok(Cmd::Quit) => {
+                    quit = true;
+                    return Vec::new();
                 }
-                match rx.try_recv() {
-                    Ok(Cmd::Load { state: s, .. }) => (state, asked, file) = (Some(s), Instant::now(), 0.0),
-                    Ok(Cmd::Quit) => {
-                        quit = true;
-                        return Vec::new();
-                    }
-                    Ok(_) => {}
-                    Err(_) if old.take().is_some() => look = (Instant::now(), cpu_secs()),
-                    // Some plugins never keep still (dearVR PRO 2 takes a whole core): not kept.
-                    Err(_) if look.0.elapsed() > Duration::from_secs(3) => {
-                        if cpu_secs() - look.1 > 0.15 {
-                            quit = true;
-                            return Vec::new();
-                        }
-                        look = (Instant::now(), cpu_secs());
-                    }
-                    Err(_) => messages(1000),
-                }
+                Ok(_) => {}
+                Err(_) if old.take().is_some() => say(&Msg::Asleep),
+                Err(_) => messages(1000),
             }
         });
         let mut plugin = match made {
@@ -2810,15 +2834,16 @@ fn run(plugin: &mut Loaded, rx: &std::sync::mpsc::Receiver<Cmd>, say: impl Fn(&M
     }
 }
 
-/// How much of the processor this process has used (seconds).
-fn cpu_secs() -> f64 {
+/// How much processor time a plugin process has used (seconds).
+fn cpu_secs(child: &std::process::Child) -> f64 {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    // SAFETY: fills in four times of our own process: started, ended, in Windows, in its code.
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    // SAFETY: a live handle; fills in four times: started, ended, in Windows, in its code.
     let [_, _, a, b] = unsafe {
         let mut t: [FILETIME; 4] = std::mem::zeroed();
         let [start, end, kernel, user] = &mut t;
-        GetProcessTimes(GetCurrentProcess(), start, end, kernel, user);
+        GetProcessTimes(child.as_raw_handle() as HANDLE, start, end, kernel, user);
         t.map(|t| (t.dwHighDateTime as f64 * 4_294_967_296.0 + t.dwLowDateTime as f64) / 1e7)
     };
     a + b
@@ -2939,8 +2964,9 @@ mod tests {
 
     /// A plugin out of the rack sleeps, and coming back, also under another key, takes its
     /// process over. Its last settings still go to the entry they are from, which waits for
-    /// them. One that was late isn't kept, nor a fourth. cmd.exe stands in for the plugin
-    /// processes: it only waits, and the test says what a plugin would.
+    /// them. One that was late or slept often isn't kept, nor a fourth, nor one that hangs or
+    /// works in its sleep. cmd.exe stands in for the plugin processes: it only waits, and the
+    /// test says what a plugin would.
     #[test]
     fn a_plugin_that_comes_back_takes_its_process_over() {
         fn load(host: &mut Host, entries: &mut [Entry], key: u32) -> std::sync::mpsc::Sender<Msg> {
@@ -2955,7 +2981,7 @@ mod tests {
             tx
         }
         let entry = |(key, file): (u32, &str)| Entry { key, info: Info { path: file.into(), ..Info::default() }, state: String::new(), crashed: false };
-        let mut entries: Vec<Entry> = [(0, "a"), (1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")].map(entry).into();
+        let mut entries: Vec<Entry> = [(0, "a"), (1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (6, "f"), (7, "e")].map(entry).into();
         let mut host = Host { exe: Some("cmd.exe".into()), ..Host::default() };
         let id = |host: &Host| host.loaded[0].1.as_ref().unwrap().child.id();
 
@@ -2963,6 +2989,8 @@ mod tests {
         let first = id(&host);
         host.sync(&[1], &mut entries);
         assert!(id(&host) == first && host.get(1).is_none(), "the same process, not ready yet");
+        host.sync(&[1, 0], &mut entries);
+        assert!(host.starting.is_empty(), "that process still has 0's settings");
         says.send(Msg::State("aa".into())).unwrap();
         says.send(Msg::Ready { file: 0.0, start: 0.0 }).unwrap();
         host.idle(&mut entries);
@@ -2971,6 +2999,18 @@ mod tests {
         host.loaded[0].1.as_ref().unwrap().health.late.store(1, Relaxed);
         host.sync(&[], &mut entries);
         assert!(host.kept.is_empty() && host.closing.len() == 1, "late: not kept");
+        load(&mut host, &mut entries, 6);
+        host.loaded[0].1.as_mut().unwrap().rests = RESTS;
+        host.sync(&[], &mut entries);
+        assert!(host.kept.is_empty(), "slept often: not kept");
+
+        let mut inst = Instance::start(Path::new("cmd.exe")).unwrap();
+        let ago = |secs| Instant::now() - Duration::from_secs(secs);
+        // How long it took at first, since when it rests, and the processor time it had used 4 s ago.
+        for (took, since, used, sleeps) in [(0, 4, None, true), (0, 6, None, false), (6, 8, None, true), (0, 60, Some(0.0), true), (0, 60, Some(-1.0), false)] {
+            (inst.took, inst.since, inst.asleep) = (Duration::from_secs(took), ago(since), used.map(|u| (ago(4), u)));
+            assert_eq!(inst.sleeps(), sleeps, "{took} {since} {used:?}");
+        }
 
         for key in 2..6 {
             load(&mut host, &mut entries, key);
@@ -2980,6 +3020,9 @@ mod tests {
         assert!(host.kept.len() == KEPT && host.kept[0].info.path == Path::new("c"), "the oldest went");
         host.sync(&[5], &mut entries);
         assert!(host.loaded.is_empty() && host.starting.is_empty(), "its settings are still on their way");
+        host.kept[2].since = ago(2);
+        host.sync(&[7], &mut entries);
+        assert!(host.kept.len() == KEPT && host.starting.len() == 1, "not asleep in time: a new process");
         host.shutdown();
     }
 
