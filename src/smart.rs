@@ -118,18 +118,26 @@ fn power_avg<'a>(frames: impl Iterator<Item = &'a [f32; NB]> + Clone) -> [f32; N
     std::array::from_fn(|b| 10.0 * (frames.clone().map(|f| 10f32.powf(f[b] / 10.0)).sum::<f32>() / n).log10())
 }
 
+/// Your voice is at least this much over the room (dB). Without noise removal the voice detector
+/// says "voice" to everything: this drops the pauses.
+pub const OVER_ROOM: f32 = 10.0;
+
+/// The room's level, so far.
+pub fn room(quiet: &[Quiet]) -> f32 {
+    let mut levels: Vec<f32> = quiet.iter().map(|q| q.level).collect();
+    if levels.is_empty() { -120.0 } else { pct(&mut levels, 0.9) }
+}
+
 /// `quiet`: frames of the room. `talk`: frames the voice detector was sure about.
 pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, String> {
-    const TOO_LITTLE: &str = "Didn't hear enough talking. Try again and keep reading until the bar is full.";
+    const TOO_LITTLE: &str = "Didn't hear enough talking. Try again and read the whole text out loud.";
     if quiet.len() < 20 {
         return Err(TOO_LITTLE.into());
     }
     let mut notes = Vec::new();
-    let mut room: Vec<f32> = quiet.iter().map(|q| q.level).collect();
     let mut room_peak: Vec<f32> = quiet.iter().map(|q| q.peak).collect();
-    let (noise, room_peak) = (pct(&mut room, 0.9), pct(&mut room_peak, 0.9));
-    // Without noise removal the voice detector says "voice" to everything: drop the pauses.
-    let talk: Vec<Take> = talk.iter().filter(|t| t.level >= noise + 10.0).copied().collect();
+    let (noise, room_peak) = (room(quiet), pct(&mut room_peak, 0.9));
+    let talk: Vec<Take> = talk.iter().filter(|t| t.level >= noise + OVER_ROOM).copied().collect();
     if talk.len() < 60 {
         return Err(TOO_LITTLE.into());
     }
@@ -419,17 +427,17 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A frame of a voice that matches the speech target exactly, at `level` dB.
-    fn take(level: f32, comp: f32, deess: f32) -> Take {
+    pub(crate) fn take(level: f32, comp: f32, deess: f32) -> Take {
         let bands = std::array::from_fn(|b| speech_at(centre(b)) - 60.0);
         Take { level, loud: level, peak: level + 12.0, agc: 0.0, deess, comp, pitch: Some(120.0), bands }
     }
 
     /// A room `level` dB loud after noise removal, with no rumble in its spectrum.
-    fn quiet(level: f32) -> Vec<Quiet> {
+    pub(crate) fn quiet(level: f32) -> Vec<Quiet> {
         vec![Quiet { level, peak: level + 10.0, bands: [-120.0; NB] }; 60]
     }
 

@@ -72,6 +72,7 @@ impl App {
             });
         });
         self.smart_dialog(ui.ctx());
+        self.preset_dialog(ui.ctx());
         if leave {
             self.set_easy(ui.ctx(), false);
         }
@@ -132,11 +133,18 @@ impl App {
         self.hear(ui, ready && !self.occupied());
         ui.add_space(8.0);
         self.tune(ui, ready && !self.occupied() && !self.saved.params.bypass, matches!(severity, Severity::Good | Severity::Info));
+        // The way back to what "Save as my default" kept: this view has no list of presets.
+        let left = self.saved.presets.iter().position(|p| p.name == MY_DEFAULT && self.smart_report.is_empty() && !same_preset(p, &self.saved.params));
+        if let Some(i) = left
+            && pair(ui, "This isn't your default.", |ui| Btn::new("Back to my default").subtle().show(ui).clicked())
+        {
+            self.pick_preset(i);
+        }
         if self.saved.devices.monitor.is_some() {
             if pair(ui, "You also hear yourself.", |ui| Btn::new("Turn it off").subtle().show(ui).clicked()) {
                 self.fix(Fix::MonitorOff);
             }
-        } else {
+        } else if left.is_none() {
             ui.add_space(12.0);
         }
     }
@@ -370,24 +378,32 @@ impl App {
             return;
         }
         let done = self.smart_undo.is_some();
-        let (icon, text) = if done { (icon::CHECK, "Tuned to your voice. Undo puts every setting back.") } else { (icon::WARNING, "That didn't work. Read the lines out loud.") };
-        let (mut keep, mut undo, mut again) = (false, false, false);
+        let saved = self.saved.presets.iter().find(|p| p.whole && same_preset(p, &self.saved.params)).map(|p| format!("Saved as {}.", p.name));
+        let (icon, text) = match &saved {
+            _ if !done => (icon::WARNING, "That didn't work. Read the lines out loud."),
+            Some(saved) => (icon::CHECK, saved.as_str()),
+            None => (icon::CHECK, "Tuned to your voice."),
+        };
+        let (mut hide, mut undo, mut save, mut again) = (false, false, false, false);
         block(ui, icon, |ui, rect| {
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
             right.spacing_mut().item_spacing.x = 8.0;
             if done {
-                undo = Btn::new("Undo").show(&mut right).clicked();
-                keep = Btn::new("Keep").show(&mut right).clicked();
+                hide = Btn::new("Hide this").icon(icon::CLOSE).subtle().icon_only(true).show(&mut right).on_hover_text("Your settings stay as they are").clicked();
+                undo = Btn::new("Undo").show(&mut right).on_hover_text("Puts every setting back to how it was before").clicked();
+                save = saved.is_none() && Btn::new("Save...").show(&mut right).on_hover_text("Keep this as your default or as a new preset").clicked();
             } else {
                 again = Btn::new("Try again").enabled(can_start).show(&mut right).clicked();
             }
             let room = rect.with_max_x(right.min_rect().left() - 12.0);
-            frame::inside(ui, room, |ui| ui.add(egui::Label::new(text).wrap()));
+            let label = egui::Label::new(text);
+            frame::inside(ui, room, |ui| ui.add(if saved.is_some() { label.truncate() } else { label.wrap() }));
         });
+        self.ask_save |= save;
         if undo && let Some(old) = self.smart_undo.take() {
             self.saved.params = Params { bypass: self.saved.params.bypass, ..old };
         }
-        if keep || undo || again {
+        if hide || undo || again {
             (self.smart_report, self.smart_undo) = (Vec::new(), None);
         }
         if again {
@@ -584,7 +600,7 @@ mod tests {
     fn easy(size: [usize; 2], dark: bool, states: &str) -> Shot {
         let devices = Devices { input: "Microphone".into(), output: "CABLE Input".into(), input_channel: Some(1), monitor: Some("Headphones".into()), ..Default::default() };
         let params = Params { denoise_strength: 0.37, ..full_rack() };
-        let presets = vec![Preset { name: "Mine".into(), params: Params::default() }];
+        let presets = vec![Preset { name: "Mine".into(), params: Params::default(), whole: false }];
         let mut s = Shot::new(Saved { params, devices, presets, presets_seeded: true, last_preset: "Mine".into(), easy: true, ..Default::default() }, Vec::new(), size, dark);
         s.app.inputs.push("Webcam".into());
         states.split_whitespace().for_each(|name| s.state(name));
@@ -869,15 +885,40 @@ mod tests {
         }
     }
 
+    /// One question after a tuning, and it isn't asked twice: the row keeps the way to save and Undo.
     #[test]
     fn a_tuning_can_be_kept_or_undone() {
-        for (button, gain) in [("Keep", 7.0), ("Undo", Params::default().output_gain_db)] {
-            let mut s = easy([440, 620], true, "tuned");
+        let tuned = |states| {
+            let mut s = easy([440, 620], true, states);
             s.app.saved.params.output_gain_db = 7.0;
-            click(&mut s, button);
-            assert_eq!(s.app.saved.params.output_gain_db, gain);
-            assert!(shows(&s, "Tune to my voice") && s.app.smart_undo.is_none(), "{button}");
-        }
+            s
+        };
+        let mut s = tuned("tuned asks");
+        click(&mut s, "Not now");
+        assert!(shows(&s, "Tuned to your voice.") && s.app.saved.presets.len() == 1);
+        click(&mut s, "Undo");
+        assert!(shows(&s, "Tune to my voice") && s.app.smart_undo.is_none());
+        assert_eq!(s.app.saved.params.output_gain_db, Params::default().output_gain_db);
+
+        let mut s = tuned("tuned");
+        click(&mut s, "Save...");
+        click(&mut s, "Save as my default");
+        assert!(shows(&s, "Saved as My default.") && !shows(&s, "Save...") && shows(&s, "Undo"));
+        let at = s.find("Undo").unwrap().right_center();
+        s.act(&format!("click {},{}; wait 0.6", at.x + 38.0, at.y));
+        assert!(shows(&s, "Tune to my voice") && s.app.saved.params.output_gain_db == 7.0, "hidden, and it stays");
+        // The way back is there once the sound is another one.
+        assert!(!shows(&s, "Back to my default"));
+        click(&mut s, "Light");
+        assert!(!same_preset(&s.app.saved.presets[0], &s.app.saved.params));
+        click(&mut s, "Back to my default");
+        assert!(same_preset(&s.app.saved.presets[0], &s.app.saved.params) && !shows(&s, "Back to my default"));
+
+        let mut s = tuned("tuned asks");
+        click(&mut s, "Save as a new preset");
+        s.act("key Enter; wait 0.6");
+        assert!(shows(&s, "Saved as Smart setup."));
+
         let mut s = easy([440, 620], true, "tuning_failed");
         click(&mut s, "Try again");
         assert!(s.app.calib.is_some());
@@ -990,7 +1031,7 @@ mod tests {
     #[test]
     fn every_state_fits() {
         for size in [[440, 620], [440, 480]] {
-            for (i, state) in ["", "nomic", "gone", "nocable", "output_gone", "stopped", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
+            for (i, state) in ["", "nomic", "gone", "nocable", "output_gone", "stopped", "muted", "bypass", "miccable", "recording", "clip", "playing", "tuned", "tuned default_saved", "default_left", "tuning_failed", "hears_itself", "pc_into_cable", "low", "loud", "good", "silent", "clip tuned hears_itself", "first1", "first1 nomic", "first1 gone", "first2", "first3"].iter().enumerate() {
                 let mut s = easy(size, i % 2 == 0, state);
                 let last = match state.split(' ').next() {
                     Some("first1") => "Open-back headphones count as speakers.",
