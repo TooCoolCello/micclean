@@ -2096,9 +2096,9 @@ fn serve(link: &Link, local: &Mutex<Local>, quit: &AtomicBool) {
     }
 }
 
-/// One job for every plugin process, which Windows closes with Tacet: none is left running
+/// One job for every helper process, which Windows closes with Tacet: none is left running
 /// after Tacet ends, however it ends.
-fn job() -> HANDLE {
+pub(crate) fn job() -> HANDLE {
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
