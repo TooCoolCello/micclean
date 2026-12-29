@@ -1399,7 +1399,7 @@ mod tests {
         let dev = Devices { input: cable('C', "Output"), output: cable('D', "Input"), ..Devices::default() };
         assert!(test_cables_only(&dev));
         let shared = Arc::new(Mutex::new(Shared { mute_sent: true, ..Shared::default() }));
-        let (_tone, mut out) = open_output(&cable('C', "Input"), shared.clone(), None).expect("tone");
+        let (_tone, mut out) = open_output(&cable('C', "Input"), shared.clone(), Arc::default()).expect("tone");
         let mut tone = (0..).map(|n| 0.05 * (n as f32 * 0.05).sin());
         let _engine = start(&dev, shared.clone()).expect("start");
         shared.lock().unwrap().record = Some(vec![0.0; 30 * SR as usize]);

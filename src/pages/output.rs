@@ -46,9 +46,6 @@ impl App {
                 *if hears { &mut self.saved.devices.monitor } else { &mut self.saved.hear.device } = Some(picked);
             }
         });
-        if let (Some(r), Some(name)) = (self.rates[2].filter(|&r| r != dsp::SR as u32), &self.saved.devices.monitor) {
-            rate_note(ui, name, r, &converts());
-        }
         ui::setting(ui, icon::COMPARE, "Raw or cleaned", &format!("{RAW} {CLEANED}"), |ui| self.hear_way(ui, false));
         ui::setting(ui, icon::VOLUME, "Your volume", "Only you hear this", |ui| {
             self.hear_volume().width(96.0).number_box(ui);

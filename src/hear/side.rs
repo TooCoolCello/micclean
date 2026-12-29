@@ -242,7 +242,7 @@ impl App {
         if howled {
             self.set_hear(false);
             self.stop_hearing();
-            (self.side.job, self.hearing) = (None, Hearing { delay: None, note: Some(HOWLED.into()) });
+            (self.side.job, self.hearing) = (None, Hearing { note: Some(HOWLED.into()), ..Hearing::default() });
             logfile::line("Hear myself howled, turned it off");
             return;
         }
@@ -348,7 +348,7 @@ mod tests {
     fn each_way_has_its_level() {
         let mut s = app();
         s.app.saved.params.input_gain_db = 20.0;
-        s.app.saved.hear = Hear { raw: true, raw_db: 5.0, clean_db: -3.0, device: None };
+        s.app.saved.hear = Hear { raw: true, raw_db: 5.0, clean_db: -3.0, ..Default::default() };
         assert_eq!(s.app.hear_level(), Level { db: 25.0, mute: false });
         s.app.saved.hear.raw = false;
         assert_eq!(s.app.hear_level(), Level { db: -3.0, mute: false });

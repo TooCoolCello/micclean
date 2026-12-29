@@ -867,9 +867,8 @@ struct App {
     ask_save: bool,
     hearing: hear::Hearing,
     side: hear::Side,
-    /// Windows' rate for the input and output, looked up on each restart. The third was Hear
-    /// myself's: its own rate costs it nothing now.
-    rates: [Option<u32>; 3],
+    /// Windows' rate for the input and output, looked up on each restart.
+    rates: [Option<u32>; 2],
     /// How many channels the input device has, for its channel picker.
     in_channels: u16,
     /// Falling peak holds for the meters (dBFS): each input channel and the input before
@@ -1072,7 +1071,7 @@ impl App {
             ask_save: false,
             hearing: Default::default(),
             side: Default::default(),
-            rates: [None; 3],
+            rates: [None; 2],
             in_channels: 1,
             chan_hold: [-120.0; audio::MAX_CH],
             raw_hold: -120.0,
@@ -1287,7 +1286,7 @@ impl App {
         let mic = format(true, &d.input);
         self.in_channels = mic.map_or(1, |f| f.1);
         let rate = |name: &str| format(false, name).map(|f| f.0);
-        self.rates = [mic.map(|f| f.0), rate(&d.output), None];
+        self.rates = [mic.map(|f| f.0), rate(&d.output)];
         if self.saved.devices.input.is_empty() {
             self.status = "Pick your mic in Setup.".into();
             return;

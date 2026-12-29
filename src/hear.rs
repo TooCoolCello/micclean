@@ -143,6 +143,65 @@ pub struct Hear {
     pub clean_db: f32,
     /// The device it was on last, for when it's turned on again.
     pub device: Option<String>,
+    /// The faster way last tried, or found not to work.
+    pub fast: Option<Fast>,
+}
+
+/// A faster way than Windows' usual steps, for this mic on these headphones only. It is never
+/// taken before the person asked for it: it might disturb what the others hear, so it's watched.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fast {
+    pub mic: String,
+    pub channel: Option<u16>,
+    pub out: String,
+    pub way: Way,
+    pub went: Went,
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Way {
+    /// Windows' smallest steps for the mic, too.
+    #[default]
+    Steps,
+    /// The interface's own ASIO driver, by class id and name.
+    Driver {
+        id: String,
+        name: String,
+        /// Picked by hand: the driver's input and its two outputs. None: found by their names.
+        picks: Option<[u16; 3]>,
+        /// Samples at a time. None: Tacet chooses.
+        size: Option<u16>,
+    },
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Went {
+    /// Being tried. Found like this at a start, Tacet or the PC went down with it.
+    #[default]
+    Trying,
+    /// Taken by itself from now on. `blip`: it interrupts the mic for a moment when it starts.
+    Well { blip: bool },
+    /// Not taken again until asked for. Why, in one plain sentence.
+    Badly(String),
+}
+
+/// The way it goes now.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Goes {
+    /// The larger of the mic's and the headphones' steps, in ms, and whether that one can't go lower.
+    Windows { step: f32, fixed: bool },
+    Driver { name: String, size: u16, rate: u32 },
+    Mac,
+}
+
+/// What a driver has to pick from.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct Channels {
+    pub ins: Vec<String>,
+    pub outs: Vec<String>,
+    /// The sizes worth offering, smallest first.
+    pub sizes: Vec<u16>,
 }
 
 /// How it goes right now, for the window.
@@ -152,6 +211,39 @@ pub struct Hearing {
     pub delay: Option<f32>,
     /// Why it's silent, or not as fast as it could be. One plain sentence.
     pub note: Option<String>,
+    /// How it goes, once it plays.
+    pub goes: Option<Goes>,
+    /// A faster way there is for this mic and these headphones, not asked for yet.
+    pub offer: Option<Way>,
+    /// The channels of the driver last asked about (its class id), or why there are none.
+    pub channels: Option<(String, Result<Channels, String>)>,
+}
+
+/// The faster way.
+impl App {
+    /// Takes this way from now on, watched, or says why not (hearing.note).
+    pub fn try_fast(&mut self, way: Way) {
+        let d = &self.saved.devices;
+        let Some(out) = d.monitor.clone() else { return };
+        self.saved.hear.fast = Some(Fast { mic: d.input.clone(), channel: d.input_channel, out, way, went: Went::Trying });
+    }
+
+    /// Back to Windows' usual way, until asked again.
+    pub fn stop_fast(&mut self) {
+        if let Some(f) = &mut self.saved.hear.fast {
+            f.went = Went::Badly("You went back to the usual way.".into());
+        }
+    }
+
+    /// The drivers one can pick by hand: (class id, name).
+    pub fn hear_drivers(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Looks the driver's channels up, in the helper; they come in hearing.channels.
+    pub fn ask_channels(&mut self, id: &str) {
+        self.hearing.channels = Some((id.into(), Err("Not built yet".into())));
+    }
 }
 
 impl App {
@@ -182,7 +274,7 @@ impl App {
 }
 
 /// What each way is, wherever you pick one.
-pub const RAW: &str = "Raw is straight from your mic, nearly instant.";
+pub const RAW: &str = "Raw is straight from your mic, with the least delay.";
 pub const CLEANED: &str = "Cleaned is what the others hear, a little later.";
 
 /// Its controls, the same ones everywhere.
