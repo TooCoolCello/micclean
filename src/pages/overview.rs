@@ -206,7 +206,7 @@ impl App {
         let (voice, deaf) = (c.held_up(), !c.reading && c.deaf());
         let warn = voice || deaf;
         let title = match () {
-            _ if voice => "Stop talking for a moment",
+            _ if voice || c.needs_quiet() => "Stop talking for a moment",
             _ if deaf => "We can't hear your mic",
             _ if !c.reading => "Stay quiet for a moment",
             _ if read && !c.enough() => "Keep talking a little longer",
@@ -262,6 +262,7 @@ impl App {
                     _ if deaf && c.may_go_on() => bar(Severity::Info, "", "Some mics are silent while you don't talk. That's fine.", Some(("Go on anyway", &mut go_on))),
                     _ if !c.reading && c.may_go_on() => bar(Severity::Info, "", "A TV or other people? They then count as part of your room.", Some(("Go on anyway", &mut go_on))),
                     _ if !c.reading || read && c.enough() => _ = ui::caption(ui, "Others hear silence until it's done."),
+                    _ if c.needs_quiet() => _ = ui::caption(ui, "It goes on by itself once it's quiet."),
                     _ if word == 0 && c.talk.is_empty() && c.voice.elapsed() >= Duration::from_secs(8) => bar(Severity::Warning, "We can't hear you yet", &check, None),
                     _ if c.deaf() && !c.gates => bar(Severity::Warning, "We can't hear you any more", &check, None),
                     _ if !c.enough() && c.stands() && c.vain >= 10 * SEC => bar(Severity::Warning, "Your voice is hardly louder than the room", "Come closer to the mic.", (c.talk.len() >= LEAST).then_some(("I've read it all", &mut done))),

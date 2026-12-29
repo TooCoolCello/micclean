@@ -3010,15 +3010,19 @@ mod tests {
         assert!(processed);
 
         slow.store(true, Relaxed);
-        let t = Instant::now();
         let mut x = [0.4f32; FRAME];
         p.process(&mut x);
         assert_eq!(x[0], 0.4, "late: dry");
-        p.process(&mut x);
-        assert_eq!(x[0], 0.4, "still on the late one: dry");
-        // One wait of WAIT_MS (rounded up to Windows' timer), not two.
-        assert!(t.elapsed() < Duration::from_millis(40), "waited {:?}", t.elapsed());
-        assert_eq!(health.late.load(Relaxed), 2);
+        // Only the first one waits. The quickest of five: a busy PC can hold up any one of them.
+        let quickest = (0..5).map(|_| {
+            let t = Instant::now();
+            p.process(&mut x);
+            assert_eq!(x[0], 0.4, "still on the late one: dry");
+            t.elapsed()
+        });
+        let quickest = quickest.min().unwrap();
+        assert!(quickest < Duration::from_millis(2), "waited {quickest:?}");
+        assert_eq!(health.late.load(Relaxed), 6);
 
         slow.store(false, Relaxed);
         let back = (0..50).any(|_| {
@@ -3044,6 +3048,8 @@ mod tests {
         fn load(host: &mut Host, entries: &mut [Entry], key: u32) -> std::sync::mpsc::Sender<Msg> {
             host.sync(&[key], entries);
             while !host.starting.is_empty() {
+                // cmd.exe can take seconds to start on a busy PC: the kept ones don't age meanwhile.
+                host.kept.iter_mut().for_each(|i| i.since = Instant::now());
                 host.idle(entries);
             }
             let (tx, rx) = std::sync::mpsc::channel();

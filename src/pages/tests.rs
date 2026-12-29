@@ -465,6 +465,16 @@ fn your_own_voice_is_not_the_room() {
             s.app.calib.as_mut().unwrap().fake.0 = Some(word);
             hears_at(&mut s, 0.3, Some(voice));
         }
+        // Then a pause helps, not more talking. It says so for ten seconds.
+        s.run(0.1, vec![]);
+        assert_eq!(s.find("Stop talking for a moment").is_some(), voice == -26.0);
+        if voice == -26.0 {
+            let at = calib(&s).moved;
+            s.app.calib.as_mut().unwrap().moved -= Duration::from_secs(10);
+            s.run(0.1, vec![]);
+            assert!(s.find("Keep talking a little longer").is_some());
+            s.app.calib.as_mut().unwrap().moved = at;
+        }
         hears(&mut s, 2.0, false);
         assert!(calib(&s).talk.len() >= 200 && smart::room(&calib(&s).quiet) == room, "a voice at {voice} dB");
         finish(&mut s);

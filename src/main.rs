@@ -900,6 +900,12 @@ impl Calib {
         self.words().1 || self.moved.elapsed() >= Duration::from_secs(5)
     }
 
+    /// You've read it all, but your voice seems to be the room: a pause shows what the room is, see
+    /// it_was_you. If that doesn't come within ten seconds, a TV talks on.
+    fn needs_quiet(&self) -> bool {
+        self.read.is_some() && !self.enough() && self.faint.as_ref().is_some_and(|f| f.len() > self.talk.len()) && self.moved.elapsed() < Duration::from_secs(10)
+    }
+
     /// There's enough of your voice to go by.
     fn enough(&self) -> bool {
         self.talk.len() >= ENOUGH
