@@ -122,7 +122,7 @@ pub enum Move {
 /// The preset dialog that is open, over the name being typed.
 #[derive(Clone, Copy, PartialEq)]
 pub enum PresetEdit {
-    /// Whole: every setting, what Smart setup measured included.
+    /// Whole: with what Smart setup measured.
     New { whole: bool },
     Rename(usize),
     Delete(usize),
@@ -539,7 +539,7 @@ impl App {
             edit = Some((PresetEdit::New { whole: false }, String::new()));
         }
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 8 }).show(ui, |ui| {
-            ui::caption(ui, "A preset is a style: what Smart setup measured stays. One you saved after Smart setup brings back everything.");
+            ui::caption(ui, "A preset is a style: what Smart setup measured stays. One you saved after Smart setup brings that back too.");
         });
         if let Some(i) = pick {
             self.pick_preset(i);
@@ -586,7 +586,7 @@ impl App {
             } else if matches!(what, PresetEdit::New { .. }) && taken.is_some() {
                 ui::caption(ui, "Replaces the preset of the same name");
             } else if what == (PresetEdit::New { whole: true }) {
-                ui::caption(ui, "Brings back every setting, whatever you change later");
+                ui::caption(ui, "Brings back what Smart setup measured too, whatever you change later");
             }
             !clash && !name.trim().is_empty()
         });
@@ -1562,6 +1562,7 @@ mod tests {
         assert_eq!(s.app.tray_look(), Look::Muted);
         s.app.saved.devices.output.clear();
         assert_eq!(state(&s).0, Live::Problem);
+        assert_eq!(s.app.tray_look(), Look::Muted, "still muted, whatever else is wrong");
     }
 
     #[test]

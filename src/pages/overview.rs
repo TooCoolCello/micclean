@@ -240,7 +240,8 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 if silent {
                     let title = if c.talk.is_empty() { "We can't hear you yet" } else { "We can't hear you any more" };
-                    let mic = frame::short_device(&self.saved.devices.input);
+                    // A longer name takes a third line, and then the dialog moves.
+                    let mic = Some(frame::short_device(&self.saved.devices.input)).filter(|m| m.chars().count() <= 20).unwrap_or("your mic");
                     ui::info_bar(ui, Severity::Warning, title, &format!("Is {mic} on, and is it the right mic?"), false, |_| {});
                 } else {
                     ui::caption(ui, if more { "Say anything you like. It ends by itself." } else { "Others hear silence while it listens. It ends by itself." });
@@ -261,10 +262,11 @@ impl App {
             return;
         }
         let steps = self.smart_undo.as_ref().map_or(0, |old| smart::changes(old, &self.saved.params).len());
+        // Also true once you changed some yourself: "Save..." asks this again later.
         let done = match steps {
-            0 => "Your settings already suit your voice. Nothing changed.".into(),
-            1 => "1 step is set for your voice now.".into(),
-            n => format!("{n} steps are set for your voice now."),
+            0 => "Nothing is different from before Smart setup.".into(),
+            1 => "1 step is different from before Smart setup.".into(),
+            n => format!("{n} steps are different from before Smart setup."),
         };
         let had = self.saved.presets.iter().any(|p| p.name == MY_DEFAULT);
         let pressed = ui::dialog(ctx, "smart setup save", "Save this setup?", &["Save as my default", "Save as a new preset", "Not now"], |ui| {

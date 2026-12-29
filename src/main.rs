@@ -29,7 +29,7 @@ use appicon::Look;
 use audio::{Devices, Engine, Shared, Stats};
 use dsp::{Band, BandKind, Denoiser, Fx, FxKind, FxMeter, Kind, Listen, Meters, NoiseProfile, Params, Profiles, SPEC_BINS, SPEC_LO, SPEC_SPAN};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Stroke, ViewportCommand};
-use frame::{Live, Page};
+use frame::Page;
 use pages::tray;
 use ringbuf::traits::Consumer;
 use serde::{Deserialize, Serialize};
@@ -227,7 +227,7 @@ struct Saved {
 struct Preset {
     name: String,
     params: Params,
-    /// Saved after Smart setup: brings back every setting. The others are a style.
+    /// Saved after Smart setup: brings back all of `params` but Bypass. The others are a style.
     #[serde(default)]
     whole: bool,
 }
@@ -1409,9 +1409,9 @@ impl App {
         }
     }
 
-    /// The tray's logo is mint, and says when you're muted.
+    /// The tray's logo is mint, and says when you're muted, also while something else is wrong.
     fn tray_look(&self) -> Look {
-        if self.live(&self.live_meters()).0 == Live::Muted { Look::Muted } else { Look::Plain }
+        if self.saved.muted || self.held_back().is_some() { Look::Muted } else { Look::Plain }
     }
 
     /// Why nothing goes out although nobody pressed Mute.
@@ -1704,8 +1704,7 @@ impl App {
             let desc = format!("Tacet couldn't take {} for itself: {why}. A screen share may send your voice twice.", d.output);
             all.push(("shared_output", "Screen shares may repeat your voice".into(), desc, Some(Fix::SoundSettings)));
         }
-        let names = [Some(&d.input), Some(&d.output), d.monitor.as_ref()];
-        if let Some((name, r)) = names.iter().zip(self.rates).find_map(|(n, r)| Some((n.as_ref()?, r.filter(|&r| r != dsp::SR as u32)?)))
+        if let Some((name, r)) = [&d.input, &d.output].into_iter().zip(self.rates).find_map(|(n, r)| Some((n, r.filter(|&r| r != dsp::SR as u32)?)))
             && open("rate")
         {
             let desc = format!("{name} runs at {r} Hz, which adds delay. {}", os::SET_48K);
@@ -1789,7 +1788,8 @@ impl App {
                     self.smart_undo = Some(old);
                     self.ask_save = true;
                 }
-                Err(e) => self.smart_report = vec![e],
+                // The Undo of an earlier run doesn't belong to this one.
+                Err(e) => (self.smart_report, self.smart_undo) = (vec![e], None),
             }
             logfile::line(&format!("Smart setup: {}", self.smart_report.join(" / ")));
             if let Some(audio) = c.audio.filter(|_| clips::keep()) {

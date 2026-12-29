@@ -192,7 +192,10 @@ fn rgb(c: u32) -> Color32 {
 
 /// How well one colour reads on another: 1 to 21, as WCAG counts it.
 fn contrast(a: u32, b: u32) -> f32 {
-    let light = |c: u32| 0.05 + egui::Rgba::from(rgb(c)).intensity();
+    let light = |c: u32| {
+        let c = egui::Rgba::from(rgb(c));
+        0.05 + 0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    };
     let (a, b) = (light(a), light(b));
     a.max(b) / a.min(b)
 }
@@ -2230,7 +2233,8 @@ mod tests {
     /// Windows' accent can be anything, black too.
     #[test]
     fn any_accent_can_be_read() {
-        for c in [0x000000, 0xffffff, 0x767676, 0xffff00, 0x0000ff, 0x6b6b6b, 0xe81123] {
+        assert!((contrast(0x0000ff, 0xffffff) - 8.59).abs() < 0.01 && (contrast(0xff0000, 0xffffff) - 4.0).abs() < 0.01, "not as WCAG counts it");
+        for c in [0x000000, 0xffffff, 0x767676, 0xffff00, 0x0000ff, 0x6b6b6b, 0xe81123, 0xbb00ee] {
             for window in [0x202020, 0xf3f3f3] {
                 let (accent, on) = readable(c, window);
                 assert!(contrast(accent, window) >= 4.5 && contrast(accent, on) >= 4.5, "{c:06x} on {window:06x}: {accent:06x}, {on:06x}");
