@@ -51,6 +51,11 @@ ndarray = "0.15" # deep_filter takes its frames as these
 nnnoiseless = "0.5" # what src/rnn.rs is tested against
 png = "0.18" # a test writes the icon files (src/appicon.rs)
 
+# Unoptimized, Smart setup's network is too slow for the tests that go by the clock, and the App
+# nearly fills a test's stack.
+[profile.test]
+opt-level = 1
+
 # sonora with a few changes: AudioProcessingBuilder::aec3_config, so Tacet can tune the echo
 # canceller's suppressor (sonora only exposes transparent mode), and in it and sonora-aec3 less
 # work for the same result, plus a rest while nothing plays. Each change is marked

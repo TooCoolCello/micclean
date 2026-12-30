@@ -2254,7 +2254,8 @@ impl eframe::App for App {
             self.save(storage);
             storage.flush();
         }
-        // Something on screen or under way: 30 a second (eframe makes that 10 with no window up).
+        // Something on screen or under way: 30 a second (eframe makes that 10 with no window up), and as
+        // often as the screen can while you read to Smart setup, so each word lights up at once.
         // Otherwise a housekeeping pass a second, and the watchdog's on time; the tray, audio
         // errors, plugins, the updater, the gate and a second launch wake() it in between.
         let live = !unseen
@@ -2270,6 +2271,7 @@ impl eframe::App for App {
             || self.plugins.settling()
             || look != self.tray_shows && self.tray.is_some();
         ctx.request_repaint_after(match self.next_check.saturating_duration_since(now) {
+            _ if !unseen && self.calib.as_ref().is_some_and(|c| c.reading) => Duration::from_millis(8),
             _ if live => Duration::from_millis(33),
             check if !check.is_zero() => check.min(Duration::from_secs(1)),
             _ => Duration::from_secs(1),

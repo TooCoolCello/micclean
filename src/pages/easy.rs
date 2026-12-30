@@ -702,10 +702,11 @@ mod tests {
         let mut input = egui::RawInput::default();
         let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
         (window.maximized, window.inner_rect) = (Some(max), Some(Rect::from_min_size(Pos2::ZERO, size.into())));
-        let out = s.ctx.clone().run_ui(input, |ui| {
+        let mut out = s.ctx.clone().run_ui(input, |ui| {
             eframe::App::ui(&mut s.app, ui, &mut eframe::Frame::_new_kittest());
             s.app.set_easy(ui.ctx(), easy);
         });
+        out.textures_delta.clear(); // nothing paints here; dropped unread it panics in a debug build
         out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
     }
 

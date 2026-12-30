@@ -564,7 +564,8 @@ pub mod tests {
         let rows = |width: f32| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 200.0))), ..Default::default() };
             let keys = [(Mark::Fill, Color32::RED, "The first name"), (Mark::Line, Color32::RED, "The second name")];
-            let out = egui::Context::default().run_ui(input, |ui| legend(ui, &keys, &[("Now", 52.0, "1 dB".into())]));
+            let mut out = egui::Context::default().run_ui(input, |ui| legend(ui, &keys, &[("Now", 52.0, "1 dB".into())]));
+            out.textures_delta.clear(); // nothing paints here; dropped unread it panics in a debug build
             let y = |text: &str| {
                 let of = |s: &egui::epaint::ClippedShape| if let Shape::Text(t) = &s.shape { (t.galley.text() == text).then_some(t.pos.y) } else { None };
                 out.shapes.iter().find_map(of).unwrap()

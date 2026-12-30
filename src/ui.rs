@@ -2314,10 +2314,11 @@ mod tests {
         let ctx = egui::Context::default();
         install(&ctx);
         let mut sizes = Vec::new();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let size = |(t, f): &(&str, FontId)| ui.painter().layout_no_wrap(t.to_string(), f.clone(), Color32::WHITE).size();
             sizes = texts.iter().map(size).collect();
         });
+        out.textures_delta.clear(); // nothing paints here; dropped unread it panics in a debug build
         sizes
     }
 
