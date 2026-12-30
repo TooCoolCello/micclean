@@ -2,14 +2,15 @@
 //! reading. It works on numbers the chain measures anyway and runs once, so it costs nothing
 //! while you talk. Every choice is a plain rule on top of those measurements.
 
-use crate::dsp::{self, Band, BandKind, Fx, FxKind, NB, Params, Slot};
+use crate::dsp::{self, Band, BandKind, Bands, Fx, FxKind, NB, Params, Slot};
 
 /// One audio frame of you talking, as the meters saw it. During setup the gate is held open
 /// and the de-esser and compressor are on, so all of these are live.
 #[derive(Clone, Copy)]
 pub struct Take {
-    /// RMS level the gate judges (after input gain and noise removal).
+    /// The level the gate judges (after input gain and noise removal), and the frame's own RMS.
     pub level: f32,
+    pub loud: f32,
     /// Raw peak (after input gain, before anything else).
     pub peak: f32,
     /// Auto level's gain on this frame.
@@ -36,8 +37,8 @@ pub struct Quiet {
 pub struct Outcome {
     /// Applied straight away. Its EQ keeps bands you tuned yourself.
     pub params: Params,
-    /// The full EQ for your voice, for the Equalizer's Suggest button.
-    pub full_eq: [Option<Band>; dsp::BANDS],
+    /// The full EQ for your voice, for the EQ's Suggest button.
+    pub full_eq: Bands,
     pub notes: Vec<String>,
     /// What it measured, for the log file.
     pub measured: String,
@@ -117,23 +118,46 @@ fn power_avg<'a>(frames: impl Iterator<Item = &'a [f32; NB]> + Clone) -> [f32; N
     std::array::from_fn(|b| 10.0 * (frames.clone().map(|f| 10f32.powf(f[b] / 10.0)).sum::<f32>() / n).log10())
 }
 
+/// Your voice is at least this much over the room (dB). Without noise removal the voice detector
+/// says "voice" to everything: this drops the pauses.
+pub const OVER_ROOM: f32 = 10.0;
+
+/// The room without its loudest half in a row: a cough or a knock isn't part of it, and noise that
+/// goes on is in the other half too.
+fn usual(quiet: &[Quiet]) -> Vec<Quiet> {
+    let half = quiet.len() / 2;
+    let (mut at, mut over, mut most) = (0, 0.0, 0.0);
+    for end in half..quiet.len() {
+        over += quiet[end].peak - quiet[end - half].peak;
+        if over > most {
+            (at, most) = (end + 1 - half, over);
+        }
+    }
+    [&quiet[..at], &quiet[at + half..]].concat()
+}
+
+/// The room's level, so far.
+pub fn room(quiet: &[Quiet]) -> f32 {
+    let mut levels: Vec<f32> = usual(quiet).iter().map(|q| q.level).collect();
+    if levels.is_empty() { -120.0 } else { pct(&mut levels, 0.9) }
+}
+
 /// `quiet`: frames of the room. `talk`: frames the voice detector was sure about.
 pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, String> {
-    const TOO_LITTLE: &str = "Didn't hear enough talking. Try again and keep reading until the bar is full.";
+    const TOO_LITTLE: &str = "Didn't hear enough talking. Try again and read the whole text out loud.";
     if quiet.len() < 20 {
         return Err(TOO_LITTLE.into());
     }
     let mut notes = Vec::new();
-    let mut room: Vec<f32> = quiet.iter().map(|q| q.level).collect();
-    let mut room_peak: Vec<f32> = quiet.iter().map(|q| q.peak).collect();
-    let (noise, room_peak) = (pct(&mut room, 0.9), pct(&mut room_peak, 0.9));
-    // Without noise removal the voice detector says "voice" to everything: drop the pauses.
-    let talk: Vec<Take> = talk.iter().filter(|t| t.level >= noise + 10.0).copied().collect();
+    let (noise, quiet) = (room(quiet), usual(quiet));
+    let room_peak = pct(&mut quiet.iter().map(|q| q.peak).collect::<Vec<f32>>(), 0.9);
+    let talk: Vec<Take> = talk.iter().filter(|t| t.level >= noise + OVER_ROOM).copied().collect();
     if talk.len() < 60 {
         return Err(TOO_LITTLE.into());
     }
     let col = |f: fn(&Take) -> f32| talk.iter().map(f).collect::<Vec<f32>>();
-    let voice = pct(&mut col(|t| t.level), 0.5);
+    // `judged` is for the gate's threshold: its filters and mode are in it.
+    let (voice, judged) = (pct(&mut col(|t| t.loud), 0.5), pct(&mut col(|t| t.level), 0.5));
     let mut s = p.clone();
 
     // Input gain puts your normal voice at a healthy fixed level (auto level does the rest),
@@ -150,18 +174,18 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
     let raw = voice - p.input_gain_db;
     if raw < -50.0 {
         notes.push(format!(
-            "Your voice arrives very quiet ({raw:.0} dB before any gain here). If your mic or audio interface has a gain knob, turning it up there is cleaner than adding gain here."
+            "Your voice arrives very quiet (−{:.0} dB before any gain here). If your mic or audio interface has a gain knob, turning it up there is cleaner than adding gain here.", -raw
         ));
     }
     let shift = s.input_gain_db - p.input_gain_db;
-    let (noise_s, voice_s) = (noise + shift, voice + shift);
+    let (noise_s, judged_s, voice_s) = (noise + shift, judged + shift, voice + shift);
 
     // The gate closes (threshold minus hysteresis) 3 dB above the room, and at most 35 dB under
     // your voice so it still shuts between phrases when noise removal leaves the room almost
     // silent. It never comes within 20 dB of your voice; in a loud room, halfway between.
-    let (lo, hi) = (noise_s + p.gate_hysteresis_db + 3.0, voice_s - 20.0);
-    s.gate_threshold_db = step(if lo <= hi { lo.max(voice_s - 35.0) } else { (lo + hi) / 2.0 }.clamp(-80.0, -10.0));
-    if voice_s - noise_s < 15.0 {
+    let (lo, hi) = (noise_s + p.gate_hysteresis_db + 3.0, judged_s - 20.0);
+    s.gate_threshold_db = step(if lo <= hi { lo.max(judged_s - 35.0) } else { (lo + hi) / 2.0 }.clamp(-80.0, -10.0));
+    if judged_s - noise_s < 15.0 {
         notes.push("Your voice is close to the room noise: noise removal and getting closer to the mic help.".into());
     }
 
@@ -176,7 +200,7 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
         1.0
     };
     if snr < 20.0 {
-        notes.push("The room is loud next to your voice. Teaching MicClean the noise (Learn sounds) will help more than any setting.".into());
+        notes.push("The room is loud next to your voice. Teaching Tacet the noise (Tools, Learn a sound) will help more than any setting.".into());
     }
 
     // Your average spectrum while talking, and the room's.
@@ -187,18 +211,18 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
     let cut = low_cut(p, &avg, &room_bands, notes_hz);
     let full_eq = fit_eq(&avg, cut, notes_hz);
     // Bands you tuned yourself stay and only the low cut moves; the full EQ waits behind the
-    // Equalizer's Suggest button. Like everything below, it's the first Tone in the rack.
+    // EQ's Suggest button. Like everything below, it's the first EQ in the rack.
     if let Some(bands) = s.bands_mut() {
         let tuned = bands.iter().flatten().any(|b| b.kind != BandKind::LowCut);
         *bands = if tuned { with_low_cut(*bands, cut) } else { full_eq };
         if *bands != full_eq {
-            notes.push("Kept your own Tone bands and only set the low cut. Suggest in Tone (Advanced) has a full EQ for your voice.".into());
+            notes.push("Kept your own EQ bands and only set the low cut. Suggest on the EQ page has a full EQ for your voice.".into());
         }
     }
 
     // The de-esser and compressor sit after auto level and the EQ, so their levels move by
     // however much the new gain and EQ change the level there.
-    let mut post: Vec<f32> = talk.iter().map(|t| t.level + if p.agc { t.agc } else { 0.0 }).collect();
+    let mut post: Vec<f32> = talk.iter().map(|t| t.loud + if p.agc { t.agc } else { 0.0 }).collect();
     let post = pct(&mut post, 0.5);
     let post_new = if s.agc { voice_s + (s.agc_target_db - voice_s).clamp(-12.0, s.agc_max_gain_db) } else { voice_s };
     let level_change = |bands: std::ops::RangeInclusive<usize>| eq_change(p, &s, &avg, bands) + post_new - post;
@@ -206,8 +230,9 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
 
     // De-esser: only your strongest S sounds (top 10% of the 5 kHz+ level) get trimmed.
     let deess = (pct(&mut col(|t| t.deess), 0.9) + high - 3.0).clamp(-50.0, 0.0).round();
-    if let Some(t) = s.deess_threshold_mut() {
-        *t = deess;
+    // Goes unused while it judges them against your voice instead.
+    if let Some(d) = s.deess_mut() {
+        d.threshold_db = deess;
     }
 
     // Compressor: the threshold sits 6 dB under your typical peaks, so they lose about 4 dB
@@ -222,7 +247,8 @@ pub fn analyse(p: &Params, quiet: &[Quiet], talk: &[Take]) -> Result<Outcome, St
             _ => 2.0,
         };
         c.threshold_db = (c50 - 6.0).clamp(-50.0, 0.0).round();
-        c.makeup_db = step((c50 - c.threshold_db).max(0.0) * (1.0 - 1.0 / c.ratio)).clamp(0.0, 12.0);
+        // Its auto gain gives that back itself.
+        c.makeup_db = if c.auto_gain { 0.0 } else { step((c50 - c.threshold_db).max(0.0) * (1.0 - 1.0 / c.ratio)).clamp(0.0, 12.0) };
     }
 
     // Warmth: on at its gentle default, for a fuller voice. An Amount you chose stays, and a
@@ -272,12 +298,12 @@ fn low_cut(p: &Params, voice: &[f32; NB], room: &[f32; NB], notes_hz: Option<(f3
 }
 
 /// Your bands with the low cut moved to `freq` (or added in a free slot).
-fn with_low_cut(mut bands: [Option<Band>; dsp::BANDS], freq: f32) -> [Option<Band>; dsp::BANDS] {
+fn with_low_cut(mut bands: Bands, freq: f32) -> Bands {
     match bands.iter_mut().flatten().find(|b| b.kind == BandKind::LowCut) {
         Some(b) => b.freq = freq,
         None => {
             if let Some(slot) = bands.iter_mut().find(|b| b.is_none()) {
-                *slot = Some(Band { kind: BandKind::LowCut, freq, q: 0.707, gain_db: 0.0, on: true });
+                *slot = Some(Band::new(BandKind::LowCut, freq, 0.707, 0.0));
             }
         }
     }
@@ -288,14 +314,14 @@ fn with_low_cut(mut bands: [Option<Band>; dsp::BANDS], freq: f32) -> [Option<Ban
 /// 0.9..2.7 kHz: the low cut, then warmth, mud, presence and air. Cuts go to 4 dB, boosts to
 /// 3 dB, and anything under 1 dB is left out. `notes_hz`: your lowest (10th percentile) and
 /// typical pitch.
-fn fit_eq(avg: &[f32; NB], low_cut: f32, notes_hz: Option<(f32, f32)>) -> [Option<Band>; dsp::BANDS] {
+fn fit_eq(avg: &[f32; NB], low_cut: f32, notes_hz: Option<(f32, f32)>) -> Bands {
     let diff: [f32; NB] = std::array::from_fn(|b| avg[b] - speech_at(centre(b)));
     let mean = |a: usize, b: usize| diff[a..=b].iter().sum::<f32>() / (b - a + 1) as f32;
     let reference = mean(7, 10);
     let over = |a: usize, b: usize| mean(a, b) - reference;
     let band = |kind, freq: f32, q, gain_db: f32| {
         let gain_db = step(gain_db);
-        (gain_db.abs() >= 1.0).then_some(Band { kind, freq: freq.round(), q, gain_db, on: true })
+        (gain_db.abs() >= 1.0).then_some(Band::new(kind, freq.round(), q, gain_db))
     };
     // Too much: cut what's past the allowance. Too little (presence and air only): boost.
     let fix = |x: f32, allow: f32, boost: bool| {
@@ -318,14 +344,14 @@ fn fit_eq(avg: &[f32; NB], low_cut: f32, notes_hz: Option<(f32, f32)>) -> [Optio
     let warmth = (WARMTH - (over(1, 2) - natural)).clamp(-4.0, 3.0);
     let (mud_band, mud) = (3..=5).map(|b| (b, over(b, b))).max_by(|a, b| a.1.total_cmp(&b.1)).expect("non-empty range");
     let air = over(14, 15);
-    [
-        Some(Band { kind: BandKind::LowCut, freq: low_cut, q: 0.707, gain_db: 0.0, on: true }),
+    Bands::from(&[
+        Some(Band::new(BandKind::LowCut, low_cut, 0.707, 0.0)),
         band(BandKind::LowShelf, 200.0, 0.707, warmth),
         band(BandKind::Bell, centre(mud_band), 1.4, fix(mud, 2.0, false)),
         band(BandKind::Bell, 3200.0, 1.0, fix(over(11, 12), 1.5, true)),
         // Over 12 dB short means the mic (or the call) cuts off there: lifting it adds only hiss.
         band(BandKind::HighShelf, 8000.0, 0.707, fix(air, 2.0, air > -12.0)),
-    ]
+    ][..])
 }
 
 /// How much louder (dB) the new EQ makes your voice than the old one, over some bands,
@@ -333,7 +359,7 @@ fn fit_eq(avg: &[f32; NB], low_cut: f32, notes_hz: Option<(f32, f32)>) -> [Optio
 fn eq_change(old: &Params, new: &Params, avg: &[f32; NB], bands: std::ops::RangeInclusive<usize>) -> f32 {
     let freqs: Vec<f32> = (0..NB).map(centre).collect();
     let curve = |p: &Params| match p.first(FxKind::Eq) {
-        Some(Slot { on: true, fx: Fx::Eq { bands }, .. }) => dsp::eq_curve(bands, &freqs),
+        Some(Slot { on: true, fx: Fx::Eq(t), .. }) => dsp::eq_curve(t, &[0.0; dsp::BANDS], &freqs),
         _ => vec![0.0; NB],
     };
     let (a, b) = (curve(old), curve(new));
@@ -350,6 +376,15 @@ fn hz(f: f32) -> String {
     if f >= 1000.0 { format!("{:.1} kHz", f / 1000.0) } else { format!("{f:.0} Hz") }
 }
 
+fn signed(v: f32) -> String {
+    format!("{v:+.1}").replace('-', "−").replace("+0.0", "0.0")
+}
+
+/// "+3.0 dB", "−3.0 dB" or "0.0 dB".
+pub fn signed_db(v: f32) -> String {
+    signed(v) + " dB"
+}
+
 /// One line per effect whose Smart setup settings differ, for the summary and Suggest.
 pub fn changes(old: &Params, new: &Params) -> Vec<String> {
     let mut out = Vec::new();
@@ -359,13 +394,13 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
             out.push(format!("{name}: {}", parts.join(" · ")));
         }
     };
-    let db = |what: &str, a: f32, b: f32| ((a - b).abs() >= 0.05).then(|| format!("{what}{a:+.1} → {b:+.1} dB"));
+    let db = |what: &str, a: f32, b: f32| ((a - b).abs() >= 0.05).then(|| format!("{what}{} → {}", signed(a), signed_db(b)));
     // The same names as the steps in the app (main.rs Node::title), in plain words.
-    line("Your mic", &[db("gain ", old.input_gain_db, new.input_gain_db)]);
+    line("Microphone", &[db("gain ", old.input_gain_db, new.input_gain_db)]);
     let strength = (old.denoise_strength != new.denoise_strength)
         .then(|| format!("strength {:.0}% → {:.0}%", old.denoise_strength * 100.0, new.denoise_strength * 100.0));
     line("Noise removal", &[strength]);
-    line("Mute between words", &[db("mutes below ", old.gate_threshold_db, new.gate_threshold_db)]);
+    line("Gate", &[db("mutes below ", old.gate_threshold_db, new.gate_threshold_db)]);
     if let Some(new_bands) = new.bands().filter(|&b| old.bands() != Some(b)) {
         let bands: Vec<String> = new_bands
             .iter()
@@ -373,24 +408,25 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
             .map(|b| match b.kind {
                 BandKind::LowCut => format!("low cut {}", hz(b.freq)),
                 BandKind::HighCut => format!("high cut {}", hz(b.freq)),
-                BandKind::LowShelf => format!("{:+.1} dB below {}", b.gain_db, hz(b.freq)),
-                BandKind::HighShelf => format!("{:+.1} dB above {}", b.gain_db, hz(b.freq)),
-                BandKind::Bell => format!("{:+.1} dB at {}", b.gain_db, hz(b.freq)),
+                BandKind::LowShelf => format!("{} below {}", signed_db(b.gain_db), hz(b.freq)),
+                BandKind::HighShelf => format!("{} above {}", signed_db(b.gain_db), hz(b.freq)),
+                BandKind::Bell => format!("{} at {}", signed_db(b.gain_db), hz(b.freq)),
                 BandKind::Notch => format!("notch at {}", hz(b.freq)),
+                _ => format!("{} at {}", b.kind.name().to_lowercase(), hz(b.freq)),
             })
             .collect();
-        line("Tone", &[Some(bands.join(", "))]);
+        line("EQ", &[Some(bands.join(", "))]);
     }
     // The rack's first of each kind, as Smart setup sets them.
     let deess = |p: &Params| match p.first(FxKind::Deess) {
-        Some(Slot { fx: Fx::Deess { threshold_db }, .. }) => Some(*threshold_db),
+        Some(Slot { fx: Fx::Deess(d), .. }) if !d.relative => Some(d.threshold_db),
         _ => None,
     };
     if let (Some(a), Some(b)) = (deess(old), deess(new)) {
-        line("Soften S sounds", &[db("starts at ", a, b)]);
+        line("De-esser", &[db("starts at ", a, b)]);
     }
     let warmth = |p: &Params| match p.first(FxKind::Warmth) {
-        Some(Slot { on, fx: Fx::Warmth { amount }, .. }) => Some((*on, *amount)),
+        Some(Slot { on, fx: Fx::Warmth(w), .. }) => Some((*on, w.amount)),
         _ => None,
     };
     if let (Some(a), Some((on, amount))) = (warmth(old), warmth(new)) {
@@ -398,24 +434,24 @@ pub fn changes(old: &Params, new: &Params) -> Vec<String> {
     }
     if let (Some(a), Some(b)) = (old.comp(), new.comp()) {
         let ratio = (a.ratio != b.ratio).then(|| format!("strength {:.0}:1 → {:.0}:1", a.ratio, b.ratio));
-        line("Tame loud parts", &[db("starts at ", a.threshold_db, b.threshold_db), ratio, db("boost after ", a.makeup_db, b.makeup_db)]);
+        line("Compressor", &[db("starts at ", a.threshold_db, b.threshold_db), ratio, db("boost after ", a.makeup_db, b.makeup_db)]);
     }
     line("Loudness", &[db("", old.output_gain_db, new.output_gain_db)]);
     out
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A frame of a voice that matches the speech target exactly, at `level` dB.
-    fn take(level: f32, comp: f32, deess: f32) -> Take {
+    pub(crate) fn take(level: f32, comp: f32, deess: f32) -> Take {
         let bands = std::array::from_fn(|b| speech_at(centre(b)) - 60.0);
-        Take { level, peak: level + 12.0, agc: 0.0, deess, comp, pitch: Some(120.0), bands }
+        Take { level, loud: level, peak: level + 12.0, agc: 0.0, deess, comp, pitch: Some(120.0), bands }
     }
 
     /// A room `level` dB loud after noise removal, with no rumble in its spectrum.
-    fn quiet(level: f32) -> Vec<Quiet> {
+    pub(crate) fn quiet(level: f32) -> Vec<Quiet> {
         vec![Quiet { level, peak: level + 10.0, bands: [-120.0; NB] }; 60]
     }
 
@@ -442,6 +478,25 @@ mod tests {
         assert!(analyse(&Params::default(), &quiet(-70.0), &vec![take(-34.0, -20.0, -40.0); 20]).is_err());
     }
 
+    /// A cough of a second in the 2.5 s of room changes nothing, wherever it is. Keys all the time do.
+    #[test]
+    fn one_short_sound_is_not_the_room() {
+        let talk = vec![take(-26.0, -20.0, -40.0); 200];
+        let with = |loud: &dyn Fn(usize) -> bool| {
+            let mut room = [quiet(-70.0), quiet(-70.0)].concat();
+            for (_, q) in room.iter_mut().enumerate().filter(|(i, _)| loud(*i)) {
+                *q = Quiet { level: -45.0, peak: -30.0, bands: [-40.0; NB] };
+            }
+            analyse(&Params::default(), &room, &talk).unwrap().params
+        };
+        let none = with(&|_| false);
+        for from in [0, 40, 90] {
+            assert!(with(&|i| (from..from + 30).contains(&i)) == none, "from look {from} on");
+        }
+        let keys = with(&|i| i % 6 == 0);
+        assert!(keys.gate_threshold_db > none.gate_threshold_db && keys.denoise_strength > none.denoise_strength);
+    }
+
     #[test]
     fn gain_never_takes_the_loudest_peaks_within_12_db_of_clipping() {
         // A quiet average (would want +14 dB) with sharp peaks at -10 dBFS: only -2 dB allowed.
@@ -456,9 +511,9 @@ mod tests {
 
     #[test]
     fn your_eq_stays_and_only_the_low_cut_moves() {
-        let bell = Band { kind: BandKind::Bell, freq: 300.0, gain_db: 2.5, q: 1.0, on: true };
-        let cut = Band { kind: BandKind::LowCut, freq: 170.0, gain_db: 0.0, q: 0.707, on: true };
-        let mine = Params::default().with_bands([Some(cut), Some(bell), None, None, None]);
+        let bell = Band::new(BandKind::Bell, 300.0, 1.0, 2.5);
+        let cut = Band::new(BandKind::LowCut, 170.0, 0.707, 0.0);
+        let mine = Params::default().with_bands(&[Some(cut), Some(bell)]);
         let talk = vec![take(-22.0, -20.0, -40.0); 200];
 
         // Quiet room: the low cut comes down from 170 to under your lowest notes (90 Hz), where
@@ -528,6 +583,7 @@ mod tests {
         /// use, and shows each frame's meters from the second time.
         fn play(x: &[f32], p: &Params, mut each: impl FnMut(usize, &dsp::Meters)) {
             let (mut chain, prof) = (dsp::Chain::default(), dsp::Profiles::default());
+            chain.viz = true;
             for pass in 0..2 {
                 for (i, f) in x.to_vec().chunks_exact_mut(dsp::FRAME).enumerate() {
                     chain.process(p, &prof, f);
@@ -542,18 +598,16 @@ mod tests {
         let ch = u16::from_le_bytes([bytes[22], bytes[23]]) as usize;
         let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
         let voice: Vec<f32> = bytes[data..].chunks_exact(2 * ch).map(|f| i16::from_le_bytes([f[0], f[1]]) as f32 / 32768.0).collect();
-        let band = |kind, freq, gain_db, q| Some(Band { kind, freq, gain_db, q, on: true });
-        let tuned = Params { input_gain_db: 16.0, agc_target_db: -14.0, ..Params::default() }.with_bands([
+        let band = |kind, freq, gain_db, q| Some(Band::new(kind, freq, q, gain_db));
+        let tuned = Params { input_gain_db: 16.0, agc_target_db: -14.0, ..Params::default() }.with_bands(&[
             band(BandKind::LowCut, 165.0, 0.0, 0.707),
             band(BandKind::Bell, 300.0, 2.5, 1.0),
             band(BandKind::HighShelf, 4271.0, 3.0, 0.707),
-            None,
-            None,
         ]);
         // As saved when a real Smart setup measured voice -45 dB RMS at +16 dB input gain.
         let mut quiet_input = Params { input_gain_db: 16.0, gate_threshold_db: -74.0, agc_target_db: -14.0, output_gain_db: 4.0, ..Params::default() }
-            .with_bands([band(BandKind::LowCut, 170.0, 0.0, 0.707), None, None, band(BandKind::Bell, 3200.0, 1.0, 1.0), None]);
-        *quiet_input.deess_threshold_mut().unwrap() = -23.0;
+            .with_bands(&[band(BandKind::LowCut, 170.0, 0.0, 0.707), None, None, band(BandKind::Bell, 3200.0, 1.0, 1.0)]);
+        quiet_input.deess_mut().unwrap().threshold_db = -23.0;
         quiet_input.comp_mut().unwrap().threshold_db = -14.0;
         // Name, settings, voice and noise level (dB), rumble.
         let runs = [
@@ -587,7 +641,7 @@ mod tests {
                     quiet.push(Quiet { level: m.gate_level_db, peak: m.in_db, bands: m.bands_db });
                 } else if i >= 300 && m.vad >= 0.5 {
                     let (level, peak, agc, deess, comp) = (m.gate_level_db, m.in_db, m.agc_db, m.fx[deess_at].level_db, m.fx[comp_at].level_db);
-                    talk.push(Take { level, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
+                    talk.push(Take { level, loud: m.loud_db, peak, agc, deess, comp, pitch: m.pitch_hz, bands: m.bands_db });
                 }
             });
             let mut o = analyse(&base, &quiet, &talk).unwrap();

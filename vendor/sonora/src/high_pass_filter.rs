@@ -2,7 +2,8 @@
 //!
 //! Ported from `modules/audio_processing/high_pass_filter.h/cc`.
 
-use sonora_common_audio::cascaded_biquad_filter::{BiQuadCoefficients, CascadedBiQuadFilter};
+// MicClean patch: sonora-aec3's version of the filter, built for FMA.
+use sonora_aec3::cascaded_biquad_filter::{BiQuadCoefficients, CascadedBiQuadFilter};
 
 use crate::audio_buffer::AudioBuffer;
 
@@ -83,7 +84,7 @@ impl HighPassFilter {
     pub fn new(sample_rate_hz: i32, num_channels: usize) -> Self {
         let coefficients = choose_coefficients(sample_rate_hz);
         let filters = (0..num_channels)
-            .map(|_| CascadedBiQuadFilter::new(coefficients))
+            .map(|_| CascadedBiQuadFilter::new(&[coefficients]))
             .collect();
         Self {
             sample_rate_hz,

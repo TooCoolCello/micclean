@@ -7,7 +7,7 @@
 //! On a Mac, one-click updates wait for the `mac-updates` feature (off until they've been tried
 //! on a Mac; build-mac.sh turns it on with MICCLEAN_MAC_UPDATES=1). Without it a Mac copy in
 //! Applications does what 0.11 did: it asks GitHub for the newest release, and Download opens
-//! that release's MicClean.dmg in the browser (`dmg`).
+//! that release's Tacet.dmg in the browser (`dmg`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ONE_CLICK: bool = cfg!(any(windows, feature = "mac-updates"));
 /// What updating does, after "You have 0.x.y."
 pub const HOW: &str = if ONE_CLICK {
-    "Updating closes MicClean for a few seconds, so your voice drops out briefly."
+    "Updating closes Tacet for a few seconds, so your voice drops out briefly."
 } else {
     "Download it, then drag it into Applications over this one."
 };
@@ -30,7 +30,7 @@ static RESTARTED: AtomicBool = AtomicBool::new(false);
 
 /// Velopack's start-up work; the first thing in main. Its installer and updater run this exe
 /// with --veloapp-* arguments at install, update and uninstall time, and this answers them and
-/// exits. A downloaded update is only applied when MicClean asks (`install`), never on its own
+/// exits. A downloaded update is only applied when Tacet asks (`apply`), never on its own
 /// at start-up: plugin hosts are copies of this exe too, and one must never restart the app.
 pub fn startup() {
     let mut app = VelopackApp::build().set_auto_apply_on_startup(false).on_restarted(|_| RESTARTED.store(true, Ordering::Relaxed));
@@ -56,8 +56,16 @@ pub struct Release {
 #[derive(Clone, Debug)]
 enum Get {
     Velopack(Arc<UpdateInfo>),
-    /// The release's MicClean.dmg, for the browser (a Mac without one-click updates).
+    /// The release's Tacet.dmg, for the browser (a Mac without one-click updates).
     Browser(String),
+}
+
+#[cfg(test)]
+impl Release {
+    /// One that leads nowhere, to look at the window that offers it.
+    pub fn sample(version: &str) -> Self {
+        Self { version: version.into(), get: Get::Browser(String::new()) }
+    }
 }
 
 impl PartialEq for Release {
@@ -73,8 +81,9 @@ pub enum State {
     Checking,
     UpToDate,
     Available(Release),
-    /// Downloading the update.
-    Installing,
+    Downloading,
+    /// Downloaded: it goes in with [Updater::apply].
+    Ready(Release),
     /// Velopack's updater is waiting for this copy to close, so it can be replaced.
     Restarting,
     Failed(String),
@@ -117,12 +126,13 @@ impl Updater {
         if let Ok(mut st) = self.state.lock() {
             *st = s;
         }
+        crate::wake();
     }
 
     /// Asks the update feed for the newest release, in the background. No-op while one is in
     /// flight.
     pub fn check(&self) {
-        if !self.installed || matches!(self.state(), State::Checking | State::Installing | State::Restarting) {
+        if !self.installed || matches!(self.state(), State::Checking | State::Downloading | State::Ready(_) | State::Restarting) {
             return;
         }
         self.set(State::Checking);
@@ -146,38 +156,46 @@ impl Updater {
         });
     }
 
-    /// Downloads the update, then hands it to Velopack's updater. The state turns `Restarting`:
-    /// this copy then closes itself (saving your settings), and the updater swaps the new
-    /// version in and starts it, back in the tray if `minimized`. If the swap fails, the
-    /// updater starts this version again.
-    pub fn install(&self, rel: Release, minimized: bool) {
+    /// Downloads the update in the background, and nothing more: that can take minutes, and by
+    /// then you may be talking. The state turns `Ready`. No-op once under way.
+    pub fn download(&self, rel: Release) {
+        if matches!(self.state(), State::Downloading | State::Ready(_) | State::Restarting) {
+            return;
+        }
         let info = match &rel.get {
             Get::Velopack(info) => info.clone(),
             Get::Browser(url) => return crate::os::open(url),
         };
         let Some(um) = self.um.clone() else { return };
-        if matches!(self.state(), State::Installing | State::Restarting) {
-            return;
-        }
-        self.set(State::Installing);
+        self.set(State::Downloading);
         let me = self.clone();
         std::thread::spawn(move || {
-            me.set(match download_and_apply(&um, &info, minimized) {
-                Ok(()) => State::Restarting,
-                Err(e) => State::Failed(e),
+            me.set(match um.download_updates(&info, None) {
+                Ok(()) => State::Ready(rel),
+                Err(e) => State::Failed(format!("couldn't download it: {e}")),
             });
         });
     }
-}
 
-fn download_and_apply(um: &UpdateManager, info: &UpdateInfo, minimized: bool) -> Result<(), String> {
-    um.download_updates(info, None).map_err(|e| format!("couldn't download it: {e}"))?;
-    // Noted before the updater runs, so not even one that dies silently gets retried forever.
-    let target = &info.TargetFullRelease;
-    std::fs::write(attempt_file(), &target.Version).map_err(|e| format!("couldn't note the update: {e}"))?;
-    let args: &[&str] = if minimized { &["--minimized"] } else { &[] };
-    um.wait_exit_then_apply_updates(target, true, true, args)
-        .map_err(|e| format!("couldn't start the updater: {e}"))
+    /// Hands a downloaded update to Velopack's updater. The state turns `Restarting`: this copy
+    /// then closes itself (saving your settings), and the updater swaps the new version in and
+    /// starts it, back in the tray if `minimized`. If the swap fails, the updater starts this
+    /// version again.
+    pub fn apply(&self, rel: &Release, minimized: bool) {
+        self.set(match self.start_updater(rel, minimized) {
+            Ok(()) => State::Restarting,
+            Err(e) => State::Failed(e),
+        });
+    }
+
+    fn start_updater(&self, rel: &Release, minimized: bool) -> Result<(), String> {
+        let (Some(um), Get::Velopack(info)) = (&self.um, &rel.get) else { return Err("this copy can't update itself".into()) };
+        // Noted before the updater runs, so not even one that dies silently gets retried forever.
+        let target = &info.TargetFullRelease;
+        std::fs::write(attempt_file(), &target.Version).map_err(|e| format!("couldn't note the update: {e}"))?;
+        let args: &[&str] = if minimized { &["--minimized"] } else { &[] };
+        um.wait_exit_then_apply_updates(target, true, true, args).map_err(|e| format!("couldn't start the updater: {e}"))
+    }
 }
 
 /// The version the last update tried to install. It stays until this copy is that version,
@@ -197,7 +215,7 @@ pub fn failed_version() -> Option<String> {
 }
 
 /// The 0.11 way, for a Mac without one-click updates: GitHub's newest release, if it's newer, and
-/// its MicClean.dmg. curl ships with macOS, so no HTTP library is linked in for this.
+/// its Tacet.dmg. curl ships with macOS, so no HTTP library is linked in for this.
 // ponytail: compiled on Windows too, unused there, so its tests run on every build.
 #[cfg_attr(windows, allow(dead_code))]
 mod dmg {
@@ -205,13 +223,13 @@ mod dmg {
     use serde::Deserialize;
 
     const REPO: &str = "TooCoolCello/micclean";
-    const DMG: &str = "MicClean.dmg";
+    const DMG: &str = "Tacet.dmg";
 
     pub fn latest() -> Result<Option<Release>, String> {
         let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
         let out = std::process::Command::new("/usr/bin/curl")
             .args(["--silent", "--show-error", "--fail", "--location", "--connect-timeout", "30", "--max-time", "120"])
-            .args(["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: MicClean", &url])
+            .args(["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: Tacet", &url])
             .output()
             .map_err(|e| format!("couldn't run curl: {e}"))?;
         if out.status.success() {

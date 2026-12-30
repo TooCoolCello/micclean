@@ -52,6 +52,12 @@ pub fn run(settings_dir: &Path) {
         }
         return;
     }
+    // 0.13 and older can't read what this version saves: their last file stays for good, to go back
+    // to (it goes in as data/app.ron). `gate_mode` is in every save since.
+    let before = dir.with_file_name("settings-before-0.14.ron");
+    if !text.contains("gate_mode") && !before.exists() {
+        let _ = fs::write(&before, &text);
+    }
     if saved.last().and_then(|p| fs::read_to_string(p).ok()).as_deref() == Some(text.as_str()) {
         return;
     }
@@ -110,7 +116,7 @@ fn write_safely(file: &Path, text: &str) -> std::io::Result<()> {
     fs::rename(&tmp, file)
 }
 
-/// The MicClean settings in a settings file, a backup or one a friend sent, if it is one.
+/// The Tacet settings in a settings file, a backup or one a friend sent, if it is one.
 pub fn settings_in(text: &str) -> Option<String> {
     ron::from_str::<HashMap<String, String>>(text).ok()?.remove(eframe::APP_KEY)
 }
@@ -149,6 +155,7 @@ mod tests {
         let kept = backups(&backup_dir(&data));
         assert_eq!(kept.len(), KEEP);
         assert_eq!(fs::read_to_string(kept.last().unwrap()).unwrap(), good(11));
+        assert_eq!(fs::read_to_string(root.join("settings-before-0.14.ron")).unwrap(), good(0), "the old version's file stays as it was");
 
         fs::write(data.join("app.ron"), "{\"app\":\"settings 12").unwrap(); // cut off mid-save
         run(&data);

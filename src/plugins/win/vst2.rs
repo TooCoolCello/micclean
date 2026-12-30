@@ -213,17 +213,21 @@ pub unsafe fn make(lib: &Lib, uid: &str) -> Result<Effect, String> {
     Ok(e)
 }
 
-/// (uid, name, vendor) of each effect in the library: the plugin itself, or for a shell
-/// (Waves' WaveShell), each plugin inside.
+/// The uid, name and vendor of an effect.
+type About = (String, String, String);
+
+/// The effects in the library, and whether it is a shell (Waves' WaveShell): then these are the
+/// plugins inside, or none if nothing is installed for it yet.
 ///
 /// # Safety
 /// `lib` is a loaded VST2 library.
-pub unsafe fn list(lib: &Lib) -> Result<Vec<(String, String, String)>, String> {
+pub unsafe fn list(lib: &Lib) -> Result<(Vec<About>, bool), String> {
     let e = unsafe { make(lib, "")? };
     let a = e.get();
     let vendor = unsafe { e.text(GET_VENDOR_STRING) };
     let mut out = Vec::new();
-    if unsafe { e.call(GET_PLUG_CATEGORY, 0, 0, null_mut(), 0.0) } == CATEGORY_SHELL {
+    let shell = unsafe { e.call(GET_PLUG_CATEGORY, 0, 0, null_mut(), 0.0) } == CATEGORY_SHELL;
+    if shell {
         loop {
             let mut b = [0u8; 256];
             let id = unsafe { e.call(SHELL_GET_NEXT_PLUGIN, 0, 0, b.as_mut_ptr() as *mut c_void, 0.0) } as i32;
@@ -242,7 +246,7 @@ pub unsafe fn list(lib: &Lib) -> Result<Vec<(String, String, String)>, String> {
         out.push((a.unique_id.to_string(), name, vendor));
     }
     unsafe { e.call(CLOSE, 0, 0, null_mut(), 0.0) };
-    Ok(out)
+    Ok((out, shell))
 }
 
 /// Whether the plugin can run in Tacet: it processes in place (processReplacing).

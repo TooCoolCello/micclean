@@ -1,12 +1,12 @@
 //! VST3, VST2 (64-bit) and CLAP effect plugins in the rack.
 //!
-//! Searching runs each plugin file in a child copy of MicClean (`--scan-plugin`), so one that
+//! Searching runs each plugin file in a child copy of Tacet (`--scan-plugin`), so one that
 //! crashes or hangs costs that file, not the app. Each plugin in the rack runs in a child copy
 //! of its own too (`--plugin-host`, see the end of win.rs): a plugin that crashes or hangs
-//! ends only that process, and MicClean carries on without it. The audio thread gets each
+//! ends only that process, and Tacet carries on without it. The audio thread gets each
 //! plugin's `Proc` through the mailbox; the GUI talks to its process through `Host`.
 //!
-//! The host is Windows only so far. On a Mac the rack has MicClean's own effects, and a plugin
+//! The host is Windows only so far. On a Mac the rack has Tacet's own effects, and a plugin
 //! in a settings file from Windows stays off.
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +23,9 @@ pub use none::*;
 /// Whether this build can search for and run plugins.
 pub const SUPPORTED: bool = cfg!(windows);
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 pub enum Format {
+    #[default]
     Vst3,
     Clap,
     /// 64-bit only. Settings that hold one can't be read by builds before VST2 support.
@@ -49,7 +50,7 @@ impl Format {
 }
 
 /// One effect in a plugin file, as a search found it.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Info {
     pub format: Format,
     /// The DLL itself (inside a .vst3 bundle, the one for this machine).
@@ -70,20 +71,44 @@ pub struct Entry {
     /// The plugin's own settings, hex.
     pub state: String,
     /// It crashed or hung while it ran: it stays unloaded until "Try again". (Before plugins
-    /// had their own processes: it crashed MicClean.)
+    /// had their own processes: it crashed Tacet.)
     pub crashed: bool,
 }
 
 /// Each loaded plugin's audio half, by key, for the audio thread.
 pub type Procs = Vec<(u32, Arc<Mutex<Proc>>)>;
 
-/// A search in progress: files done of all, found count, current folder, then the effects found.
+/// Why the window of a plugin without one can't open.
+pub const NO_WINDOW: &str = "This plugin has no window";
+
+/// A plugin file as it was when a search opened it. One that is still just so isn't opened again:
+/// what it holds is in the saved list, or it holds nothing.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct File {
+    pub size: u64,
+    /// When it was last changed, in ms.
+    pub time: u64,
+    /// The way it was read (win::READER).
+    pub reader: u32,
+    /// Open it again next time all the same, after the search is done: it failed, or its list can
+    /// change while it doesn't.
+    pub again: bool,
+    pub format: Format,
+    pub path: PathBuf,
+}
+
+/// A search in progress: files opened of those that are new, the folder it is in, and the list (in
+/// any order) and the files as they are by now.
 #[derive(Default)]
 pub struct Search {
     pub progress: (usize, usize),
-    pub found_count: usize,
     pub current_dir: String,
-    pub found: Option<Vec<Info>>,
+    pub list: Vec<Info>,
+    pub files: Vec<File>,
+    /// The list or the files changed since this was last cleared.
+    pub news: bool,
+    /// All that is new is read. Files to open again can still change the list.
+    pub done: bool,
 }
 
 /// No plugin host: nothing is found and nothing loads.
@@ -132,10 +157,17 @@ mod none {
         }
         pub fn hide_all_docked_except(&mut self, _: Option<u32>) {}
         pub fn retry(&mut self, _: u32) {}
-        pub fn idle(&mut self) -> Vec<(u32, String)> {
+        pub fn put_away(&mut self) {}
+        pub fn warm_up(&mut self, _: std::collections::HashSet<PathBuf>) {}
+        pub fn read_ahead(&mut self, _: &std::path::Path) {}
+        pub fn window_ahead(&mut self, _: u32, _: Option<isize>, _: bool) {}
+        pub fn idle(&mut self, _: &mut [Entry]) -> Vec<(u32, String)> {
             Vec::new()
         }
-        pub fn store(&mut self, _: &mut [Entry]) {}
+        pub fn settling(&self) -> bool {
+            false
+        }
+        pub fn store(&mut self, _: &mut [Entry], _: std::time::Duration) {}
         pub fn shutdown(&mut self) {}
     }
 
@@ -143,16 +175,20 @@ mod none {
         Vec::new()
     }
 
-    pub fn search(_: Vec<PathBuf>) -> Arc<Mutex<Search>> {
-        Arc::new(Mutex::new(Search { progress: (0, 0), found_count: 0, current_dir: String::new(), found: Some(Vec::new()) }))
-    }
-
-    pub fn search_with_skip(_: Vec<PathBuf>, _: Vec<PathBuf>) -> Arc<Mutex<Search>> {
-        Arc::new(Mutex::new(Search { progress: (0, 0), found_count: 0, current_dir: String::new(), found: Some(Vec::new()) }))
+    pub fn search(_: Vec<PathBuf>, _: Vec<PathBuf>, list: Vec<Info>, files: Vec<File>) -> Arc<Mutex<Search>> {
+        Arc::new(Mutex::new(Search { list, files, done: true, ..Default::default() }))
     }
 
     pub fn pick_folder(_: Option<isize>) -> Option<PathBuf> {
         None
+    }
+
+    /// The Mac's own file picker, through its script runner.
+    pub fn pick_wav(_: Option<isize>) -> Option<PathBuf> {
+        let ask = r#"POSIX path of (choose file with prompt "Choose a recording" of type {"wav", "com.microsoft.waveform-audio"})"#;
+        let out = std::process::Command::new("/usr/bin/osascript").args(["-e", ask]).output().ok()?;
+        let path = String::from_utf8(out.stdout).ok()?;
+        Some(path.trim_end()).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
     pub fn scan_main(_: &[String]) {}

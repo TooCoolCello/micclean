@@ -1,13 +1,13 @@
-//! Dev-only: MICCLEAN_KEEP_CLIPS=1 (set when starting MicClean, off by default, nowhere in the
-//! UI) writes Smart setup's recording and each test recording to <data folder>\clips as
-//! 48 kHz mono float WAVs, for measuring the chain offline:
+//! Dev-only: MICCLEAN_KEEP_CLIPS=1 (set when starting Tacet, off by default, nowhere in the
+//! UI) writes what you read to Smart setup (long pauses closed up, 30 s at most) and each test
+//! recording to <data folder>\clips as 48 kHz mono float WAVs, for measuring the chain offline:
 //! - `<time>-<smart|test>-raw.wav`: the mic as the chain gets it (after echo cancellation,
-//!   before input gain), the clip MicClean itself keeps;
+//!   before input gain), the clip Tacet itself keeps;
 //! - `-clean.wav`: that clip rendered through the chain (dsp::render; echo cancellation isn't
 //!   in it), with Smart setup's chosen settings for a Smart setup clip;
-//! - `-mic.wav` and `-ref.wav`, while echo cancellation is on and both run at 48 kHz: the mic
-//!   before the echo canceller (before input gain) and the reference it was given, frame by
-//!   frame, so the canceller can be replayed;
+//! - `-mic.wav` and `-ref.wav` of a test recording, while echo cancellation is on and both run at
+//!   48 kHz: the mic before the echo canceller (before input gain) and the reference it was given,
+//!   frame by frame, so the canceller can be replayed;
 //! - `-params.ron`: the settings the clean one used.
 //!
 //! MICCLEAN_RECORD_SECS=<n> (only with keep-clips) makes the test recording n seconds long

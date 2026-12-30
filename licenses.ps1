@@ -1,4 +1,4 @@
-# Writes THIRD-PARTY-NOTICES.txt: the license files of every library compiled into MicClean,
+# Writes THIRD-PARTY-NOTICES.txt: the license files of every library compiled into Tacet,
 # read from cargo's local copy of each crate. The app shows it under Settings. Run it after
 # changing dependencies; build-installer.ps1 runs it before every release build.
 $ErrorActionPreference = 'Stop'
@@ -31,6 +31,9 @@ foreach ($platform in 'x86_64-pc-windows-msvc', 'aarch64-apple-darwin', 'x86_64-
     }
 }
 $shipped.Remove($root)
+# Only the tests use DeepFilterNet's library and nnnoiseless, but the weights in assets\dfn3.bin
+# and assets\rnnoise.bin are their models.
+$pkgs.Values | Where-Object name -in 'deep_filter', 'nnnoiseless' | ForEach-Object { $shipped[$_.id] = $true }
 $list = $shipped.Keys | ForEach-Object { $pkgs[$_] } | Sort-Object name, version
 
 function LicenseFiles($p) {
@@ -72,15 +75,17 @@ foreach ($p in $list) {
 $rule = '-' * 72
 $out = [Text.StringBuilder]::new()
 [void]$out.Append("Open-source licenses`n====================`n`n")
-[void]$out.Append("MicClean is built with the libraries below. Each license text appears once, after the`nlibraries it covers.`n")
+[void]$out.Append("Tacet is built with the libraries below. Each license text appears once, after`nthe libraries it covers.`n")
 # vpk adds Velopack's own installer and updater programs; they come under the velopack crate's license.
-[void]$out.Append("`nThe installer and updater (Setup, Update.exe, UpdateMac) are Velopack's (velopack.io),`nunder the same license as the velopack library below.`n")
+[void]$out.Append("`nThe installer and updater (Setup, Update.exe, UpdateMac) are Velopack's`n(velopack.io), under the same license as the velopack library below.`n")
+# assets\follow.bin is weights too, learned from these voices (tools\follow\make.py).
+[void]$out.Append("`nTacet follows you reading Smart setup's text with a small network of its own. It`nlearned what speech sounds like from synthetic voices only, no recording is part of`nTacet: Piper's libritts and vctk voices (github.com/rhasspy/piper), which were trained`non LibriTTS (Heiga Zen and others, 2019), the VCTK Corpus (Christophe Veaux, Junichi`nYamagishi and others, University of Edinburgh) and Hi-Fi TTS (Evelina Bakhturina and`nothers, 2021), all under CC BY 4.0 (creativecommons.org/licenses/by/4.0).`n")
 foreach ($e in $texts.GetEnumerator()) {
     [void]$out.Append("`n$rule`n$($e.Value -join ', ')`n$rule`n`n$($e.Key)`n")
 }
 if ($bare) {
     # No license file anywhere in their packages: their copyright and the standard text instead.
-    [void]$out.Append("`n$rule`nThese libraries ship no license file. They are used under the MIT License below (or,`nwhere MIT isn't offered, the Apache License 2.0 text above).`n$rule`n`n")
+    [void]$out.Append("`n$rule`nThese libraries ship no license file. They are used under the MIT License below`n(or, where MIT isn't offered, the Apache License 2.0 text above).`n$rule`n`n")
     foreach ($p in $bare) {
         $by = if ($p.authors) { "Copyright (c) $($p.authors -join ', ')" } else { "Copyright (c) its authors ($(RepoRoot $p))" }
         [void]$out.Append("$($p.name) $($p.version) ($($p.license)): $by`n")

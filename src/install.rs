@@ -37,7 +37,7 @@ fn start_link() -> Result<PathBuf, String> {
     Ok(env_path("APPDATA")?.join(r"Microsoft\Windows\Start Menu\Programs").join(format!("{}.lnk", crate::os::NAME)))
 }
 
-/// Where Velopack's setup puts MicClean: %LOCALAPPDATA%\<pack id>\current.
+/// Where Velopack's setup puts Tacet: %LOCALAPPDATA%\<pack id>\current.
 pub fn velopack_exe() -> Result<PathBuf, String> {
     Ok(env_path("LOCALAPPDATA")?.join(crate::os::NAME).join("current").join(EXE))
 }
@@ -115,10 +115,10 @@ pub fn setup_started() -> PathBuf {
     update_dir().join("started")
 }
 
-/// Closes MicClean before it's replaced. `wait_pid` is an updating copy, which closes itself;
+/// Closes Tacet before it's replaced. `wait_pid` is an updating copy, which closes itself;
 /// without it (setup run by hand, or by an updater from before 0.7.0) any copy running from
 /// the install folder is closed. Done before anything else, so even a setup that fails at once
-/// starts MicClean again only after the old copy is gone.
+/// starts Tacet again only after the old copy is gone.
 pub fn close_running(wait_pid: Option<u32>) {
     let Ok(exe) = install_dir().map(|d| d.join(EXE)) else { return };
     match wait_pid {
@@ -168,7 +168,7 @@ fn wait_for_exit(pid: u32, exe: &Path) {
 ///
 /// The new exe goes in beside the old one and is swapped in by renaming, and is undone if it
 /// fails: a full disk or a locked file leaves the working copy in place. The shortcut and the
-/// Settings -> Apps entry are extras: if those fail, the returned notes say so, and MicClean is
+/// Settings -> Apps entry are extras: if those fail, the returned notes say so, and Tacet is
 /// still installed.
 pub fn install(exe_bytes: &[u8]) -> Result<(PathBuf, Vec<String>), String> {
     let dir = install_dir()?;
@@ -177,7 +177,7 @@ pub fn install(exe_bytes: &[u8]) -> Result<(PathBuf, Vec<String>), String> {
     let made = start_link().is_ok_and(|link| {
         powershell(&format!(
             "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({}); $s.TargetPath = {}; $s.WorkingDirectory = {}; \
-             $s.IconLocation = {}; $s.Description = 'MicClean mic cleaner'; $s.Save()",
+             $s.IconLocation = {}; $s.Description = 'Tacet mic cleaner'; $s.Save()",
             q(&link),
             q(&exe),
             q(&dir),
@@ -190,7 +190,7 @@ pub fn install(exe_bytes: &[u8]) -> Result<(PathBuf, Vec<String>), String> {
 
     let exe_s = exe.to_string_lossy().to_string();
     let values = [
-        ("DisplayName", "REG_SZ", crate::os::NAME.to_string()),
+        ("DisplayName", "REG_SZ", crate::os::NAME.replace("MicClean", "Tacet")),
         ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION").to_string()),
         ("InstallLocation", "REG_SZ", dir.to_string_lossy().to_string()),
         ("DisplayIcon", "REG_SZ", format!("{exe_s},0")),
@@ -200,7 +200,7 @@ pub fn install(exe_bytes: &[u8]) -> Result<(PathBuf, Vec<String>), String> {
         ("EstimatedSize", "REG_DWORD", (exe_bytes.len() / 1024).to_string()),
     ];
     if !values.iter().all(|(name, kind, data)| reg(&["add", &uninstall_key(), "/v", name, "/t", kind, "/d", data, "/f"])) {
-        notes.push("couldn't add MicClean to Settings -> Apps".to_string());
+        notes.push("couldn't add Tacet to Settings -> Apps".to_string());
     }
     // "Start with Windows" was on for an older copy: point it at this one.
     if reg(&["query", RUN_KEY, "/v", crate::os::NAME]) {
@@ -234,17 +234,17 @@ fn swap(dir: &Path, exe_bytes: &[u8]) -> Result<PathBuf, String> {
 /// Runs from the installed exe (Settings -> Apps -> Uninstall). A running exe can't delete
 /// itself, so a hidden PowerShell waits for this process to exit and then removes it.
 pub fn uninstall(silent: bool) {
-    const TITLE: &str = "Uninstall MicClean";
+    const TITLE: &str = "Uninstall Tacet";
     let Ok(dir) = install_dir() else { return };
     let exe = dir.join(EXE);
     // Never delete anything unless this really is the installed copy (not a dev build folder).
     if std::env::current_exe().ok().as_deref() != Some(exe.as_path()) {
         if !silent {
-            info(TITLE, "This copy of MicClean isn't the installed one, so there is nothing to uninstall here.");
+            info(TITLE, "This copy of Tacet isn't the installed one, so there is nothing to uninstall here.");
         }
         return;
     }
-    if !silent && !ask(TITLE, "Remove MicClean from this PC?") {
+    if !silent && !ask(TITLE, "Remove Tacet from this PC?") {
         return;
     }
     let wipe = !silent
@@ -286,7 +286,7 @@ pub fn uninstall(silent: bool) {
         .stderr(Stdio::null())
         .spawn();
     if !silent {
-        info(TITLE, "MicClean was removed.");
+        info(TITLE, "Tacet was removed.");
     }
 }
 
@@ -315,8 +315,8 @@ pub fn before_uninstall() {
 
 /// Clears out the install from before Velopack, run by a Velopack copy (`new_exe`) at each
 /// start while there is one. Its Start menu shortcut, Settings -> Apps entry and Start with
-/// Windows value go only while they still point at the old exe: Velopack's own shortcut and
-/// Apps entry have the same names, and may already have replaced them. "Start with Windows"
+/// Windows value go only while they still point at the old exe: Velopack's own Apps
+/// entry has the same key, and may already have replaced it. "Start with Windows"
 /// moves to `new_exe`. Settings live in %APPDATA% and are kept. What's left (a file still in
 /// use) goes at the next start. Returns what it did, for the log.
 pub fn remove_legacy(new_exe: &Path) -> Vec<String> {

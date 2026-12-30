@@ -1,8 +1,8 @@
 name: Release
 
 # Push a tag like v0.2.0 to build and publish a release: the Windows setup and update feed
-# (Velopack: MicClean-win-Setup.exe, releases.win.json and its packages) and the Mac disk image
-# (MicClean.dmg). The tag has to match the version in Cargo.toml, because the packages carry that
+# (Velopack: Tacet-Setup.exe, releases.win.json and its packages) and the Mac disk image
+# (Tacet.dmg). The tag has to match the version in Cargo.toml, because the packages carry that
 # version. v0.12.0 also publishes the bridge from 0.11 and older on Windows (MicClean-Setup.exe);
 # no other version does.
 #
@@ -11,7 +11,7 @@ name: Release
 # the publish job runs for a pushed tag only, never for a run started by hand.
 #
 # No Mac update feed until one-click updates have been tried on a Mac: the Mac build leaves
-# MICCLEAN_MAC_UPDATES unset (see build-mac.sh), so it makes only MicClean.dmg.
+# MICCLEAN_MAC_UPDATES unset (see build-mac.sh), so it makes only Tacet.dmg.
 on:
   push:
     tags: ["v*"]
@@ -58,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           Move-Item dist\MicClean-Setup.exe dist\releases\
-          foreach ($f in 'MicClean-win-Setup.exe', 'MicClean-Setup.exe') {
+          foreach ($f in 'Tacet-Setup.exe', 'MicClean-Setup.exe') {
             $h = (Get-FileHash dist\releases\$f -Algorithm SHA256).Hash.ToLower()
             "$h  $f" | Out-File -Encoding ascii dist\releases\$f.sha256
           }
@@ -88,9 +88,12 @@ jobs:
       - name: Checksum
         run: |
           mkdir -p dist/releases
-          mv dist/MicClean.dmg dist/releases/
+          mv dist/Tacet.dmg dist/releases/
           cd dist/releases
-          shasum -a 256 MicClean.dmg > MicClean.dmg.sha256
+          # Mac copies up to 0.13.0 look for exactly MicClean.dmg in the latest release: needed
+          # until nobody runs those any more.
+          cp Tacet.dmg MicClean.dmg
+          for f in Tacet.dmg MicClean.dmg; do shasum -a 256 "$f" > "$f.sha256"; done
 
       - uses: actions/upload-artifact@v4
         with:

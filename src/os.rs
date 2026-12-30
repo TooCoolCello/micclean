@@ -15,6 +15,10 @@ pub const NAME: &str = if TEST_FEED.is_some() { "MicCleanTest" } else { "MicClea
 /// %APPDATA%\MicClean on Windows, ~/Library/Application Support/MicClean on a Mac: the log,
 /// backups and update notes. The settings live in its data folder.
 pub fn app_dir() -> PathBuf {
+    if cfg!(test) {
+        // Tests never touch the settings, backups or log of the copy on this PC.
+        return std::env::temp_dir().join("tacet-tests");
+    }
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
     #[cfg(not(windows))]
@@ -23,7 +27,7 @@ pub fn app_dir() -> PathBuf {
 }
 
 /// Where eframe keeps app.ron. eframe's own choice is this on Windows but the bare app folder
-/// on a Mac; MicClean uses the data folder on both, so the backups folder sits beside it.
+/// on a Mac; Tacet uses the data folder on both, so the backups folder sits beside it.
 pub fn settings_dir() -> PathBuf {
     app_dir().join("data")
 }
@@ -37,7 +41,10 @@ mod imp {
     pub const SET_48K: &str = "In Sound settings, set it to 48000 Hz under Properties → Advanced.";
     pub const AUTOSTART: &str = "Start with Windows";
     pub const TRAY: &str = "tray";
-    pub const THIS_PC: &str = "this PC";
+    /// Keys as the keyboard has them.
+    pub const CMD: &str = "Ctrl";
+    pub const MOVE_UP: &str = "Alt+Up";
+    pub const MOVE_DOWN: &str = "Alt+Down";
 
     /// One copy per Windows session: a named mutex in the session's own (Local\) namespace, so
     /// another Windows user (fast user switching, Remote Desktop) runs their own copy. The first
@@ -81,6 +88,29 @@ mod imp {
     /// Windows' classic Sound dialog, where Properties → Advanced sets a device's rate.
     pub fn sound_settings() {
         let _ = Command::new(crate::install::windows_exe(crate::install::CONTROL)).arg("mmsys.cpl").spawn();
+    }
+
+    /// How many pixels wide the tray draws its icons.
+    pub fn tray_px() -> u32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        // SAFETY: only reads a number.
+        unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32
+    }
+
+    /// Windows' accent colour (Settings, Personalization, Colors) as its own apps use it: a light
+    /// shade in dark mode, a dark one in light.
+    pub fn accent() -> Option<[u32; 2]> {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, value) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"), wide("AccentPalette"));
+        // Eight colours, light to dark, as red, green, blue and a spare byte.
+        let (mut c, mut size) = ([0u8; 32], 32u32);
+        // SAFETY: NUL-terminated names, and at most `size` bytes written into `c`.
+        let e = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), c.as_mut_ptr().cast(), &mut size)
+        };
+        let shade = |i: usize| u32::from_be_bytes([0, c[i * 4], c[i * 4 + 1], c[i * 4 + 2]]);
+        (e == 0 && size == 32).then(|| [shade(1), shade(4)])
     }
 
     /// "Start with Windows" = a value under the per-user Run key, written with reg.exe.
@@ -138,24 +168,30 @@ mod imp {
     /// The free virtual cable Discord listens to.
     pub mod cable {
         pub const NAME: &str = "VB-Cable";
-        /// The end MicClean sends to: a device name containing this.
+        /// Part of the name of the end Tacet sends to.
         pub const SEND: &str = "CABLE Input";
         /// The end Discord uses as its mic.
         pub const MIC: &str = "CABLE Output";
         pub const FOUND: &str = "VB-Cable is installed";
-        pub const MISSING: &str = "VB-Cable isn't installed (free)";
+        pub const MISSING: &str = "VB-Cable isn't installed";
+        pub const MISSING_NOTE: &str = "Other apps hear Tacet through it. It's free";
         pub const GET: &str = "Get VB-Cable";
         const URL: &str = "https://vb-audio.com/Cable/";
         /// Steps for connecting your voice app in Setup.
         pub const STEPS: &[&str] = &[
             "1. In your voice or recording app, set Input Device to CABLE Output.",
             "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
-            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet mutes between words.",
+            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet's Gate mutes between words.",
             "4. In Windows Sound settings, set CABLE Input and CABLE Output to 48000 Hz (Properties → Advanced).",
             "5. Windows Settings → System → Sound → your mic: Audio enhancements off.",
         ];
 
-        /// Either end, also when renamed in Windows: as a mic, MicClean would hear itself.
+        /// The end Tacet sends to.
+        pub fn is_send(name: &str) -> bool {
+            name.contains(SEND)
+        }
+
+        /// Either end, also when renamed in Windows: as a mic, Tacet would hear itself.
         pub fn is(name: &str) -> bool {
             name.contains("CABLE") || name.contains("VB-Audio")
         }
@@ -185,7 +221,9 @@ mod imp {
     pub const SET_48K: &str = "In Audio MIDI Setup, set its Format to 48,000 Hz.";
     pub const AUTOSTART: &str = "Open at login";
     pub const TRAY: &str = "menu bar";
-    pub const THIS_PC: &str = "this Mac";
+    pub const CMD: &str = "Cmd";
+    pub const MOVE_UP: &str = "Option+Up";
+    pub const MOVE_DOWN: &str = "Option+Down";
 
     /// One copy per Mac user: a lock on a file in the app folder, held until this copy exits
     /// (the system lets go of it then, crash or not).
@@ -248,6 +286,15 @@ mod imp {
         run(cmd);
     }
 
+    pub fn accent() -> Option<[u32; 2]> {
+        None
+    }
+
+    /// How many pixels wide the menu bar draws its icons: 18 points, on a Retina screen.
+    pub fn tray_px() -> u32 {
+        36
+    }
+
     /// "Open at login" = a LaunchAgent that starts this copy hidden when you log in.
     pub mod autostart {
         use std::path::PathBuf;
@@ -292,35 +339,43 @@ mod imp {
 </plist>
 "#
             );
-            path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, xml).is_ok()
+            // Set at each start (see App::new): macOS may report a new login item when the file changes.
+            std::fs::read_to_string(&path).is_ok_and(|now| now == xml)
+                || path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, xml).is_ok()
         }
     }
 
-    /// MicClean's own device (mac-driver/, inside the app at Contents/PlugIns): one device,
-    /// "MicClean", whose output comes back as its input. BlackHole still counts as a cable.
+    /// Tacet's own device (mac-driver/, inside the app at Contents/PlugIns): one device,
+    /// "Tacet", whose output comes back as its input. BlackHole still counts as a cable.
     pub mod cable {
         use std::path::Path;
         use std::process::Command;
         use std::sync::Mutex;
 
-        pub const NAME: &str = "the MicClean device";
-        /// The device MicClean sends to: a name containing this.
-        pub const SEND: &str = "MicClean";
+        pub const NAME: &str = "the Tacet device";
+        /// The device Tacet sends to.
+        pub const SEND: &str = "Tacet";
         /// What Discord uses as its mic: the same device.
-        pub const MIC: &str = "MicClean";
-        pub const FOUND: &str = "The MicClean device is installed";
-        pub const MISSING: &str = "The MicClean device isn't installed (it asks for your password once)";
+        pub const MIC: &str = "Tacet";
+        pub const FOUND: &str = "The Tacet device is installed";
+        pub const MISSING: &str = "The Tacet device isn't installed";
+        pub const MISSING_NOTE: &str = "Other apps hear Tacet through it. Your Mac asks for your password once";
         pub const GET: &str = "Install it";
         /// Steps for connecting your voice app in Setup. Tacet sets the device to 48000 Hz itself.
         pub const STEPS: &[&str] = &[
-            "1. In your voice or recording app, set Input Device to MicClean. Not in the list? Quit and reopen that app.",
+            "1. In your voice or recording app, set Input Device to Tacet (a device installed before the new name is called MicClean). Not in the list? Quit and reopen that app.",
             "2. Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control. Tacet does these.",
-            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet mutes between words.",
+            "3. Turn off Automatic Input Sensitivity and drag its slider all the way left. Tacet's Gate mutes between words.",
         ];
 
-        /// As a mic, MicClean would hear itself.
+        /// MicClean is the same device, installed before the app was renamed.
+        pub fn is_send(name: &str) -> bool {
+            name == SEND || name == "MicClean"
+        }
+
+        /// As a mic, Tacet would hear itself.
         pub fn is(name: &str) -> bool {
-            name == "MicClean" || name.contains("BlackHole")
+            is_send(name) || name.contains("BlackHole")
         }
 
         /// What the last install said, and whether the device list should be read again.
@@ -331,7 +386,7 @@ mod imp {
             *STATE.lock().unwrap() = (Some("Installing…".into()), false);
             std::thread::spawn(|| {
                 let r = install();
-                crate::logfile::line(&format!("Installing the MicClean device: {}", r.as_ref().map_or_else(|e| e.as_str(), |_| "done")));
+                crate::logfile::line(&format!("Installing the Tacet device: {}", r.as_ref().map_or_else(|e| e.as_str(), |_| "done")));
                 if r.is_ok() {
                     *STATE.lock().unwrap() = (Some("Installed. Core Audio is restarting…".into()), false);
                     // Core Audio takes a moment to come back with the new device.
@@ -362,9 +417,10 @@ mod imp {
                 .and_then(Path::parent)
                 .map(|contents| contents.join("PlugIns").join("MicClean.driver"))
                 .filter(|p| p.is_dir())
-                .ok_or("this copy of MicClean has no device in it (it's built by build-mac.sh)")?;
+                .ok_or("this copy of Tacet has no device in it (it's built by build-mac.sh)")?;
             let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
             let dir = "/Library/Audio/Plug-Ins/HAL";
+            // The file keeps its old name, so this replaces a device installed as MicClean.
             let dst = format!("{dir}/MicClean.driver");
             // Quarantine and other attributes from the download are cleared, or Core Audio may
             // refuse the copy. kickstart is refused under SIP on newer macOS, then killall
@@ -375,7 +431,7 @@ mod imp {
                 quote(&src.to_string_lossy())
             );
             // The script goes in as an argument, so no AppleScript quoting is needed.
-            let prompt = r#"do shell script (item 1 of argv) with prompt "MicClean wants to add its audio device." with administrator privileges"#;
+            let prompt = r#"do shell script (item 1 of argv) with prompt "Tacet wants to add its audio device." with administrator privileges"#;
             let out = Command::new("/usr/bin/osascript")
                 .args(["-e", "on run argv", "-e", prompt, "-e", "end run", &script])
                 .output()

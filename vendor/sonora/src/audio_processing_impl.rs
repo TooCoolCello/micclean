@@ -19,7 +19,6 @@ use crate::gain_controller2::{
 use crate::high_pass_filter::HighPassFilter;
 use crate::input_volume_controller::InputVolumeControllerConfig;
 use crate::residual_echo_detector::ResidualEchoDetector;
-use crate::rms_level::RmsLevel;
 use crate::stats::AudioProcessingStats;
 use crate::stream_config::StreamConfig;
 use crate::submodule_states::SubmoduleStates;
@@ -162,9 +161,6 @@ pub(crate) struct AudioProcessingImpl {
     red_render_queue_buffer: Vec<f32>,
     red_capture_queue_buffer: Vec<f32>,
     // RMS level metering.
-    capture_input_rms: RmsLevel,
-    capture_output_rms: RmsLevel,
-    capture_rms_interval_counter: usize,
     // MicClean patch: the AEC3 tuning the builder was given, if any.
     pub(crate) aec3: Option<EchoCanceller3Config>,
 }
@@ -192,9 +188,6 @@ impl AudioProcessingImpl {
             red_render_queue: None,
             red_render_queue_buffer: Vec::new(),
             red_capture_queue_buffer: Vec::new(),
-            capture_input_rms: RmsLevel::new(),
-            capture_output_rms: RmsLevel::new(),
-            capture_rms_interval_counter: 0,
             aec3: None,
         };
         apm.initialize();
@@ -495,16 +488,7 @@ impl AudioProcessingImpl {
             adjuster.apply_pre_level_adjustment(capture_buffer);
         }
 
-        // Input RMS metering (after pre-level adjustment).
-        self.capture_input_rms
-            .analyze_float(capture_buffer.channel(0));
-        self.capture_rms_interval_counter += 1;
-        let log_rms = self.capture_rms_interval_counter >= 1000;
-        if log_rms {
-            self.capture_rms_interval_counter = 0;
-            // Reset counters; in C++ these feed Chrome histograms.
-            self.capture_input_rms.reset();
-        }
+        // MicClean patch: no RMS metering of input and output here, nothing reads it.
 
         // Phase 2: Echo path gain change detection.
         if self.submodules.echo_controller.is_some() {
@@ -717,21 +701,6 @@ impl AudioProcessingImpl {
                 gc2.process(input_volume_changed, capture_buffer);
             }
 
-            // Output RMS metering (after GC2).
-            {
-                let capture_buffer = self
-                    .capture
-                    .capture_fullband_audio
-                    .as_ref()
-                    .or(self.capture.capture_audio.as_ref())
-                    .unwrap();
-                self.capture_output_rms
-                    .analyze_float(capture_buffer.channel(0));
-            }
-            if log_rms {
-                self.capture_output_rms.reset();
-            }
-
             // Echo detector stats.
             if let Some(red) = &self.submodules.echo_detector {
                 let metrics = red.get_metrics();
@@ -827,8 +796,9 @@ impl AudioProcessingImpl {
             ec.analyze_render(render_buffer);
         }
 
-        // Frequency band merging.
-        if self.submodule_states.render_multi_band_sub_modules_active()
+        // Frequency band merging. MicClean patch: only when it is read afterwards.
+        if self.submodule_states.render_output_modified()
+            && self.submodule_states.render_multi_band_sub_modules_active()
             && sample_rate_supports_multi_band(render_rate)
         {
             let render_buffer = self.render.render_audio.as_mut().unwrap();
