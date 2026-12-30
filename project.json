@@ -1,0 +1,11 @@
+{
+  "name": "Tacet",
+  "status": "active",
+  "category": "Audio",
+  "description": "Windows/Mac mic noise removal app (formerly MicClean)",
+  "assets": [
+    "../tacet-private-releases",
+    "releases/MicClean-win-Setup.exe",
+    "lab-data"
+  ]
+}
